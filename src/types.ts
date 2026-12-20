@@ -33,6 +33,8 @@ export interface AttachmentsOnDemandSettings {
   maxNonRangeFallbackMB: number;
   /** Max total hydrated cache size in MiB across all enabled rule folders (0 = unlimited). */
   maxLocalCacheMB: number;
+  /** Delay in seconds after startup before automatically running placeholder update once (0 = disabled). */
+  autoUpdateDelaySeconds: number;
   /** Cooldown in seconds before automatically retrying a failed hydration. */
   failureCooldownSeconds: number;
   /** Show Obsidian Notices when hydration fails. */
@@ -60,6 +62,8 @@ export interface SyncRuleSummary {
   remoteMatchedFiles: number;
   created: number;
   skippedExisting: number;
+  removedPlaceholders: number;
+  removedLocalFiles: number;
   errors: string[];
 }
 

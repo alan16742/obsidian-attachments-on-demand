@@ -1,7 +1,6 @@
 import { around } from "monkey-around";
-import { Notice, Plugin, TFile, type Vault } from "obsidian";
+import { Notice, Plugin, type TFile, type Vault } from "obsidian";
 import { PlaceholderHydrator } from "./hydrator";
-import { resolveRemoteTarget } from "./placeholder";
 import {
   AttachmentsOnDemandSettingTab,
   formatBytes,
@@ -13,11 +12,7 @@ import type {
   FolderRule,
   SyncRuleSummary,
 } from "./types";
-import {
-  dehydrateFile,
-  dehydrateRuleFolder,
-  syncPlaceholdersForRule,
-} from "./webdav";
+import { dehydrateRuleFolder, syncPlaceholdersForRule } from "./webdav";
 
 export default class AttachmentsOnDemandPlugin extends Plugin {
   settings!: AttachmentsOnDemandSettings;
@@ -25,6 +20,8 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
   private unpatchVault: (() => void) | null = null;
   private unloading = false;
   private saveQueue: Promise<void> = Promise.resolve();
+  private startupUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  private isSyncingPlaceholders = false;
 
   async onload(): Promise<void> {
     this.unloading = false;
@@ -41,10 +38,15 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     this.registerVaultEvents();
     this.registerCommands();
     this.addSettingTab(new AttachmentsOnDemandSettingTab(this.app, this));
+    this.scheduleStartupAutoUpdate();
   }
 
   onunload(): void {
     this.unloading = true;
+    if (this.startupUpdateTimer) {
+      clearTimeout(this.startupUpdateTimer);
+      this.startupUpdateTimer = null;
+    }
     if (this.unpatchVault) {
       this.unpatchVault();
       this.unpatchVault = null;
@@ -68,9 +70,75 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     await this.saveQueue;
   }
 
-  async updateRulePlaceholders(rule: FolderRule): Promise<SyncRuleSummary> {
+  private scheduleStartupAutoUpdate(): void {
+    const delaySeconds = this.settings.autoUpdateDelaySeconds;
+    if (!Number.isFinite(delaySeconds) || delaySeconds <= 0) {
+      return;
+    }
+
+    this.app.workspace.onLayoutReady(() => {
+      if (this.unloading) return;
+      const latestDelay = this.settings.autoUpdateDelaySeconds;
+      if (!Number.isFinite(latestDelay) || latestDelay <= 0) return;
+
+      this.hydrator.log(
+        `Scheduling startup placeholder update in ${latestDelay}s`,
+      );
+      this.startupUpdateTimer = setTimeout(() => {
+        this.startupUpdateTimer = null;
+        if (this.unloading) return;
+        void this.updateAllPlaceholders({ quiet: true });
+      }, latestDelay * 1000);
+    });
+  }
+
+  private async trashLocalFileByUserSetting(file: TFile): Promise<void> {
+    const fileManager = this.app.fileManager as unknown as {
+      trashFile?: (f: TFile) => Promise<boolean>;
+    };
+    if (typeof fileManager?.trashFile === "function") {
+      await fileManager.trashFile(file);
+      return;
+    }
+    const trashOption = (
+      this.app.vault as unknown as { getConfig?: (key: string) => unknown }
+    ).getConfig?.("trashOption");
+    if (trashOption === "none") {
+      await this.app.vault.delete(file);
+    } else {
+      await this.app.vault.trash(file, trashOption === "system");
+    }
+  }
+
+  private formatSyncSummaryNotice(
+    label: string,
+    summary: SyncRuleSummary,
+  ): string {
+    const parts: string[] = [
+      `created ${summary.created} placeholder(s)`,
+      `skipped ${summary.skippedExisting} existing`,
+    ];
+    if (summary.removedPlaceholders > 0) {
+      parts.push(`deleted ${summary.removedPlaceholders} stale placeholder(s)`);
+    }
+    if (summary.removedLocalFiles > 0) {
+      parts.push(`removed ${summary.removedLocalFiles} local file(s)`);
+    }
+    if (summary.errors.length > 0) {
+      parts.push(`${summary.errors.length} error(s)`);
+    }
+    return `Attachments On-Demand ("${summary.localFolder || label}"): ${parts.join(", ")}.`;
+  }
+
+  async updateRulePlaceholders(
+    rule: FolderRule,
+    options: { quiet?: boolean } = {},
+  ): Promise<SyncRuleSummary> {
+    const quiet = Boolean(options.quiet);
     const label = rule.localFolder || rule.id;
-    new Notice(`Attachments On-Demand: updating placeholders for "${label}"...`);
+    if (!quiet) {
+      new Notice(`Attachments On-Demand: updating placeholders for "${label}"...`);
+    }
     const summary = await syncPlaceholdersForRule(
       this.app.vault,
       rule,
@@ -78,33 +146,60 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       {
         isCancelled: () => this.unloading,
         log: (m, ...a) => this.hydrator.log(m, ...a),
+        allRules: this.settings.rules,
+        protectedPaths: this.hydrator.getPendingPaths(),
+        trashFile: (file) => this.trashLocalFileByUserSetting(file),
       },
     );
-    const errPart =
-      summary.errors.length > 0 ? `, ${summary.errors.length} error(s)` : "";
-    new Notice(
-      `"${summary.localFolder || label}": created ${summary.created} placeholder(s), skipped ${summary.skippedExisting} existing${errPart}.`,
-    );
-    if (summary.errors.length > 0) {
+    const hasChanges =
+      summary.created > 0 ||
+      summary.removedPlaceholders > 0 ||
+      summary.removedLocalFiles > 0;
+    const hasErrors = summary.errors.length > 0;
+
+    if (
+      !quiet ||
+      hasChanges ||
+      (hasErrors && this.settings.showErrorNotices)
+    ) {
+      new Notice(this.formatSyncSummaryNotice(label, summary));
+    }
+    if (hasErrors) {
       console.warn("[AttachmentsOnDemand] Update errors:", summary.errors);
     }
     return summary;
   }
 
-  async updateAllPlaceholders(): Promise<SyncRuleSummary[]> {
+  async updateAllPlaceholders(
+    options: { quiet?: boolean } = {},
+  ): Promise<SyncRuleSummary[]> {
+    const quiet = Boolean(options.quiet);
+    if (this.isSyncingPlaceholders) {
+      if (!quiet) {
+        new Notice("Attachments On-Demand: placeholder update already in progress.");
+      }
+      return [];
+    }
     const enabledRules = this.settings.rules.filter(
       (r) => r.enabled && r.localFolder && r.remoteBaseUrl,
     );
     if (enabledRules.length === 0) {
-      new Notice("No enabled folder mapping rules configured.");
+      if (!quiet) {
+        new Notice("Attachments On-Demand: no enabled folder mapping rules configured.");
+      }
       return [];
     }
-    const results: SyncRuleSummary[] = [];
-    for (const rule of enabledRules) {
-      if (this.unloading) break;
-      results.push(await this.updateRulePlaceholders(rule));
+    this.isSyncingPlaceholders = true;
+    try {
+      const results: SyncRuleSummary[] = [];
+      for (const rule of enabledRules) {
+        if (this.unloading) break;
+        results.push(await this.updateRulePlaceholders(rule, { quiet }));
+      }
+      return results;
+    } finally {
+      this.isSyncingPlaceholders = false;
     }
-    return results;
   }
 
   async dehydrateRule(rule: FolderRule): Promise<DehydrateSummary> {
@@ -115,7 +210,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     );
     const label = rule.localFolder || rule.id;
     new Notice(
-      `"${label}": dehydrated ${summary.dehydratedFiles} file(s), reclaimed ${formatBytes(summary.reclaimedBytes)}.`,
+      `Attachments On-Demand ("${label}"): dehydrated ${summary.dehydratedFiles} file(s), reclaimed ${formatBytes(summary.reclaimedBytes)}.`,
     );
     return summary;
   }
@@ -151,46 +246,22 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
 
   private registerCommands(): void {
     this.addCommand({
-      id: "update-placeholders",
-      name: "Update placeholders",
+      id: "update-all-placeholders",
+      name: "Update all placeholders",
       callback: async () => {
         await this.updateAllPlaceholders();
       },
     });
 
     this.addCommand({
-      id: "dehydrate-active-file",
-      name: "Dehydrate active attachment",
-      callback: async () => {
-        const activeFile = this.app.workspace.getActiveFile();
-        if (!activeFile) {
-          new Notice("No active file.");
-          return;
-        }
-        if (!resolveRemoteTarget(activeFile.path, this.settings.rules)) {
-          new Notice("Active file is not inside any enabled mapping rule folder.");
-          return;
-        }
-        if (activeFile.stat.size === 0) {
-          new Notice("Active file is already a 0-byte placeholder.");
-          return;
-        }
-        const reclaimed = await dehydrateFile(this.app.vault, activeFile);
-        new Notice(
-          `Dehydrated ${activeFile.name}, reclaimed ${formatBytes(reclaimed)}.`,
-        );
-      },
-    });
-
-    this.addCommand({
-      id: "dehydrate-all-rule-folders",
-      name: "Dehydrate all rule folders",
+      id: "dehydrate-all-folders",
+      name: "Dehydrate all folders",
       callback: async () => {
         const enabledRules = this.settings.rules.filter(
           (r) => r.enabled && r.localFolder,
         );
         if (enabledRules.length === 0) {
-          new Notice("No enabled folder mapping rules configured.");
+          new Notice("Attachments On-Demand: no enabled folder mapping rules configured.");
           return;
         }
         let totalFiles = 0;
@@ -205,7 +276,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
           totalBytes += s.reclaimedBytes;
         }
         new Notice(
-          `Dehydrated ${totalFiles} file(s), reclaimed ${formatBytes(totalBytes)}.`,
+          `Attachments On-Demand: dehydrated ${totalFiles} file(s), reclaimed ${formatBytes(totalBytes)}.`,
         );
       },
     });

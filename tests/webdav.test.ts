@@ -10,6 +10,7 @@ import {
   parsePropfindXml,
   syncPlaceholdersForRule,
 } from "../src/webdav";
+import { DEFAULT_SETTINGS, sanitizeSettings } from "../src/settings";
 
 const sampleRule: FolderRule = {
   id: "r1",
@@ -155,6 +156,8 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(summary.remoteMatchedFiles).toBe(2);
     expect(summary.created).toBe(1);
     expect(summary.skippedExisting).toBe(1);
+    expect(summary.removedPlaceholders).toBe(0);
+    expect(summary.removedLocalFiles).toBe(0);
 
     // Existing hydrated file was NOT overwritten!
     expect(files.get("_ignore/assets/pics/existing.jpg")?.byteLength).toBe(
@@ -247,5 +250,240 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(f3.stat.size).toBe(4000); // kept because recently accessed!
     expect(f4.stat.size).toBe(5000); // kept because protected!
     expect(fDisabled.stat.size).toBe(9000); // disabled rule untouched
+  });
+
+  it("deletes stale 0-byte placeholders directly, removes local-only non-empty files via trashFile, and preserves nested-rule/protected/non-allowed files", async () => {
+    const childRule: FolderRule = {
+      id: "r-child",
+      localFolder: "_ignore/assets/private",
+      remoteBaseUrl: "https://example.com/dav/private",
+      enabled: true,
+      authType: "none",
+    };
+
+    const tfiles = new Map<string, TFile>([
+      ["_ignore/assets/keep.jpg", new TFile("_ignore/assets/keep.jpg", 2048)],
+      [
+        "_ignore/assets/stale-placeholder.png",
+        new TFile("_ignore/assets/stale-placeholder.png", 0),
+      ],
+      [
+        "_ignore/assets/local-only.jpg",
+        new TFile("_ignore/assets/local-only.jpg", 4096),
+      ],
+      [
+        "_ignore/assets/hydrating.png",
+        new TFile("_ignore/assets/hydrating.png", 0),
+      ],
+      [
+        "_ignore/assets/notes.md",
+        new TFile("_ignore/assets/notes.md", 512),
+      ],
+      [
+        "_ignore/assets/private/secret.png",
+        new TFile("_ignore/assets/private/secret.png", 0),
+      ],
+    ]);
+
+    const deletedPaths: string[] = [];
+    const trashedPaths: string[] = [];
+
+    const vault = {
+      adapter: {
+        async exists(p: string) {
+          return tfiles.has(p) || p === "_ignore" || p === "_ignore/assets";
+        },
+        async mkdir() {},
+      },
+      async createFolder() {},
+      async createBinary(p: string, buf: ArrayBuffer) {
+        tfiles.set(p, new TFile(p, buf.byteLength));
+      },
+      async delete(file: TFile) {
+        deletedPaths.push(file.path);
+        tfiles.delete(file.path);
+      },
+      getFiles() {
+        return Array.from(tfiles.values());
+      },
+    } as unknown as Vault;
+
+    const requestFn = async (): Promise<RequestUrlResponse> => ({
+      status: 207,
+      headers: {},
+      text: `
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/dav/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          <D:response><D:href>/dav/assets/keep.jpg</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+        </D:multistatus>`,
+      arrayBuffer: new ArrayBuffer(0),
+      json: null,
+    });
+
+    const summary = await syncPlaceholdersForRule(
+      vault,
+      sampleRule,
+      ["jpg", "png"],
+      {
+        requestFn,
+        allRules: [sampleRule, childRule],
+        protectedPaths: new Set(["_ignore/assets/hydrating.png"]),
+        trashFile: async (file) => {
+          trashedPaths.push(file.path);
+          tfiles.delete(file.path);
+        },
+      },
+    );
+
+    expect(summary.errors).toEqual([]);
+    expect(summary.removedPlaceholders).toBe(1);
+    expect(summary.removedLocalFiles).toBe(1);
+    expect(deletedPaths).toEqual(["_ignore/assets/stale-placeholder.png"]);
+    expect(trashedPaths).toEqual(["_ignore/assets/local-only.jpg"]);
+
+    // Preserved files remain intact
+    expect(tfiles.has("_ignore/assets/keep.jpg")).toBe(true);
+    expect(tfiles.has("_ignore/assets/hydrating.png")).toBe(true);
+    expect(tfiles.has("_ignore/assets/notes.md")).toBe(true);
+    expect(tfiles.has("_ignore/assets/private/secret.png")).toBe(true);
+  });
+
+  it("skips all local cleanup if any remote PROPFIND fails", async () => {
+    const tfiles = new Map<string, TFile>([
+      [
+        "_ignore/assets/sub/still-exists.png",
+        new TFile("_ignore/assets/sub/still-exists.png", 0),
+      ],
+      [
+        "_ignore/assets/root-orphan.jpg",
+        new TFile("_ignore/assets/root-orphan.jpg", 1024),
+      ],
+    ]);
+
+    const deletedPaths: string[] = [];
+    const trashedPaths: string[] = [];
+
+    const vault = {
+      adapter: {
+        async exists(p: string) {
+          return tfiles.has(p);
+        },
+        async mkdir() {},
+      },
+      async createFolder() {},
+      async createBinary() {},
+      async delete(file: TFile) {
+        deletedPaths.push(file.path);
+        tfiles.delete(file.path);
+      },
+      getFiles() {
+        return Array.from(tfiles.values());
+      },
+    } as unknown as Vault;
+
+    const requestFn = async (
+      req: RequestUrlParam,
+    ): Promise<RequestUrlResponse> => {
+      if (req.url.endsWith("/assets/")) {
+        return {
+          status: 207,
+          headers: {},
+          text: `
+            <D:multistatus xmlns:D="DAV:">
+              <D:response><D:href>/dav/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+              <D:response><D:href>/dav/assets/sub/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+            </D:multistatus>`,
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      }
+      return {
+        status: 503,
+        headers: {},
+        text: "Service Unavailable",
+        arrayBuffer: new ArrayBuffer(0),
+        json: null,
+      };
+    };
+
+    const summary = await syncPlaceholdersForRule(
+      vault,
+      sampleRule,
+      ["jpg", "png"],
+      {
+        requestFn,
+        trashFile: async (file) => {
+          trashedPaths.push(file.path);
+        },
+      },
+    );
+
+    expect(summary.errors.length).toBe(1);
+    expect(summary.removedPlaceholders).toBe(0);
+    expect(summary.removedLocalFiles).toBe(0);
+    expect(deletedPaths).toEqual([]);
+    expect(trashedPaths).toEqual([]);
+    expect(tfiles.size).toBe(2);
+  });
+
+  it("falls back to vault.getConfig('trashOption') when trashFile callback is omitted", async () => {
+    const runWithOption = async (trashOption: string) => {
+      const file = new TFile("_ignore/assets/orphan.jpg", 2048);
+      const calls: string[] = [];
+      const vault = {
+        adapter: {
+          async exists() {
+            return false;
+          },
+          async mkdir() {},
+        },
+        async createFolder() {},
+        async createBinary() {},
+        getConfig(key: string) {
+          return key === "trashOption" ? trashOption : undefined;
+        },
+        async delete(f: TFile) {
+          calls.push(`delete:${f.path}`);
+        },
+        async trash(f: TFile, system: boolean) {
+          calls.push(`trash:${system ? "system" : "local"}:${f.path}`);
+        },
+        getFiles() {
+          return [file];
+        },
+      } as unknown as Vault;
+
+      const requestFn = async (): Promise<RequestUrlResponse> => ({
+        status: 207,
+        headers: {},
+        text: `
+          <D:multistatus xmlns:D="DAV:">
+            <D:response><D:href>/dav/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          </D:multistatus>`,
+        arrayBuffer: new ArrayBuffer(0),
+        json: null,
+      });
+
+      await syncPlaceholdersForRule(vault, sampleRule, ["jpg"], { requestFn });
+      return calls;
+    };
+
+    expect(await runWithOption("none")).toEqual([
+      "delete:_ignore/assets/orphan.jpg",
+    ]);
+    expect(await runWithOption("system")).toEqual([
+      "trash:system:_ignore/assets/orphan.jpg",
+    ]);
+    expect(await runWithOption("local")).toEqual([
+      "trash:local:_ignore/assets/orphan.jpg",
+    ]);
+  });
+
+  it("sanitizes autoUpdateDelaySeconds setting bounds", () => {
+    expect(DEFAULT_SETTINGS.autoUpdateDelaySeconds).toBe(10);
+    expect(sanitizeSettings(null).autoUpdateDelaySeconds).toBe(10);
+    expect(sanitizeSettings({ autoUpdateDelaySeconds: 0 }).autoUpdateDelaySeconds).toBe(0);
+    expect(sanitizeSettings({ autoUpdateDelaySeconds: -5 }).autoUpdateDelaySeconds).toBe(0);
+    expect(sanitizeSettings({ autoUpdateDelaySeconds: 9999 }).autoUpdateDelaySeconds).toBe(3600);
   });
 });

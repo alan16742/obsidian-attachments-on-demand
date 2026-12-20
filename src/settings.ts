@@ -1,4 +1,10 @@
-import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import {
+  App,
+  ExtraButtonComponent,
+  Notice,
+  PluginSettingTab,
+  Setting,
+} from "obsidian";
 import {
   normalizeBaseUrl,
   normalizeExtension,
@@ -44,6 +50,7 @@ export const DEFAULT_SETTINGS: AttachmentsOnDemandSettings = {
   maxConcurrentFiles: 4,
   maxNonRangeFallbackMB: 32,
   maxLocalCacheMB: 0,
+  autoUpdateDelaySeconds: 10,
   failureCooldownSeconds: 15,
   showErrorNotices: true,
   debugLogging: false,
@@ -110,6 +117,12 @@ export function sanitizeSettings(
     maxConcurrentFiles: clampInt(merged.maxConcurrentFiles, 4, 1, 12),
     maxNonRangeFallbackMB: clampInt(merged.maxNonRangeFallbackMB, 32, 1, 256),
     maxLocalCacheMB: clampInt(merged.maxLocalCacheMB, 0, 0, 102400),
+    autoUpdateDelaySeconds: clampInt(
+      merged.autoUpdateDelaySeconds,
+      10,
+      0,
+      3600,
+    ),
     failureCooldownSeconds: clampInt(merged.failureCooldownSeconds, 15, 0, 600),
     showErrorNotices: Boolean(merged.showErrorNotices),
     debugLogging: Boolean(merged.debugLogging),
@@ -151,9 +164,10 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     });
 
     new Setting(containerEl)
+      .setClass("aod-global-actions")
       .addButton((btn) =>
         btn
-          .setButtonText("Add mapping rule")
+          .setButtonText("Add rule")
           .setCta()
           .onClick(async () => {
             this.plugin.settings.rules.push({
@@ -182,7 +196,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         }),
       );
 
-    containerEl.createEl("h3", { text: "Storage & Extensions" });
+    containerEl.createEl("h3", { text: "Storage, Sync & Downloads" });
 
     const usage = getCacheUsage(
       this.app.vault,
@@ -232,6 +246,30 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
             btn.setDisabled(false);
           }
         }),
+      );
+
+    new Setting(containerEl)
+      .setName("Startup auto-update delay (seconds)")
+      .setDesc(
+        'Automatically run "Update all placeholders" once after Obsidian finishes loading (0 = disabled; takes effect on next startup).',
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder("10")
+          .setValue(String(this.plugin.settings.autoUpdateDelaySeconds))
+          .onChange(async (value) => {
+            const trimmed = value.trim();
+            if (trimmed === "") {
+              this.plugin.settings.autoUpdateDelaySeconds = 0;
+              await this.plugin.saveSettings();
+              return;
+            }
+            const parsed = Number(trimmed);
+            if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 3600) {
+              this.plugin.settings.autoUpdateDelaySeconds = Math.round(parsed);
+              await this.plugin.saveSettings();
+            }
+          }),
       );
 
     new Setting(containerEl)
@@ -339,7 +377,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Show error notices")
-      .setDesc("Display a notice when a placeholder fails to hydrate.")
+      .setDesc("Display a notice when hydration or startup auto-update fails.")
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.showErrorNotices)
@@ -397,6 +435,16 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     const titleEl = header.createSpan({
       text: rule.localFolder || `Rule #${index + 1}`,
     });
+    new ExtraButtonComponent(header)
+      .setIcon("trash-2")
+      .setTooltip("Remove rule")
+      .onClick(async () => {
+        this.plugin.settings.rules = this.plugin.settings.rules.filter(
+          (r) => r.id !== ruleId,
+        );
+        await this.plugin.saveSettings();
+        this.display();
+      });
 
     new Setting(card)
       .setName("Enabled")
@@ -501,50 +549,35 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       });
     }
 
-    const footer = card.createDiv({ cls: "aod-rule-footer" });
-    const leftActions = footer.createDiv({ cls: "aod-rule-actions-left" });
-
-    const updateBtn = leftActions.createEl("button", {
-      text: "Update placeholders",
-      cls: "mod-cta aod-btn-update",
-    });
-    updateBtn.addEventListener("click", async () => {
-      const live = this.getLiveRule(ruleId);
-      if (!live) return;
-      updateBtn.disabled = true;
-      try {
-        await this.plugin.updateRulePlaceholders(live);
-      } finally {
-        updateBtn.disabled = false;
-      }
-    });
-
-    const dehydrateBtn = leftActions.createEl("button", {
-      text: "Dehydrate",
-      cls: "aod-btn-dehydrate",
-    });
-    dehydrateBtn.addEventListener("click", async () => {
-      const live = this.getLiveRule(ruleId);
-      if (!live) return;
-      dehydrateBtn.disabled = true;
-      try {
-        await this.plugin.dehydrateRule(live);
-        this.display();
-      } finally {
-        dehydrateBtn.disabled = false;
-      }
-    });
-
-    const removeBtn = footer.createEl("button", {
-      text: "Remove",
-      cls: "mod-warning aod-btn-remove",
-    });
-    removeBtn.addEventListener("click", async () => {
-      this.plugin.settings.rules = this.plugin.settings.rules.filter(
-        (r) => r.id !== ruleId,
+    new Setting(card)
+      .setClass("aod-rule-footer")
+      .addButton((btn) =>
+        btn
+          .setButtonText("Update placeholders")
+          .setCta()
+          .onClick(async () => {
+            const live = this.getLiveRule(ruleId);
+            if (!live) return;
+            btn.setDisabled(true);
+            try {
+              await this.plugin.updateRulePlaceholders(live);
+            } finally {
+              btn.setDisabled(false);
+            }
+          }),
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Dehydrate").onClick(async () => {
+          const live = this.getLiveRule(ruleId);
+          if (!live) return;
+          btn.setDisabled(true);
+          try {
+            await this.plugin.dehydrateRule(live);
+            this.display();
+          } finally {
+            btn.setDisabled(false);
+          }
+        }),
       );
-      await this.plugin.saveSettings();
-      this.display();
-    });
   }
 }

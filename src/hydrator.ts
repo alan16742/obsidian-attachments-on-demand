@@ -147,6 +147,10 @@ export class PlaceholderHydrator {
     return count;
   }
 
+  getPendingPaths(): ReadonlySet<string> {
+    return new Set(this.pending.keys());
+  }
+
   getStats(): {
     pending: number;
     hydratedSession: number;

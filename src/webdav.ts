@@ -6,6 +6,7 @@ import {
   isExtensionAllowed,
   normalizeBaseUrl,
   normalizeFolder,
+  resolveRemoteTarget,
 } from "./placeholder";
 import type {
   DehydrateSummary,
@@ -149,11 +150,44 @@ export interface SyncRuleOptions {
   dirConcurrency?: number;
   isCancelled?: () => boolean;
   log?: (msg: string, ...args: unknown[]) => void;
+  /** All configured rules, used to avoid pruning files owned by a more specific nested rule. */
+  allRules?: FolderRule[];
+  /** Paths currently hydrating that must not be deleted during sync. */
+  protectedPaths?: ReadonlySet<string>;
+  /**
+   * Removes a non-0-byte local-only file using Obsidian's user deletion preference
+   * (typically `app.fileManager.trashFile(file)`).
+   */
+  trashFile?: (file: TFile) => Promise<void>;
+}
+
+async function removeNonEmptyFile(
+  vault: Vault,
+  file: TFile,
+  trashFile?: (file: TFile) => Promise<void>,
+): Promise<void> {
+  if (trashFile) {
+    await trashFile(file);
+    return;
+  }
+  const trashOption = (
+    vault as unknown as { getConfig?: (key: string) => unknown }
+  ).getConfig?.("trashOption");
+  if (trashOption === "none") {
+    await vault.delete(file);
+  } else if (typeof vault.trash === "function") {
+    await vault.trash(file, trashOption === "system");
+  } else {
+    await vault.delete(file);
+  }
 }
 
 /**
- * Scans a rule's WebDAV remoteBaseUrl recursively (Depth: 1) and creates
- * 0-byte empty placeholder files for remote files not yet present locally.
+ * Scans a rule's WebDAV remoteBaseUrl recursively (Depth: 1), creates 0-byte
+ * empty placeholder files for remote files not yet present locally, and cleans
+ * up local files missing from remote once the remote scan completes cleanly
+ * (0-byte placeholders are deleted directly; non-empty files follow Obsidian's
+ * user deletion preference).
  * Strictly cloud -> local one-way: never overwrites existing files and never writes to remote.
  */
 export async function syncPlaceholdersForRule(
@@ -170,6 +204,8 @@ export async function syncPlaceholdersForRule(
     remoteMatchedFiles: 0,
     created: 0,
     skippedExisting: 0,
+    removedPlaceholders: 0,
+    removedLocalFiles: 0,
     errors: [],
   };
 
@@ -265,6 +301,10 @@ export async function syncPlaceholdersForRule(
 
   if (isCancelled()) return summary;
 
+  // Only prune local-only files when the entire remote directory tree was scanned cleanly.
+  const scanComplete =
+    summary.errors.length === 0 && summary.scannedDirs > 0;
+
   // Deduplicate and sort for deterministic creation order.
   const uniqueRemoteFiles = Array.from(new Set(remoteFiles)).sort();
   summary.remoteMatchedFiles = uniqueRemoteFiles.length;
@@ -296,6 +336,52 @@ export async function syncPlaceholdersForRule(
         `Create ${localPath} failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+  }
+
+  if (scanComplete && !isCancelled()) {
+    const remoteLocalPaths = new Set(
+      uniqueRemoteFiles.map((relPath) => `${localFolder}/${relPath}`),
+    );
+    const prefix = `${localFolder}/`;
+    const ownershipRules =
+      options.allRules && options.allRules.length > 0
+        ? options.allRules.map((r) =>
+            r.id === rule.id ? { ...r, enabled: true } : r,
+          )
+        : null;
+
+    for (const file of vault.getFiles()) {
+      if (isCancelled()) break;
+      if (!file.path.startsWith(prefix)) continue;
+      if (!isExtensionAllowed(file.path, extensions)) continue;
+      if (remoteLocalPaths.has(file.path)) continue;
+      if (options.protectedPaths?.has(file.path)) continue;
+
+      if (ownershipRules) {
+        const owner = resolveRemoteTarget(file.path, ownershipRules);
+        if (owner && owner.rule.id !== rule.id) continue;
+      }
+
+      try {
+        if (file.stat.size === 0) {
+          await vault.delete(file);
+          summary.removedPlaceholders++;
+          log("Deleted stale 0-byte placeholder:", file.path);
+        } else {
+          await removeNonEmptyFile(vault, file, options.trashFile);
+          summary.removedLocalFiles++;
+          log("Removed local-only file:", file.path);
+        }
+      } catch (err) {
+        summary.errors.push(
+          `Remove ${file.path} failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+  } else if (!scanComplete) {
+    log(
+      `Skipping local cleanup for "${localFolder}" because remote scan was incomplete`,
+    );
   }
 
   return summary;

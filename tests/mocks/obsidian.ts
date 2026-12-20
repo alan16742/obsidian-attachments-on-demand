@@ -40,6 +40,7 @@ export class Notice {
 export class Plugin {}
 export class PluginSettingTab {}
 export class Setting {}
+export class ExtraButtonComponent {}
 
 export async function requestUrl(): Promise<never> {
   throw new Error("requestUrl mock should be overridden via requestFn");

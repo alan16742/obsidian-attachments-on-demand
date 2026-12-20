@@ -16,6 +16,7 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   margin-bottom: 6px;
   padding-bottom: 6px;
   border-bottom: 1px solid var(--background-modifier-border);
@@ -23,31 +24,30 @@
   word-break: break-all;
 }
 
-.aod-rule-footer {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: 8px;
+.aod-rule-header .clickable-icon {
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.aod-rule-header .clickable-icon:hover {
+  color: var(--text-error);
+}
+
+.aod-rule-card .aod-rule-footer {
+  margin-top: 6px;
   padding-top: 10px;
   border-top: 1px solid var(--background-modifier-border);
 }
 
-.aod-rule-actions-left {
-  display: flex;
-  gap: 8px;
+.aod-rule-card .aod-rule-footer .setting-item-control,
+.aod-global-actions .setting-item-control {
   flex-wrap: wrap;
 }
 
-.aod-btn-dehydrate {
-  background-color: color-mix(in srgb, var(--color-orange, #d97706) 18%, transparent);
-  color: var(--color-orange, #d97706);
-  border: 1px solid color-mix(in srgb, var(--color-orange, #d97706) 50%, transparent);
-}
-
-.aod-btn-dehydrate:hover {
-  background-color: color-mix(in srgb, var(--color-orange, #d97706) 28%, transparent);
+.is-phone .modal .setting-item.aod-rule-footer .setting-item-control button:not(.clickable-icon),
+.is-phone .modal .setting-item.aod-global-actions .setting-item-control button:not(.clickable-icon) {
+  width: auto;
+  flex: 1 1 auto;
 }
 
 .aod-warning-box {

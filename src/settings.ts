@@ -1,0 +1,550 @@
+import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import {
+  normalizeBaseUrl,
+  normalizeExtension,
+  normalizeFolder,
+} from "./placeholder";
+import { getCacheUsage } from "./webdav";
+import type AttachmentsOnDemandPlugin from "./main";
+import type {
+  AttachmentsOnDemandSettings,
+  FolderRule,
+  RuleAuthType,
+} from "./types";
+
+export const DEFAULT_EXTENSIONS = [
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "svg",
+  "bmp",
+  "avif",
+  "ico",
+  "mp3",
+  "m4a",
+  "flac",
+  "wav",
+  "ogg",
+  "opus",
+  "aac",
+  "mp4",
+  "webm",
+  "mov",
+  "mkv",
+  "pdf",
+];
+
+export const DEFAULT_SETTINGS: AttachmentsOnDemandSettings = {
+  rules: [],
+  extensions: [...DEFAULT_EXTENSIONS],
+  chunkSizeMB: 4,
+  chunkConcurrency: 3,
+  maxConcurrentFiles: 4,
+  maxNonRangeFallbackMB: 32,
+  maxLocalCacheMB: 0,
+  failureCooldownSeconds: 15,
+  showErrorNotices: true,
+  debugLogging: false,
+};
+
+function clampInt(
+  val: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(num)));
+}
+
+function sanitizeAuthType(raw: unknown): RuleAuthType {
+  if (raw === "basic" || raw === "header") return raw;
+  return "none";
+}
+
+export function sanitizeSettings(
+  raw: Partial<AttachmentsOnDemandSettings> | null | undefined,
+): AttachmentsOnDemandSettings {
+  const merged = Object.assign({}, DEFAULT_SETTINGS, raw ?? {});
+
+  const extensions = Array.isArray(merged.extensions)
+    ? Array.from(
+        new Set(
+          merged.extensions
+            .map((e) => normalizeExtension(String(e)))
+            .filter(Boolean),
+        ),
+      )
+    : [...DEFAULT_EXTENSIONS];
+
+  const rules: FolderRule[] = Array.isArray(merged.rules)
+    ? merged.rules
+        .filter((r): r is FolderRule => Boolean(r && typeof r === "object"))
+        .map((r, idx) => ({
+          id: typeof r.id === "string" && r.id ? r.id : `rule-${idx + 1}`,
+          localFolder:
+            typeof r.localFolder === "string"
+              ? normalizeFolder(r.localFolder)
+              : "",
+          remoteBaseUrl:
+            typeof r.remoteBaseUrl === "string"
+              ? normalizeBaseUrl(r.remoteBaseUrl) || r.remoteBaseUrl.trim()
+              : "",
+          enabled: r.enabled !== false,
+          authType: sanitizeAuthType(r.authType),
+          username: typeof r.username === "string" ? r.username : "",
+          password: typeof r.password === "string" ? r.password : "",
+          headerName: typeof r.headerName === "string" ? r.headerName : "",
+          headerValue: typeof r.headerValue === "string" ? r.headerValue : "",
+        }))
+    : [];
+
+  return {
+    rules,
+    extensions,
+    chunkSizeMB: clampInt(merged.chunkSizeMB, 4, 1, 32),
+    chunkConcurrency: clampInt(merged.chunkConcurrency, 3, 1, 8),
+    maxConcurrentFiles: clampInt(merged.maxConcurrentFiles, 4, 1, 12),
+    maxNonRangeFallbackMB: clampInt(merged.maxNonRangeFallbackMB, 32, 1, 256),
+    maxLocalCacheMB: clampInt(merged.maxLocalCacheMB, 0, 0, 102400),
+    failureCooldownSeconds: clampInt(merged.failureCooldownSeconds, 15, 0, 600),
+    showErrorNotices: Boolean(merged.showErrorNotices),
+    debugLogging: Boolean(merged.debugLogging),
+  };
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / 1024 / 1024).toFixed(2)} MiB`;
+  }
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GiB`;
+}
+
+export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
+  private readonly plugin: AttachmentsOnDemandPlugin;
+
+  constructor(app: App, plugin: AttachmentsOnDemandPlugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+  }
+
+  display(): void {
+    const { containerEl } = this;
+    containerEl.empty();
+
+    const warn = containerEl.createDiv({ cls: "aod-warning-box" });
+    warn.setText(
+      "Important: This plugin operates strictly one-way (cloud -> local). " +
+        "0-byte files inside configured rule folders are hydrated on demand by mapping their relative path to the rule's remote base URL. " +
+        "Exclude all rule folders in your sync plugins (e.g. Sync Engine, fast-note-sync) so hydrated files are never uploaded back.",
+    );
+
+    containerEl.createEl("h3", { text: "Folder Mapping Rules" });
+
+    this.plugin.settings.rules.forEach((rule, index) => {
+      this.renderRuleCard(containerEl, rule, index);
+    });
+
+    new Setting(containerEl)
+      .addButton((btn) =>
+        btn
+          .setButtonText("Add mapping rule")
+          .setCta()
+          .onClick(async () => {
+            this.plugin.settings.rules.push({
+              id: `rule-${Date.now()}`,
+              localFolder: "_ignore/assets",
+              remoteBaseUrl: "",
+              enabled: true,
+              authType: "none",
+              username: "",
+              password: "",
+              headerName: "Authorization",
+              headerValue: "",
+            });
+            await this.plugin.saveSettings();
+            this.display();
+          }),
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Update all placeholders").onClick(async () => {
+          btn.setDisabled(true);
+          try {
+            await this.plugin.updateAllPlaceholders();
+          } finally {
+            btn.setDisabled(false);
+          }
+        }),
+      );
+
+    containerEl.createEl("h3", { text: "Storage & Extensions" });
+
+    const usage = getCacheUsage(
+      this.app.vault,
+      this.plugin.settings.rules,
+      this.plugin.settings.extensions,
+    );
+
+    new Setting(containerEl)
+      .setName("Max local cache size (MiB)")
+      .setDesc(
+        `Shared across all enabled rule folders (0 = unlimited). When exceeded after hydration, least-recently-used files are dehydrated back to 0-byte placeholders. Currently using ${formatBytes(usage.totalBytes)} across ${usage.hydratedFiles} hydrated file(s).`,
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder("0")
+          .setValue(String(this.plugin.settings.maxLocalCacheMB))
+          .onChange(async (value) => {
+            const trimmed = value.trim();
+            if (trimmed === "") {
+              this.plugin.settings.maxLocalCacheMB = 0;
+              await this.plugin.saveSettings();
+              return;
+            }
+            const parsed = Number(trimmed);
+            if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 102400) {
+              this.plugin.settings.maxLocalCacheMB = Math.round(parsed);
+              await this.plugin.saveSettings();
+            }
+          }),
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Trim now").onClick(async () => {
+          if (this.plugin.settings.maxLocalCacheMB <= 0) {
+            new Notice("Max local cache size is 0 (unlimited).");
+            return;
+          }
+          btn.setDisabled(true);
+          try {
+            const res = await this.plugin.hydrator.enforceCacheLimit();
+            new Notice(
+              res.dehydratedFiles > 0
+                ? `Trimmed ${res.dehydratedFiles} file(s), reclaimed ${formatBytes(res.reclaimedBytes)}.`
+                : "Local cache is already within the configured limit.",
+            );
+            this.display();
+          } finally {
+            btn.setDisabled(false);
+          }
+        }),
+      );
+
+    new Setting(containerEl)
+      .setName("Allowed extensions")
+      .setDesc(
+        "Comma-separated file extensions (without dots) eligible for WebDAV placeholder updates and on-demand hydration.",
+      )
+      .addTextArea((text) => {
+        text
+          .setPlaceholder(DEFAULT_EXTENSIONS.join(", "))
+          .setValue(this.plugin.settings.extensions.join(", "))
+          .onChange(async (value) => {
+            this.plugin.settings.extensions = Array.from(
+              new Set(
+                value
+                  .split(/[,\s]+/)
+                  .map(normalizeExtension)
+                  .filter(Boolean),
+              ),
+            );
+            await this.plugin.saveSettings();
+          });
+        text.inputEl.rows = 3;
+        text.inputEl.style.width = "100%";
+      });
+
+    new Setting(containerEl)
+      .setName("Range chunk size (MiB)")
+      .setDesc("Size of each HTTP Range chunk for large files (1–32 MiB).")
+      .addText((text) =>
+        text
+          .setValue(String(this.plugin.settings.chunkSizeMB))
+          .onChange(async (value) => {
+            const parsed = Number(value.trim());
+            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 32) {
+              this.plugin.settings.chunkSizeMB = Math.round(parsed);
+              await this.plugin.saveSettings();
+            }
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Chunk concurrency per file")
+      .setDesc("Concurrent HTTP Range requests when streaming a large file (1–8).")
+      .addText((text) =>
+        text
+          .setValue(String(this.plugin.settings.chunkConcurrency))
+          .onChange(async (value) => {
+            const parsed = Number(value.trim());
+            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 8) {
+              this.plugin.settings.chunkConcurrency = Math.round(parsed);
+              await this.plugin.saveSettings();
+            }
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Max concurrent files")
+      .setDesc("Global maximum number of files hydrating simultaneously (1–12).")
+      .addText((text) =>
+        text
+          .setValue(String(this.plugin.settings.maxConcurrentFiles))
+          .onChange(async (value) => {
+            const parsed = Number(value.trim());
+            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 12) {
+              this.plugin.settings.maxConcurrentFiles = Math.round(parsed);
+              await this.plugin.saveSettings();
+            }
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Non-Range fallback limit (MiB)")
+      .setDesc(
+        "Maximum file size accepted if a server ignores Range and returns HTTP 200 with the full body.",
+      )
+      .addText((text) =>
+        text
+          .setValue(String(this.plugin.settings.maxNonRangeFallbackMB))
+          .onChange(async (value) => {
+            const parsed = Number(value.trim());
+            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 256) {
+              this.plugin.settings.maxNonRangeFallbackMB = Math.round(parsed);
+              await this.plugin.saveSettings();
+            }
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Failure retry cooldown (seconds)")
+      .setDesc("Wait time before automatically retrying a failed placeholder.")
+      .addText((text) =>
+        text
+          .setValue(String(this.plugin.settings.failureCooldownSeconds))
+          .onChange(async (value) => {
+            const parsed = Number(value.trim());
+            if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 600) {
+              this.plugin.settings.failureCooldownSeconds = Math.round(parsed);
+              await this.plugin.saveSettings();
+            }
+          }),
+      );
+
+    containerEl.createEl("h3", { text: "Diagnostics" });
+
+    new Setting(containerEl)
+      .setName("Show error notices")
+      .setDesc("Display a notice when a placeholder fails to hydrate.")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.showErrorNotices)
+          .onChange(async (value) => {
+            this.plugin.settings.showErrorNotices = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Debug logging")
+      .setDesc("Log hydration and WebDAV scan details to the developer console.")
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.debugLogging)
+          .onChange(async (value) => {
+            this.plugin.settings.debugLogging = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Retry failed hydrations")
+      .setDesc("Clear failure cooldowns so failed placeholders retry immediately.")
+      .addButton((btn) =>
+        btn.setButtonText("Clear failure cooldowns").onClick(() => {
+          const count = this.plugin.hydrator.retryFailed();
+          new Notice(`Cleared ${count} failed hydration cooldown(s).`);
+        }),
+      );
+  }
+
+  private getLiveRule(ruleId: string): FolderRule | undefined {
+    return this.plugin.settings.rules.find((r) => r.id === ruleId);
+  }
+
+  private async updateRule(
+    ruleId: string,
+    mutate: (rule: FolderRule) => void,
+  ): Promise<void> {
+    const target = this.getLiveRule(ruleId);
+    if (!target) return;
+    mutate(target);
+    await this.plugin.saveSettings();
+  }
+
+  private renderRuleCard(
+    containerEl: HTMLElement,
+    rule: FolderRule,
+    index: number,
+  ): void {
+    const ruleId = rule.id;
+    const card = containerEl.createDiv({ cls: "aod-rule-card" });
+    const header = card.createDiv({ cls: "aod-rule-header" });
+    const titleEl = header.createSpan({
+      text: rule.localFolder || `Rule #${index + 1}`,
+    });
+
+    new Setting(card)
+      .setName("Enabled")
+      .addToggle((toggle) =>
+        toggle.setValue(rule.enabled).onChange(async (val) => {
+          await this.updateRule(ruleId, (r) => {
+            r.enabled = val;
+          });
+        }),
+      );
+
+    new Setting(card)
+      .setName("Local folder")
+      .setDesc("Vault-relative folder where 0-byte placeholders live.")
+      .addText((text) =>
+        text
+          .setPlaceholder("_ignore/assets")
+          .setValue(rule.localFolder)
+          .onChange(async (val) => {
+            const normalized = normalizeFolder(val);
+            titleEl.setText(normalized || `Rule #${index + 1}`);
+            await this.updateRule(ruleId, (r) => {
+              r.localFolder = normalized;
+            });
+          }),
+      );
+
+    new Setting(card)
+      .setName("Remote base URL")
+      .setDesc("WebDAV/HTTP base URL mapped to the local folder.")
+      .addText((text) => {
+        text
+          .setPlaceholder("https://example.com/dav/assets")
+          .setValue(rule.remoteBaseUrl)
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              r.remoteBaseUrl = val.trim().replace(/\/+$/, "");
+            });
+          });
+        text.inputEl.style.width = "100%";
+      });
+
+    new Setting(card)
+      .setName("Authentication")
+      .addDropdown((dd) =>
+        dd
+          .addOption("none", "None (Public)")
+          .addOption("basic", "Basic Auth (Username + Password)")
+          .addOption("header", "Custom Header")
+          .setValue(rule.authType)
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              r.authType = sanitizeAuthType(val);
+            });
+            this.display();
+          }),
+      );
+
+    if (rule.authType === "basic") {
+      new Setting(card).setName("Username").addText((text) =>
+        text
+          .setPlaceholder("username")
+          .setValue(rule.username ?? "")
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              r.username = val;
+            });
+          }),
+      );
+      new Setting(card).setName("Password").addText((text) => {
+        text.inputEl.type = "password";
+        text
+          .setPlaceholder("password")
+          .setValue(rule.password ?? "")
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              r.password = val;
+            });
+          });
+      });
+    } else if (rule.authType === "header") {
+      new Setting(card).setName("Header name").addText((text) =>
+        text
+          .setPlaceholder("Authorization")
+          .setValue(rule.headerName ?? "")
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              r.headerName = val.trim();
+            });
+          }),
+      );
+      new Setting(card).setName("Header value").addText((text) => {
+        text.inputEl.type = "password";
+        text
+          .setPlaceholder("Bearer ...")
+          .setValue(rule.headerValue ?? "")
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              r.headerValue = val;
+            });
+          });
+      });
+    }
+
+    const footer = card.createDiv({ cls: "aod-rule-footer" });
+    const leftActions = footer.createDiv({ cls: "aod-rule-actions-left" });
+
+    const updateBtn = leftActions.createEl("button", {
+      text: "Update placeholders",
+      cls: "mod-cta aod-btn-update",
+    });
+    updateBtn.addEventListener("click", async () => {
+      const live = this.getLiveRule(ruleId);
+      if (!live) return;
+      updateBtn.disabled = true;
+      try {
+        await this.plugin.updateRulePlaceholders(live);
+      } finally {
+        updateBtn.disabled = false;
+      }
+    });
+
+    const dehydrateBtn = leftActions.createEl("button", {
+      text: "Dehydrate",
+      cls: "aod-btn-dehydrate",
+    });
+    dehydrateBtn.addEventListener("click", async () => {
+      const live = this.getLiveRule(ruleId);
+      if (!live) return;
+      dehydrateBtn.disabled = true;
+      try {
+        await this.plugin.dehydrateRule(live);
+        this.display();
+      } finally {
+        dehydrateBtn.disabled = false;
+      }
+    });
+
+    const removeBtn = footer.createEl("button", {
+      text: "Remove",
+      cls: "mod-warning aod-btn-remove",
+    });
+    removeBtn.addEventListener("click", async () => {
+      this.plugin.settings.rules = this.plugin.settings.rules.filter(
+        (r) => r.id !== ruleId,
+      );
+      await this.plugin.saveSettings();
+      this.display();
+    });
+  }
+}

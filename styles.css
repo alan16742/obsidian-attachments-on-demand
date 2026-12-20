@@ -1,0 +1,60 @@
+.aod-rule-card {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  background: var(--background-secondary);
+}
+
+.aod-rule-card .setting-item {
+  border-top: none;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.aod-rule-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  font-weight: 600;
+  word-break: break-all;
+}
+
+.aod-rule-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.aod-rule-actions-left {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aod-btn-dehydrate {
+  background-color: color-mix(in srgb, var(--color-orange, #d97706) 18%, transparent);
+  color: var(--color-orange, #d97706);
+  border: 1px solid color-mix(in srgb, var(--color-orange, #d97706) 50%, transparent);
+}
+
+.aod-btn-dehydrate:hover {
+  background-color: color-mix(in srgb, var(--color-orange, #d97706) 28%, transparent);
+}
+
+.aod-warning-box {
+  padding: 10px 12px;
+  border-radius: 6px;
+  border-left: 3px solid var(--text-warning);
+  background: var(--background-secondary);
+  margin-bottom: 14px;
+  font-size: var(--font-ui-small);
+}

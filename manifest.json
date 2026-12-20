@@ -1,0 +1,9 @@
+{
+  "id": "attachments-on-demand",
+  "name": "Attachments On-Demand",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "On-demand hydration for 0-byte placeholder attachments mapped to remote WebDAV/HTTP folders, with local space reclamation.",
+  "author": "alan16742",
+  "isDesktopOnly": false
+}

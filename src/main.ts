@@ -1,19 +1,25 @@
 import { around } from "monkey-around";
 import { Notice, Plugin, type TFile, type Vault } from "obsidian";
+import { dehydrateRuleFolder } from "./cache";
+import { promptConfirmManualUpdate } from "./confirm-modal";
 import { PlaceholderHydrator } from "./hydrator";
-import { normalizeBaseUrl, normalizeFolder } from "./placeholder";
+import {
+  createObsidianLocalDeletePolicy,
+  getLocalDeleteMode,
+} from "./local-delete";
+import { isRuleConfigured } from "./placeholder";
 import {
   AttachmentsOnDemandSettingTab,
   formatBytes,
   sanitizeSettings,
 } from "./settings";
+import { syncPlaceholdersForRule } from "./sync/placeholder-sync";
 import type {
   AttachmentsOnDemandSettings,
   DehydrateSummary,
   FolderRule,
   SyncRuleSummary,
 } from "./types";
-import { dehydrateRuleFolder, syncPlaceholdersForRule } from "./webdav";
 
 export default class AttachmentsOnDemandPlugin extends Plugin {
   settings!: AttachmentsOnDemandSettings;
@@ -92,24 +98,6 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     });
   }
 
-  private async trashLocalFileByUserSetting(file: TFile): Promise<void> {
-    const fileManager = this.app.fileManager as unknown as {
-      trashFile?: (f: TFile) => Promise<boolean>;
-    };
-    if (typeof fileManager?.trashFile === "function") {
-      await fileManager.trashFile(file);
-      return;
-    }
-    const trashOption = (
-      this.app.vault as unknown as { getConfig?: (key: string) => unknown }
-    ).getConfig?.("trashOption");
-    if (trashOption === "none") {
-      await this.app.vault.delete(file);
-    } else {
-      await this.app.vault.trash(file, trashOption === "system");
-    }
-  }
-
   private formatSyncSummaryNotice(
     label: string,
     summary: SyncRuleSummary,
@@ -132,13 +120,25 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
 
   async updateRulePlaceholders(
     rule: FolderRule,
-    options: { quiet?: boolean } = {},
-  ): Promise<SyncRuleSummary> {
+    options: { quiet?: boolean; skipConfirm?: boolean } = {},
+  ): Promise<SyncRuleSummary | null> {
     const quiet = Boolean(options.quiet);
+    const skipConfirm = Boolean(options.skipConfirm);
+    if (!quiet && !skipConfirm) {
+      const confirmed = await promptConfirmManualUpdate(
+        this.app,
+        getLocalDeleteMode(this.app),
+      );
+      if (!confirmed || this.unloading) return null;
+    }
+
     const label = rule.localFolder || rule.id;
     if (!quiet) {
       new Notice(`Attachments On-Demand: updating placeholders for "${label}"...`);
     }
+    const deletePolicy = createObsidianLocalDeletePolicy(this.app, {
+      pruneLocalFiles: !quiet,
+    });
     const summary = await syncPlaceholdersForRule(
       this.app.vault,
       rule,
@@ -148,9 +148,10 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         log: (m, ...a) => this.hydrator.log(m, ...a),
         allRules: this.settings.rules,
         protectedPaths: this.hydrator.getPendingPaths(),
-        trashFile: (file) => this.trashLocalFileByUserSetting(file),
+        deletePolicy,
       },
     );
+
     const hasChanges =
       summary.created > 0 ||
       summary.removedPlaceholders > 0 ||
@@ -181,7 +182,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       return [];
     }
     const enabledRules = this.settings.rules.filter(
-      (r) => r.enabled && r.localFolder && r.remoteBaseUrl,
+      (r) => r.enabled && isRuleConfigured(r),
     );
     if (enabledRules.length === 0) {
       if (!quiet) {
@@ -189,12 +190,25 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       }
       return [];
     }
+
+    if (!quiet) {
+      const confirmed = await promptConfirmManualUpdate(
+        this.app,
+        getLocalDeleteMode(this.app),
+      );
+      if (!confirmed || this.unloading) return [];
+    }
+
     this.isSyncingPlaceholders = true;
     try {
       const results: SyncRuleSummary[] = [];
       for (const rule of enabledRules) {
         if (this.unloading) break;
-        results.push(await this.updateRulePlaceholders(rule, { quiet }));
+        const summary = await this.updateRulePlaceholders(rule, {
+          quiet,
+          skipConfirm: true,
+        });
+        if (summary) results.push(summary);
       }
       return results;
     } finally {
@@ -204,12 +218,9 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
 
   async dehydrateRule(rule: FolderRule): Promise<DehydrateSummary> {
     const label = rule.localFolder || rule.id;
-    if (
-      !normalizeFolder(rule.localFolder) ||
-      !normalizeBaseUrl(rule.remoteBaseUrl)
-    ) {
+    if (!isRuleConfigured(rule)) {
       new Notice(
-        `Attachments On-Demand ("${label}"): rule needs a valid local folder and remote base URL before dehydrating.`,
+        `Attachments On-Demand ("${label}"): rule needs valid local folder and remote settings before dehydrating.`,
       );
       return { dehydratedFiles: 0, reclaimedBytes: 0 };
     }
@@ -272,10 +283,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       name: "Dehydrate all folders",
       callback: async () => {
         const enabledRules = this.settings.rules.filter(
-          (r) =>
-            r.enabled &&
-            Boolean(normalizeFolder(r.localFolder)) &&
-            Boolean(normalizeBaseUrl(r.remoteBaseUrl)),
+          (r) => r.enabled && isRuleConfigured(r),
         );
         if (enabledRules.length === 0) {
           new Notice("Attachments On-Demand: no enabled folder mapping rules configured.");

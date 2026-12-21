@@ -5,16 +5,16 @@ import {
   getRuleTempDir,
   HydrationCancelledError,
   type DownloadProgress,
-  type RequestUrlFn,
 } from "./downloader";
 import { isExtensionAllowed, resolveRemoteTarget } from "./placeholder";
+import type { RequestUrlFn } from "./providers";
 import { isPdfFile, SentinelRegistry } from "./sentinel";
 import type {
   AttachmentsOnDemandSettings,
   DehydrateSummary,
   HydrateOutcome,
 } from "./types";
-import { enforceLocalCacheLimit } from "./webdav";
+import { enforceLocalCacheLimit } from "./cache";
 
 const RECENT_HYDRATION_GRACE_MS = 10_000;
 

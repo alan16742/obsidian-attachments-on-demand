@@ -10,6 +10,7 @@
     "typecheck": "tsc -noEmit -skipLibCheck"
   },
   "dependencies": {
+    "aws4fetch": "^1.0.20",
     "monkey-around": "^3.0.0"
   },
   "devDependencies": {

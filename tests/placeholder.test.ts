@@ -3,15 +3,18 @@ import {
   buildRuleAuthHeaders,
   encodePathSegments,
   isExtensionAllowed,
+  isRuleConfigured,
   parseContentRange,
+  redactRuleSecrets,
   resolveRemoteTarget,
   validateDownloadPayload,
 } from "../src/placeholder";
-import type { FolderRule } from "../src/types";
+import type { FolderRule, S3Rule, WebDavRule } from "../src/types";
 
-const sampleRules: FolderRule[] = [
+const sampleRules: WebDavRule[] = [
   {
     id: "r1",
+    provider: "webdav",
     localFolder: "_ignore/assets",
     remoteBaseUrl: "https://example.com/dav/assets/",
     enabled: true,
@@ -22,6 +25,7 @@ const sampleRules: FolderRule[] = [
   },
   {
     id: "r2",
+    provider: "webdav",
     localFolder: "_ignore/assets/special",
     remoteBaseUrl: "https://cdn.example.com/special",
     enabled: true,
@@ -32,6 +36,7 @@ const sampleRules: FolderRule[] = [
   },
   {
     id: "r3",
+    provider: "webdav",
     localFolder: "_ignore/disabled",
     remoteBaseUrl: "https://disabled.example.com",
     enabled: false,
@@ -98,8 +103,9 @@ describe("folder rule mapping & validation", () => {
     expect(buildRuleAuthHeaders(sampleRules[2])).toEqual({});
 
     // Combined Basic Auth + multiple Cloudflare Access headers
-    const cfRule: FolderRule = {
+    const cfRule: WebDavRule = {
       id: "cf",
+      provider: "webdav",
       localFolder: "_ignore/cf",
       remoteBaseUrl: "https://example.com/dav/cf",
       enabled: true,
@@ -120,7 +126,7 @@ describe("folder rule mapping & validation", () => {
     });
 
     // Explicit custom Authorization overrides Basic Auth case-insensitively without duplicates
-    const overrideRule: FolderRule = {
+    const overrideRule: WebDavRule = {
       ...cfRule,
       customHeaders: {
         authorization: "Bearer custom-token",
@@ -131,6 +137,63 @@ describe("folder rule mapping & validation", () => {
       authorization: "Bearer custom-token",
       "CF-Access-Client-Id": "client-id-123",
     });
+  });
+
+  it("resolves S3 rules (path-style & virtual-host style), validates configuration, and redacts secrets", () => {
+    const s3PathRule: S3Rule = {
+      id: "s3-path",
+      provider: "s3",
+      localFolder: "_ignore/s3",
+      enabled: true,
+      endpoint: "http://127.0.0.1:9000/",
+      region: "us-east-1",
+      bucket: "media",
+      prefix: "/vault/assets/",
+      accessKeyId: "AKIA_TEST_KEY",
+      secretAccessKey: "SUPER_SECRET_KEY",
+      sessionToken: "TEMP_SESSION_TOK",
+      pathStyle: true,
+      customHeaders: {},
+    };
+    const s3VhostRule: S3Rule = {
+      ...s3PathRule,
+      id: "s3-vhost",
+      localFolder: "_ignore/s3/sub",
+      endpoint: "https://s3.us-west-2.amazonaws.com",
+      region: "us-west-2",
+      bucket: "my-bucket",
+      prefix: "",
+      pathStyle: false,
+    };
+
+    expect(isRuleConfigured(s3PathRule)).toBe(true);
+    expect(isRuleConfigured({ ...s3PathRule, secretAccessKey: "" })).toBe(false);
+
+    const t1 = resolveRemoteTarget(
+      "_ignore/s3/pics/photo (1) + 12月.jpg",
+      [s3PathRule, s3VhostRule],
+    );
+    expect(t1?.rule.id).toBe("s3-path");
+    expect(t1?.remoteUrl).toBe(
+      "http://127.0.0.1:9000/media/vault/assets/pics/photo%20%281%29%20%2B%2012%E6%9C%88.jpg",
+    );
+
+    const t2 = resolveRemoteTarget(
+      "_ignore/s3/sub/doc.pdf",
+      [s3PathRule, s3VhostRule],
+    );
+    expect(t2?.rule.id).toBe("s3-vhost");
+    expect(t2?.remoteUrl).toBe(
+      "https://my-bucket.s3.us-west-2.amazonaws.com/doc.pdf",
+    );
+
+    const redacted = redactRuleSecrets(
+      "auth failed for AKIA_TEST_KEY / SUPER_SECRET_KEY / TEMP_SESSION_TOK",
+      s3PathRule,
+    );
+    expect(redacted).not.toContain("AKIA_TEST_KEY");
+    expect(redacted).not.toContain("SUPER_SECRET_KEY");
+    expect(redacted).not.toContain("TEMP_SESSION_TOK");
   });
 
   it("parses Content-Range headers strictly", () => {

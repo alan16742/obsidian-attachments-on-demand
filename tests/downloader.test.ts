@@ -7,6 +7,7 @@ import type { AttachmentsOnDemandSettings, FolderRule } from "../src/types";
 
 const testRule: FolderRule = {
   id: "r1",
+  provider: "webdav",
   localFolder: "_ignore/assets",
   remoteBaseUrl: "https://example.com/dav/assets",
   enabled: true,

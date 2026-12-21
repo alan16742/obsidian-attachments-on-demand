@@ -1,6 +1,6 @@
 # Attachments On-Demand
 
-On-demand hydration for **0-byte placeholder attachment files** mapped to remote WebDAV/HTTP folder rules in Obsidian (Desktop & Mobile).
+On-demand hydration for **0-byte placeholder attachment files** mapped to remote WebDAV/HTTP or S3-compatible object storage folder rules in Obsidian (Desktop & Mobile).
 
 ## Demo
 
@@ -12,11 +12,12 @@ Opening a note that embeds a **0-byte placeholder** (`_ignore/assets/pics/202202
 
 ## Concept
 
-Instead of syncing gigabytes of binary attachments to mobile devices or storing URLs inside placeholder files, configure **Folder Mapping Rules** (`localFolder -> remoteBaseUrl`):
+Instead of syncing gigabytes of binary attachments to mobile devices or storing URLs inside placeholder files, configure **Folder Mapping Rules** (WebDAV/HTTP or S3-compatible storage such as AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, or `rclone serve s3`):
 
-- Example rule: `_ignore/assets` ↔ `https://example.com/dav/assets`
-- Any **0-byte empty file** inside `_ignore/assets/` with an allowed extension (e.g. `_ignore/assets/pics/20220223104737.png`) is recognized synchronously as a placeholder and mapped deterministically to `https://example.com/dav/assets/pics/20220223104737.png`.
-- Run **Update all placeholders** (or configure **Startup auto-update delay** to run it automatically once after Obsidian loads) to recursively scan (`PROPFIND Depth: 1`) remote directories, create missing 0-byte placeholders locally, and clean up local files missing from remote once the scan completes cleanly (0-byte placeholders are deleted directly; non-empty files follow your Obsidian deletion preference).
+- Example WebDAV rule: `_ignore/assets` ↔ `https://example.com/dav/assets`
+- Example S3 rule: `_ignore/s3-assets` ↔ `endpoint` + `bucket` + optional `prefix` (signed per request with AWS SigV4)
+- Any **0-byte empty file** inside `_ignore/assets/` with an allowed extension (e.g. `_ignore/assets/pics/20220223104737.png`) is recognized synchronously as a placeholder and mapped deterministically to its remote object URL.
+- Run **Update all placeholders** (or configure **Startup auto-update delay** to run it automatically once after Obsidian loads) to scan remote directories (`PROPFIND Depth: 1` for WebDAV or paginated `ListObjectsV2` for S3), create missing 0-byte placeholders locally, and clean up local files missing from remote once the scan completes cleanly (0-byte placeholders are deleted directly; non-empty local-only files are only cleaned on manual updates after confirmation and follow your Obsidian deletion preference).
 - When Obsidian renders an image, audio, video, or PDF embed/view:
   1. The plugin intercepts `app.vault.getResourcePath(file)` synchronously and returns a unique SVG loading sentinel.
   2. It downloads the real bytes (using HTTP `Range` chunked streaming with per-chunk retry, live progress notices for large files, and `adapter.appendBinary`), validates the payload, and commits the real file locally.

@@ -5,14 +5,17 @@ import type { FolderRule } from "../src/types";
 import {
   dehydrateRuleFolder,
   enforceLocalCacheLimit,
-  extractRelativePathFromHref,
   getCacheUsage,
+} from "../src/cache";
+import {
+  extractRelativePathFromHref,
   parsePropfindXml,
-  syncPlaceholdersForRule,
-} from "../src/webdav";
+} from "../src/providers/webdav";
+import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
 
 const sampleRule: FolderRule = {
   id: "r1",
+  provider: "webdav",
   localFolder: "_ignore/assets",
   remoteBaseUrl: "https://example.com/dav/assets",
   enabled: true,
@@ -177,6 +180,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
   it("enforces global LRU cache limit across multiple rules while protecting active/just-hydrated files", async () => {
     const ruleA: FolderRule = {
       id: "a",
+      provider: "webdav",
       localFolder: "_ignore/a",
       remoteBaseUrl: "https://example.com/a",
       enabled: true,
@@ -185,6 +189,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     };
     const ruleB: FolderRule = {
       id: "b",
+      provider: "webdav",
       localFolder: "_ignore/b",
       remoteBaseUrl: "https://example.com/b",
       enabled: true,
@@ -193,6 +198,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     };
     const ruleDisabled: FolderRule = {
       id: "c",
+      provider: "webdav",
       localFolder: "_ignore/c",
       remoteBaseUrl: "https://example.com/c",
       enabled: false,
@@ -258,6 +264,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
   it("deletes stale 0-byte placeholders directly, removes local-only non-empty files via trashFile, and preserves nested-rule/protected/non-allowed files", async () => {
     const childRule: FolderRule = {
       id: "r-child",
+      provider: "webdav",
       localFolder: "_ignore/assets/private",
       remoteBaseUrl: "https://example.com/dav/private",
       enabled: true,
@@ -332,9 +339,12 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
         requestFn,
         allRules: [sampleRule, childRule],
         protectedPaths: new Set(["_ignore/assets/hydrating.png"]),
-        trashFile: async (file) => {
-          trashedPaths.push(file.path);
-          tfiles.delete(file.path);
+        deletePolicy: {
+          deletePlaceholder: (file) => vault.delete(file),
+          removeLocalFile: async (file) => {
+            trashedPaths.push(file.path);
+            tfiles.delete(file.path);
+          },
         },
       },
     );
@@ -416,8 +426,11 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       ["jpg", "png"],
       {
         requestFn,
-        trashFile: async (file) => {
-          trashedPaths.push(file.path);
+        deletePolicy: {
+          deletePlaceholder: (file) => vault.delete(file),
+          removeLocalFile: async (file) => {
+            trashedPaths.push(file.path);
+          },
         },
       },
     );
@@ -500,5 +513,63 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(f3.stat.size).toBe(4000); // skipped because became pending mid-loop!
     expect(f4.stat.size).toBe(0); // dehydrated instead
     expect(logged.length).toBe(1);
+  });
+
+  it("skips removing non-empty local-only files when deletePolicy omits removeLocalFile while still cleaning stale 0-byte placeholders", async () => {
+    const stalePlaceholder = new TFile("_ignore/assets/stale.png", 0);
+    const localKeep = new TFile("_ignore/assets/local-only.jpg", 2048);
+    const tfiles = new Map<string, TFile>([
+      [stalePlaceholder.path, stalePlaceholder],
+      [localKeep.path, localKeep],
+    ]);
+
+    const deletedPaths: string[] = [];
+    const trashedPaths: string[] = [];
+    const vault = {
+      adapter: {
+        async exists(p: string) {
+          return tfiles.has(p);
+        },
+        async mkdir() {},
+      },
+      async createFolder() {},
+      async createBinary() {},
+      async delete(file: TFile) {
+        deletedPaths.push(file.path);
+        tfiles.delete(file.path);
+      },
+      getFiles() {
+        return Array.from(tfiles.values());
+      },
+    } as unknown as Vault;
+
+    const requestFn = async (): Promise<RequestUrlResponse> => ({
+      status: 207,
+      headers: {},
+      text: `
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/dav/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+        </D:multistatus>`,
+      arrayBuffer: new ArrayBuffer(0),
+      json: null,
+    });
+
+    const summary = await syncPlaceholdersForRule(
+      vault,
+      sampleRule,
+      ["jpg", "png"],
+      {
+        requestFn,
+        deletePolicy: {
+          deletePlaceholder: (file) => vault.delete(file),
+        },
+      },
+    );
+
+    expect(summary.removedPlaceholders).toBe(1);
+    expect(summary.removedLocalFiles).toBe(0);
+    expect(deletedPaths).toEqual([stalePlaceholder.path]);
+    expect(trashedPaths).toEqual([]);
+    expect(tfiles.has(localKeep.path)).toBe(true);
   });
 });

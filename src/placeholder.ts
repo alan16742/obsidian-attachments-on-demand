@@ -1,4 +1,9 @@
-import type { FolderRule, ResolvedRemoteTarget } from "./types";
+import type {
+  FolderRule,
+  ResolvedRemoteTarget,
+  S3Rule,
+  WebDavRule,
+} from "./types";
 
 const HTML_EXTENSIONS = new Set(["html", "htm", "xhtml"]);
 const BINARY_MEDIA_EXTENSIONS = new Set([
@@ -86,6 +91,98 @@ export function encodePathSegments(relativePath: string): string {
     .join("/");
 }
 
+export function encodeS3PathSegments(path: string): string {
+  return path
+    .split("/")
+    .filter((seg) => seg.length > 0)
+    .map((seg) =>
+      encodeURIComponent(seg).replace(
+        /[!'()*]/g,
+        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+      ),
+    )
+    .join("/");
+}
+
+export function normalizeS3Bucket(bucket: string): string {
+  return bucket.trim().replace(/^\/+/, "").replace(/\/+$/, "");
+}
+
+export function normalizeS3Prefix(prefix: string): string {
+  return normalizeFolder(prefix);
+}
+
+/**
+ * Builds the bucket base URL for an S3 rule, supporting both path-style
+ * (endpoint/bucket) and virtual-host style (bucket.endpoint).
+ * Returns "" if endpoint or bucket is invalid.
+ */
+export function buildS3BucketBaseUrl(rule: S3Rule): string {
+  const endpoint = normalizeBaseUrl(rule.endpoint);
+  const bucket = normalizeS3Bucket(rule.bucket);
+  if (!endpoint || !bucket || /[\\/\s?#]/.test(bucket)) {
+    return "";
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(endpoint);
+  } catch {
+    return "";
+  }
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  if (rule.pathStyle) {
+    return `${parsed.origin}${basePath}/${encodeS3PathSegments(bucket)}`;
+  }
+  // Virtual-host style cannot prepend subdomain to IPv6 bracket literals or bucket with ':'
+  if (parsed.hostname.startsWith("[") || bucket.includes(":")) {
+    return "";
+  }
+  return `${parsed.protocol}//${bucket}.${parsed.host}${basePath}`;
+}
+
+export function buildS3ObjectUrl(rule: S3Rule, relativePath: string): string {
+  const bucketBase = buildS3BucketBaseUrl(rule);
+  if (!bucketBase) return "";
+  const prefix = normalizeS3Prefix(rule.prefix);
+  const key = prefix ? `${prefix}/${relativePath}` : relativePath;
+  return `${bucketBase}/${encodeS3PathSegments(key)}`;
+}
+
+export function isWebDavRule(rule: FolderRule): rule is WebDavRule {
+  return rule.provider === "webdav";
+}
+
+export function isS3Rule(rule: FolderRule): rule is S3Rule {
+  return rule.provider === "s3";
+}
+
+/**
+ * Checks whether a rule has valid localFolder and remote backend configuration.
+ */
+export function isRuleConfigured(rule: FolderRule): boolean {
+  if (!normalizeFolder(rule.localFolder)) return false;
+  if (isS3Rule(rule)) {
+    return (
+      Boolean(buildS3BucketBaseUrl(rule)) &&
+      Boolean(rule.accessKeyId?.trim()) &&
+      Boolean(rule.secretAccessKey)
+    );
+  }
+  return Boolean(normalizeBaseUrl(rule.remoteBaseUrl));
+}
+
+export function buildRemoteUrlForRule(
+  rule: FolderRule,
+  relativePath: string,
+): string {
+  if (isS3Rule(rule)) {
+    return buildS3ObjectUrl(rule, relativePath);
+  }
+  const baseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
+  if (!baseUrl) return "";
+  return `${baseUrl}/${encodePathSegments(relativePath)}`;
+}
+
 /**
  * Matches a vault-relative file path against enabled FolderRules using
  * longest localFolder prefix match, and derives its deterministic remote URL.
@@ -100,9 +197,8 @@ export function resolveRemoteTarget(
 
   for (const rule of rules) {
     if (!rule.enabled) continue;
+    if (!isRuleConfigured(rule)) continue;
     const folder = normalizeFolder(rule.localFolder);
-    const baseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
-    if (!folder || !baseUrl) continue;
 
     if (
       normalizedPath.startsWith(folder + "/") &&
@@ -118,8 +214,8 @@ export function resolveRemoteTarget(
   const relativePath = normalizedPath.slice(bestPrefixLen + 1);
   if (!relativePath) return null;
 
-  const baseUrl = normalizeBaseUrl(bestRule.remoteBaseUrl);
-  const remoteUrl = `${baseUrl}/${encodePathSegments(relativePath)}`;
+  const remoteUrl = buildRemoteUrlForRule(bestRule, relativePath);
+  if (!remoteUrl) return null;
 
   return {
     rule: bestRule,
@@ -140,7 +236,21 @@ export function encodeBasicAuth(username: string, password: string): string {
   return `Basic ${Buffer.from(bytes).toString("base64")}`;
 }
 
-export function buildRuleAuthHeaders(rule: FolderRule): Record<string, string> {
+export function setHeaderIgnoreCase(
+  headers: Record<string, string>,
+  name: string,
+  value: string,
+): void {
+  const lower = name.toLowerCase();
+  for (const existingKey of Object.keys(headers)) {
+    if (existingKey.toLowerCase() === lower) {
+      delete headers[existingKey];
+    }
+  }
+  headers[name] = value;
+}
+
+export function buildRuleAuthHeaders(rule: WebDavRule): Record<string, string> {
   const headers: Record<string, string> = {};
   if (rule.useBasicAuth && (rule.username || rule.password)) {
     headers["Authorization"] = encodeBasicAuth(
@@ -153,17 +263,31 @@ export function buildRuleAuthHeaders(rule: FolderRule): Record<string, string> {
       const name = rawName.trim();
       const value = typeof rawValue === "string" ? rawValue : "";
       if (!name || !value) continue;
-
-      const lower = name.toLowerCase();
-      for (const existingKey of Object.keys(headers)) {
-        if (existingKey.toLowerCase() === lower) {
-          delete headers[existingKey];
-        }
-      }
-      headers[name] = value;
+      setHeaderIgnoreCase(headers, name, value);
     }
   }
   return headers;
+}
+
+/**
+ * Redacts any credentials from a rule that might accidentally appear in error messages.
+ */
+export function redactRuleSecrets(message: string, rule: FolderRule): string {
+  let out = message;
+  const secrets: string[] = [];
+  if (isS3Rule(rule)) {
+    if (rule.accessKeyId) secrets.push(rule.accessKeyId);
+    if (rule.secretAccessKey) secrets.push(rule.secretAccessKey);
+    if (rule.sessionToken) secrets.push(rule.sessionToken);
+  } else {
+    if (rule.password) secrets.push(rule.password);
+  }
+  for (const secret of secrets) {
+    if (secret && secret.length > 0) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  return out;
 }
 
 export interface ContentRangeInfo {

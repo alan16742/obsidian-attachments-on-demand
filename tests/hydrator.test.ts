@@ -7,6 +7,7 @@ import type { FolderRule } from "../src/types";
 
 const sampleRule: FolderRule = {
   id: "r1",
+  provider: "webdav",
   localFolder: "_ignore/assets",
   remoteBaseUrl: "https://example.com/dav/assets",
   enabled: true,
@@ -450,6 +451,7 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
   it("cleanupStaleTempFiles cleans stale .part files across all configured rule .aod-tmp dirs", async () => {
     const secondRule: FolderRule = {
       id: "r2",
+      provider: "webdav",
       localFolder: "_ignore/docs",
       remoteBaseUrl: "https://example.com/dav/docs",
       enabled: false,

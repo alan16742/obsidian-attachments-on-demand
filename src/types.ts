@@ -1,23 +1,52 @@
 import type { DataAdapter } from "obsidian";
 
-export interface FolderRule {
+export type RemoteProviderId = "webdav" | "s3";
+
+export interface BaseRule {
   id: string;
+  provider: RemoteProviderId;
   /** Vault-relative folder path (e.g. "_ignore/assets"). */
   localFolder: string;
-  /** Remote base URL mapped to localFolder (e.g. "https://example.com/dav/assets"). */
-  remoteBaseUrl: string;
   /** Whether this rule participates in hydration and batch scanning. */
   enabled: boolean;
+  /** Optional custom HTTP headers sent with every request. */
+  customHeaders: Record<string, string>;
+}
+
+export interface WebDavRule extends BaseRule {
+  provider: "webdav";
+  /** Remote base URL mapped to localFolder (e.g. "https://example.com/dav/assets"). */
+  remoteBaseUrl: string;
   /** Whether to send HTTP Basic Auth using username and password. */
   useBasicAuth: boolean;
   username?: string;
   password?: string;
-  /** Optional custom HTTP headers sent with every request (can be combined with Basic Auth). */
-  customHeaders: Record<string, string>;
 }
 
+export interface S3Rule extends BaseRule {
+  provider: "s3";
+  /** S3-compatible endpoint URL (e.g. "https://s3.us-east-1.amazonaws.com" or "http://127.0.0.1:9000"). */
+  endpoint: string;
+  /** AWS region (e.g. "us-east-1" or "auto" for Cloudflare R2). */
+  region: string;
+  /** S3 bucket name. */
+  bucket: string;
+  /** Optional key prefix inside the bucket (normalized without leading/trailing slashes). */
+  prefix: string;
+  /** AWS Access Key ID. */
+  accessKeyId: string;
+  /** AWS Secret Access Key. */
+  secretAccessKey: string;
+  /** Optional AWS Session Token (STS temporary credentials). */
+  sessionToken?: string;
+  /** Use path-style URLs (endpoint/bucket/key) instead of virtual-host style (bucket.endpoint/key). */
+  pathStyle: boolean;
+}
+
+export type FolderRule = WebDavRule | S3Rule;
+
 export interface AttachmentsOnDemandSettings {
-  /** Local folder -> remote base URL mapping rules. */
+  /** Local folder -> remote storage mapping rules. */
   rules: FolderRule[];
   /** File extensions eligible for placeholder creation & hydration (lowercase, no leading dot). */
   extensions: string[];

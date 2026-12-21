@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_SETTINGS, sanitizeSettings } from "../src/settings";
 
 describe("settings sanitization", () => {
-  it("sanitizes autoUpdateDelaySeconds and rule customHeaders bounds", () => {
+  it("sanitizes autoUpdateDelaySeconds, WebDAV rules, customHeaders, and drops rules without valid provider", () => {
     expect(DEFAULT_SETTINGS.autoUpdateDelaySeconds).toBe(10);
     expect(sanitizeSettings(null).autoUpdateDelaySeconds).toBe(10);
     expect(
@@ -19,6 +19,7 @@ describe("settings sanitization", () => {
       rules: [
         {
           id: "r1",
+          provider: "webdav",
           localFolder: "/_ignore/assets/",
           remoteBaseUrl: "https://example.com/dav/assets/",
           enabled: true,
@@ -31,12 +32,91 @@ describe("settings sanitization", () => {
             "CF-Access-Client-Secret": "sec-2",
           },
         },
+        {
+          id: "invalid-no-provider",
+          localFolder: "_ignore/legacy",
+          remoteBaseUrl: "https://example.com/legacy",
+        },
       ],
     });
-    expect(sanitized.rules[0].useBasicAuth).toBe(true);
-    expect(sanitized.rules[0].customHeaders).toEqual({
+
+    expect(sanitized.rules).toHaveLength(1);
+    const rule = sanitized.rules[0];
+    expect(rule.provider).toBe("webdav");
+    if (rule.provider === "webdav") {
+      expect(rule.localFolder).toBe("_ignore/assets");
+      expect(rule.remoteBaseUrl).toBe("https://example.com/dav/assets");
+      expect(rule.useBasicAuth).toBe(true);
+      expect(rule.username).toBe("u");
+      expect(rule.password).toBe("p");
+    }
+    expect(rule.customHeaders).toEqual({
       "CF-Access-Client-Id": "id-1",
       "CF-Access-Client-Secret": "sec-2",
+    });
+  });
+
+  it("sanitizes S3 rules with normalized endpoint, bucket, prefix, and pathStyle defaults", () => {
+    const sanitized = sanitizeSettings({
+      rules: [
+        {
+          id: "s3-1",
+          provider: "s3",
+          localFolder: "/_ignore/s3-media/",
+          enabled: true,
+          endpoint: "https://s3.us-east-1.amazonaws.com/",
+          region: " us-east-1 ",
+          bucket: "/my-bucket/",
+          prefix: "/vault/media/",
+          accessKeyId: " AKIA123 ",
+          secretAccessKey: "secret-val",
+          sessionToken: " tok-1 ",
+          pathStyle: false,
+          customHeaders: { "X-Custom": "1" },
+        },
+        {
+          id: "s3-defaults",
+          provider: "s3",
+          localFolder: "_ignore/minio",
+          endpoint: "http://127.0.0.1:9000",
+          bucket: "bkt",
+          accessKeyId: "minio",
+          secretAccessKey: "minio123",
+        },
+      ],
+    });
+
+    expect(sanitized.rules).toHaveLength(2);
+    expect(sanitized.rules[0]).toEqual({
+      id: "s3-1",
+      provider: "s3",
+      localFolder: "_ignore/s3-media",
+      enabled: true,
+      endpoint: "https://s3.us-east-1.amazonaws.com",
+      region: "us-east-1",
+      bucket: "my-bucket",
+      prefix: "vault/media",
+      accessKeyId: "AKIA123",
+      secretAccessKey: "secret-val",
+      sessionToken: "tok-1",
+      pathStyle: false,
+      customHeaders: { "X-Custom": "1" },
+    });
+
+    expect(sanitized.rules[1]).toEqual({
+      id: "s3-defaults",
+      provider: "s3",
+      localFolder: "_ignore/minio",
+      enabled: true,
+      endpoint: "http://127.0.0.1:9000",
+      region: "us-east-1",
+      bucket: "bkt",
+      prefix: "",
+      accessKeyId: "minio",
+      secretAccessKey: "minio123",
+      sessionToken: "",
+      pathStyle: true,
+      customHeaders: {},
     });
   });
 });

@@ -7,21 +7,22 @@ import {
   type Vault,
 } from "obsidian";
 import {
-  buildRuleAuthHeaders,
   getHeaderIgnoreCase,
   normalizeFolder,
   parseContentRange,
+  redactRuleSecrets,
   validateDownloadPayload,
 } from "./placeholder";
+import {
+  getProviderForRule,
+  type RemoteProvider,
+  type RequestUrlFn,
+} from "./providers";
 import type {
   ExtendedDataAdapter,
   FolderRule,
   AttachmentsOnDemandSettings,
 } from "./types";
-
-export type RequestUrlFn = (
-  request: RequestUrlParam,
-) => Promise<RequestUrlResponse>;
 
 export interface DownloadProgress {
   downloadedBytes: number;
@@ -37,6 +38,7 @@ export interface DownloadContext {
   log: (msg: string, ...args: unknown[]) => void;
   onProgress?: (progress: DownloadProgress) => void;
   requestFn?: RequestUrlFn;
+  provider?: RemoteProvider;
   /** Live set of in-flight .part paths so startup temp cleanup never deletes active downloads. */
   activeTempPaths?: Set<string>;
 }
@@ -46,7 +48,8 @@ const MAX_CHUNK_ATTEMPTS = 3;
 
 async function requestWithRetry(
   doRequest: RequestUrlFn,
-  param: RequestUrlParam,
+  buildParam: () => Promise<RequestUrlParam>,
+  rule: FolderRule,
   isCancelled: () => boolean,
   log: (msg: string, ...args: unknown[]) => void,
   label: string,
@@ -57,6 +60,7 @@ async function requestWithRetry(
       throw new HydrationCancelledError();
     }
     try {
+      const param = await buildParam();
       const res = await doRequest(param);
       if (
         !RETRYABLE_HTTP_STATUSES.has(res.status) ||
@@ -71,13 +75,17 @@ async function requestWithRetry(
       if (err instanceof HydrationCancelledError || isCancelled()) {
         throw new HydrationCancelledError();
       }
-      lastErr = err;
+      const safeErr =
+        err instanceof Error
+          ? new Error(redactRuleSecrets(err.message, rule))
+          : new Error(redactRuleSecrets(String(err), rule));
+      lastErr = safeErr;
       if (attempt === MAX_CHUNK_ATTEMPTS) {
-        throw err;
+        throw safeErr;
       }
       log(
         `${label}: network error (attempt ${attempt}/${MAX_CHUNK_ATTEMPTS}), retrying...`,
-        err,
+        safeErr.message,
       );
     }
     const delayMs = 400 * Math.pow(3, attempt - 1); // 400ms, 1200ms
@@ -255,6 +263,7 @@ export async function downloadAndHydrateFile(
 ): Promise<DownloadResult> {
   const { vault, settings, isCancelled, log } = ctx;
   const doRequest = ctx.requestFn ?? requestUrl;
+  const provider = ctx.provider ?? getProviderForRule(rule);
   const adapter = vault.adapter as ExtendedDataAdapter;
 
   if (isCancelled()) {
@@ -274,25 +283,29 @@ export async function downloadAndHydrateFile(
     Math.floor(settings.maxNonRangeFallbackMB * 1024 * 1024),
   );
 
-  const authHeaders = buildRuleAuthHeaders(rule);
-  const baseHeaders: Record<string, string> = {
-    "Accept-Encoding": "identity",
-    ...authHeaders,
+  const buildRangeRequest = async (rangeHeader: string): Promise<RequestUrlParam> => {
+    const prepared = await provider.prepareRequest(rule, {
+      url,
+      method: "GET",
+      headers: {
+        "Accept-Encoding": "identity",
+        Range: rangeHeader,
+      },
+    });
+    return {
+      url: prepared.url,
+      method: "GET",
+      headers: prepared.headers,
+      throw: false,
+    };
   };
 
   log("Starting Range probe:", file.path, "->", url);
 
   const firstRes = await requestWithRetry(
     doRequest,
-    {
-      url,
-      method: "GET",
-      headers: {
-        ...baseHeaders,
-        Range: `bytes=0-${chunkSize - 1}`,
-      },
-      throw: false,
-    },
+    () => buildRangeRequest(`bytes=0-${chunkSize - 1}`),
+    rule,
     isCancelled,
     log,
     `${file.name} chunk 0`,
@@ -447,15 +460,8 @@ export async function downloadAndHydrateFile(
         try {
           const res = await requestWithRetry(
             doRequest,
-            {
-              url,
-              method: "GET",
-              headers: {
-                ...baseHeaders,
-                Range: `bytes=${job.start}-${job.end}`,
-              },
-              throw: false,
-            },
+            () => buildRangeRequest(`bytes=${job.start}-${job.end}`),
+            rule,
             isCancelled,
             log,
             `${file.name} chunk ${job.index}`,

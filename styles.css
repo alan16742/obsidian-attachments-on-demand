@@ -103,3 +103,14 @@
   margin-bottom: 14px;
   font-size: var(--font-ui-small);
 }
+
+.aod-danger-box {
+  border-left-color: var(--text-error);
+}
+
+.aod-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+}

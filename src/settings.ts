@@ -5,14 +5,22 @@ import {
   PluginSettingTab,
   Setting,
 } from "obsidian";
+import { getCacheUsage } from "./cache";
 import {
   normalizeBaseUrl,
   normalizeExtension,
   normalizeFolder,
+  normalizeS3Bucket,
+  normalizeS3Prefix,
 } from "./placeholder";
-import { getCacheUsage } from "./webdav";
 import type AttachmentsOnDemandPlugin from "./main";
-import type { AttachmentsOnDemandSettings, FolderRule } from "./types";
+import type {
+  AttachmentsOnDemandSettings,
+  FolderRule,
+  RemoteProviderId,
+  S3Rule,
+  WebDavRule,
+} from "./types";
 
 export const DEFAULT_EXTENSIONS = [
   "png",
@@ -78,8 +86,79 @@ function sanitizeCustomHeaders(raw: unknown): Record<string, string> {
   return result;
 }
 
+function sanitizeRule(
+  raw: Record<string, unknown>,
+  idx: number,
+): FolderRule | null {
+  if (raw.provider !== "webdav" && raw.provider !== "s3") {
+    return null;
+  }
+
+  const id = typeof raw.id === "string" && raw.id ? raw.id : `rule-${idx + 1}`;
+  const localFolder =
+    typeof raw.localFolder === "string"
+      ? normalizeFolder(raw.localFolder)
+      : "";
+  const enabled = raw.enabled !== false;
+  const customHeaders = sanitizeCustomHeaders(raw.customHeaders);
+
+  if (raw.provider === "s3") {
+    const endpoint =
+      typeof raw.endpoint === "string"
+        ? normalizeBaseUrl(raw.endpoint) || raw.endpoint.trim()
+        : "";
+    const region =
+      typeof raw.region === "string" ? raw.region.trim() : "us-east-1";
+    const bucket =
+      typeof raw.bucket === "string" ? normalizeS3Bucket(raw.bucket) : "";
+    const prefix =
+      typeof raw.prefix === "string" ? normalizeS3Prefix(raw.prefix) : "";
+    const accessKeyId =
+      typeof raw.accessKeyId === "string" ? raw.accessKeyId.trim() : "";
+    const secretAccessKey =
+      typeof raw.secretAccessKey === "string" ? raw.secretAccessKey : "";
+    const sessionToken =
+      typeof raw.sessionToken === "string" ? raw.sessionToken.trim() : "";
+    const pathStyle =
+      typeof raw.pathStyle === "boolean" ? raw.pathStyle : true;
+
+    const s3Rule: S3Rule = {
+      id,
+      provider: "s3",
+      localFolder,
+      enabled,
+      endpoint,
+      region,
+      bucket,
+      prefix,
+      accessKeyId,
+      secretAccessKey,
+      sessionToken,
+      pathStyle,
+      customHeaders,
+    };
+    return s3Rule;
+  }
+
+  const webDavRule: WebDavRule = {
+    id,
+    provider: "webdav",
+    localFolder,
+    remoteBaseUrl:
+      typeof raw.remoteBaseUrl === "string"
+        ? normalizeBaseUrl(raw.remoteBaseUrl) || raw.remoteBaseUrl.trim()
+        : "",
+    enabled,
+    useBasicAuth: Boolean(raw.useBasicAuth),
+    username: typeof raw.username === "string" ? raw.username : "",
+    password: typeof raw.password === "string" ? raw.password : "",
+    customHeaders,
+  };
+  return webDavRule;
+}
+
 export function sanitizeSettings(
-  raw: Partial<AttachmentsOnDemandSettings> | null | undefined,
+  raw: Partial<AttachmentsOnDemandSettings> | Record<string, unknown> | null | undefined,
 ): AttachmentsOnDemandSettings {
   const merged = Object.assign({}, DEFAULT_SETTINGS, raw ?? {});
 
@@ -94,24 +173,12 @@ export function sanitizeSettings(
     : [...DEFAULT_EXTENSIONS];
 
   const rules: FolderRule[] = Array.isArray(merged.rules)
-    ? merged.rules
-        .filter((r): r is FolderRule => Boolean(r && typeof r === "object"))
-        .map((r, idx) => ({
-          id: typeof r.id === "string" && r.id ? r.id : `rule-${idx + 1}`,
-          localFolder:
-            typeof r.localFolder === "string"
-              ? normalizeFolder(r.localFolder)
-              : "",
-          remoteBaseUrl:
-            typeof r.remoteBaseUrl === "string"
-              ? normalizeBaseUrl(r.remoteBaseUrl) || r.remoteBaseUrl.trim()
-              : "",
-          enabled: r.enabled !== false,
-          useBasicAuth: Boolean(r.useBasicAuth),
-          username: typeof r.username === "string" ? r.username : "",
-          password: typeof r.password === "string" ? r.password : "",
-          customHeaders: sanitizeCustomHeaders(r.customHeaders),
-        }))
+    ? (merged.rules as unknown[])
+        .filter((r): r is Record<string, unknown> =>
+          Boolean(r && typeof r === "object" && !Array.isArray(r)),
+        )
+        .map((r, idx) => sanitizeRule(r, idx))
+        .filter((r): r is FolderRule => r !== null)
     : [];
 
   return {
@@ -143,6 +210,41 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GiB`;
 }
 
+function switchRuleProvider(
+  rule: FolderRule,
+  nextProvider: RemoteProviderId,
+): FolderRule {
+  if (rule.provider === nextProvider) return rule;
+  if (nextProvider === "s3") {
+    return {
+      id: rule.id,
+      provider: "s3",
+      localFolder: rule.localFolder,
+      enabled: rule.enabled,
+      endpoint: "",
+      region: "us-east-1",
+      bucket: "",
+      prefix: "",
+      accessKeyId: "",
+      secretAccessKey: "",
+      sessionToken: "",
+      pathStyle: true,
+      customHeaders: { ...rule.customHeaders },
+    };
+  }
+  return {
+    id: rule.id,
+    provider: "webdav",
+    localFolder: rule.localFolder,
+    remoteBaseUrl: "",
+    enabled: rule.enabled,
+    useBasicAuth: false,
+    username: "",
+    password: "",
+    customHeaders: { ...rule.customHeaders },
+  };
+}
+
 export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   private readonly plugin: AttachmentsOnDemandPlugin;
 
@@ -158,8 +260,9 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     const warn = containerEl.createDiv({ cls: "aod-warning-box" });
     warn.setText(
       "Important: This plugin operates strictly one-way (cloud -> local). " +
-        "0-byte files inside configured rule folders are hydrated on demand by mapping their relative path to the rule's remote base URL. " +
-        "Exclude all rule folders in your sync plugins (e.g. Sync Engine, fast-note-sync) so hydrated files are never uploaded back.",
+        "0-byte files inside configured WebDAV or S3 rule folders are hydrated on demand. " +
+        "Exclude all rule folders in your sync plugins (e.g. Sync Engine, fast-note-sync) so hydrated files are never uploaded back. " +
+        "Note: WebDAV passwords and S3 credentials are saved in plain text in this plugin's data.json — avoid syncing data.json to untrusted locations and prefer read-only credentials.",
     );
 
     containerEl.createEl("h3", { text: "Folder Mapping Rules" });
@@ -177,6 +280,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           .onClick(async () => {
             this.plugin.settings.rules.push({
               id: `rule-${Date.now()}`,
+              provider: "webdav",
               localFolder: "_ignore/assets",
               remoteBaseUrl: "",
               enabled: true,
@@ -279,7 +383,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Allowed extensions")
       .setDesc(
-        "Comma-separated file extensions (without dots) eligible for WebDAV placeholder updates and on-demand hydration.",
+        "Comma-separated file extensions (without dots) eligible for remote placeholder updates and on-demand hydration.",
       )
       .addTextArea((text) => {
         text
@@ -393,7 +497,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Debug logging")
-      .setDesc("Log hydration and WebDAV scan details to the developer console.")
+      .setDesc("Log hydration and remote scan details to the developer console.")
       .addToggle((toggle) =>
         toggle
           .setValue(this.plugin.settings.debugLogging)
@@ -436,8 +540,9 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     const ruleId = rule.id;
     const card = containerEl.createDiv({ cls: "aod-rule-card" });
     const header = card.createDiv({ cls: "aod-rule-header" });
+    const providerTag = rule.provider === "s3" ? "[S3]" : "[WebDAV]";
     const titleEl = header.createSpan({
-      text: rule.localFolder || `Rule #${index + 1}`,
+      text: `${providerTag} ${rule.localFolder || `Rule #${index + 1}`}`,
     });
     new ExtraButtonComponent(header)
       .setIcon("trash-2")
@@ -461,6 +566,31 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       );
 
     new Setting(card)
+      .setName("Storage provider")
+      .setDesc("Choose WebDAV/HTTP or S3-compatible object storage (AWS S3, R2, MinIO, B2, etc.).")
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("webdav", "WebDAV / HTTP")
+          .addOption("s3", "S3-compatible")
+          .setValue(rule.provider)
+          .onChange(async (val) => {
+            const nextProvider: RemoteProviderId =
+              val === "s3" ? "s3" : "webdav";
+            const idx = this.plugin.settings.rules.findIndex(
+              (r) => r.id === ruleId,
+            );
+            if (idx >= 0) {
+              this.plugin.settings.rules[idx] = switchRuleProvider(
+                this.plugin.settings.rules[idx],
+                nextProvider,
+              );
+              await this.plugin.saveSettings();
+              this.display();
+            }
+          }),
+      );
+
+    new Setting(card)
       .setName("Local folder")
       .setDesc("Vault-relative folder where 0-byte placeholders live.")
       .addText((text) =>
@@ -469,62 +599,19 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           .setValue(rule.localFolder)
           .onChange(async (val) => {
             const normalized = normalizeFolder(val);
-            titleEl.setText(normalized || `Rule #${index + 1}`);
+            titleEl.setText(
+              `${providerTag} ${normalized || `Rule #${index + 1}`}`,
+            );
             await this.updateRule(ruleId, (r) => {
               r.localFolder = normalized;
             });
           }),
       );
 
-    new Setting(card)
-      .setName("Remote base URL")
-      .setDesc("WebDAV/HTTP base URL mapped to the local folder.")
-      .addText((text) => {
-        text
-          .setPlaceholder("https://example.com/dav/assets")
-          .setValue(rule.remoteBaseUrl)
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              r.remoteBaseUrl = val.trim().replace(/\/+$/, "");
-            });
-          });
-        text.inputEl.style.width = "100%";
-      });
-
-    new Setting(card)
-      .setName("Basic Auth")
-      .setDesc("Send HTTP Basic Auth credentials (can be combined with custom headers).")
-      .addToggle((toggle) =>
-        toggle.setValue(rule.useBasicAuth).onChange(async (val) => {
-          await this.updateRule(ruleId, (r) => {
-            r.useBasicAuth = val;
-          });
-          this.display();
-        }),
-      );
-
-    if (rule.useBasicAuth) {
-      new Setting(card).setName("Username").addText((text) =>
-        text
-          .setPlaceholder("username")
-          .setValue(rule.username ?? "")
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              r.username = val;
-            });
-          }),
-      );
-      new Setting(card).setName("Password").addText((text) => {
-        text.inputEl.type = "password";
-        text
-          .setPlaceholder("password")
-          .setValue(rule.password ?? "")
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              r.password = val;
-            });
-          });
-      });
+    if (rule.provider === "s3") {
+      this.renderS3Fields(card, rule);
+    } else {
+      this.renderWebDavFields(card, rule);
     }
 
     const headerRows: Array<{ name: string; value: string }> = Object.entries(
@@ -639,6 +726,208 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           } finally {
             btn.setDisabled(false);
           }
+        }),
+      );
+  }
+
+  private renderWebDavFields(card: HTMLElement, rule: WebDavRule): void {
+    const ruleId = rule.id;
+
+    new Setting(card)
+      .setName("Remote base URL")
+      .setDesc("WebDAV/HTTP base URL mapped to the local folder.")
+      .addText((text) => {
+        text
+          .setPlaceholder("https://example.com/dav/assets")
+          .setValue(rule.remoteBaseUrl)
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              if (r.provider === "webdav") {
+                r.remoteBaseUrl = val.trim().replace(/\/+$/, "");
+              }
+            });
+          });
+        text.inputEl.style.width = "100%";
+      });
+
+    new Setting(card)
+      .setName("Basic Auth")
+      .setDesc(
+        "Send HTTP Basic Auth credentials (can be combined with custom headers).",
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(rule.useBasicAuth).onChange(async (val) => {
+          await this.updateRule(ruleId, (r) => {
+            if (r.provider === "webdav") {
+              r.useBasicAuth = val;
+            }
+          });
+          this.display();
+        }),
+      );
+
+    if (rule.useBasicAuth) {
+      new Setting(card).setName("Username").addText((text) =>
+        text
+          .setPlaceholder("username")
+          .setValue(rule.username ?? "")
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              if (r.provider === "webdav") {
+                r.username = val;
+              }
+            });
+          }),
+      );
+      new Setting(card).setName("Password").addText((text) => {
+        text.inputEl.type = "password";
+        text
+          .setPlaceholder("password")
+          .setValue(rule.password ?? "")
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              if (r.provider === "webdav") {
+                r.password = val;
+              }
+            });
+          });
+      });
+    }
+  }
+
+  private renderS3Fields(card: HTMLElement, rule: S3Rule): void {
+    const ruleId = rule.id;
+
+    new Setting(card)
+      .setName("Endpoint URL")
+      .setDesc(
+        "S3-compatible endpoint (e.g. https://s3.us-east-1.amazonaws.com, https://<account>.r2.cloudflarestorage.com, or http://127.0.0.1:9000).",
+      )
+      .addText((text) => {
+        text
+          .setPlaceholder("https://s3.us-east-1.amazonaws.com")
+          .setValue(rule.endpoint)
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              if (r.provider === "s3") {
+                r.endpoint = val.trim().replace(/\/+$/, "");
+              }
+            });
+          });
+        text.inputEl.style.width = "100%";
+      });
+
+    new Setting(card)
+      .setName("Region")
+      .setDesc('AWS region (e.g. "us-east-1", or "auto" for Cloudflare R2).')
+      .addText((text) =>
+        text
+          .setPlaceholder("us-east-1")
+          .setValue(rule.region)
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              if (r.provider === "s3") {
+                r.region = val.trim();
+              }
+            });
+          }),
+      );
+
+    new Setting(card)
+      .setName("Bucket")
+      .setDesc("S3 bucket name.")
+      .addText((text) =>
+        text
+          .setPlaceholder("my-attachments")
+          .setValue(rule.bucket)
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              if (r.provider === "s3") {
+                r.bucket = normalizeS3Bucket(val);
+              }
+            });
+          }),
+      );
+
+    new Setting(card)
+      .setName("Prefix (optional)")
+      .setDesc(
+        "Optional key prefix inside the bucket mapped to the local folder (leave empty for bucket root).",
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder("vault/assets")
+          .setValue(rule.prefix)
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              if (r.provider === "s3") {
+                r.prefix = normalizeS3Prefix(val);
+              }
+            });
+          }),
+      );
+
+    new Setting(card)
+      .setName("Access Key ID")
+      .setDesc("Prefer read-only credentials (s3:ListBucket, s3:GetObject).")
+      .addText((text) =>
+        text
+          .setPlaceholder("AKIA...")
+          .setValue(rule.accessKeyId)
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              if (r.provider === "s3") {
+                r.accessKeyId = val.trim();
+              }
+            });
+          }),
+      );
+
+    new Setting(card)
+      .setName("Secret Access Key")
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text
+          .setPlaceholder("Secret Access Key")
+          .setValue(rule.secretAccessKey)
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              if (r.provider === "s3") {
+                r.secretAccessKey = val;
+              }
+            });
+          });
+      });
+
+    new Setting(card)
+      .setName("Session Token (optional)")
+      .setDesc("Optional temporary STS session token (X-Amz-Security-Token).")
+      .addText((text) => {
+        text.inputEl.type = "password";
+        text
+          .setPlaceholder("Optional session token")
+          .setValue(rule.sessionToken ?? "")
+          .onChange(async (val) => {
+            await this.updateRule(ruleId, (r) => {
+              if (r.provider === "s3") {
+                r.sessionToken = val.trim();
+              }
+            });
+          });
+      });
+
+    new Setting(card)
+      .setName("Path-style addressing")
+      .setDesc(
+        "Use endpoint/bucket/key instead of bucket.endpoint/key. Enable for MinIO, rclone serve s3, R2, or self-hosted endpoints.",
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(rule.pathStyle).onChange(async (val) => {
+          await this.updateRule(ruleId, (r) => {
+            if (r.provider === "s3") {
+              r.pathStyle = val;
+            }
+          });
         }),
       );
   }

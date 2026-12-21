@@ -17,10 +17,11 @@ export interface WebDavRule extends BaseRule {
   provider: "webdav";
   /** Remote base URL mapped to localFolder (e.g. "https://example.com/dav/assets"). */
   remoteBaseUrl: string;
-  /** Whether to send HTTP Basic Auth using username and password. */
+  /** Whether to send HTTP Basic Auth using username and passwordSecretId. */
   useBasicAuth: boolean;
   username?: string;
-  password?: string;
+  /** Obsidian SecretStorage ID storing the Basic Auth password. */
+  passwordSecretId?: string;
 }
 
 export interface S3Rule extends BaseRule {
@@ -35,10 +36,10 @@ export interface S3Rule extends BaseRule {
   prefix: string;
   /** AWS Access Key ID. */
   accessKeyId: string;
-  /** AWS Secret Access Key. */
-  secretAccessKey: string;
-  /** Optional AWS Session Token (STS temporary credentials). */
-  sessionToken?: string;
+  /** Obsidian SecretStorage ID storing the AWS Secret Access Key. */
+  secretAccessKeySecretId: string;
+  /** Optional Obsidian SecretStorage ID storing the AWS Session Token (STS). */
+  sessionTokenSecretId?: string;
   /** Use path-style URLs (endpoint/bucket/key) instead of virtual-host style (bucket.endpoint/key). */
   pathStyle: boolean;
 }

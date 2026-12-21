@@ -16,6 +16,7 @@ import { dehydrateRuleFolder } from "../src/cache";
 import { downloadAndHydrateFile } from "../src/downloader";
 import { PlaceholderHydrator } from "../src/hydrator";
 import { s3Provider } from "../src/providers/s3";
+import { createMapSecretResolver } from "../src/secrets";
 import { DEFAULT_SETTINGS } from "../src/settings";
 import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
 import type { AttachmentsOnDemandSettings, S3Rule } from "../src/types";
@@ -271,6 +272,11 @@ function createMemoryVault(initialFiles: Record<string, Uint8Array> = {}) {
     workspace: {
       iterateAllLeaves() {},
     },
+    secretStorage: {
+      getSecret: () => null,
+      setSecret: () => {},
+      listSecrets: () => [],
+    },
   } as unknown as App;
 
   return { app, vault, files, tfiles };
@@ -282,6 +288,12 @@ const describeRclone = rcloneBin ? describe : describe.skip;
 describeRclone("S3 integration tests against live rclone serve s3", () => {
   const accessKeyId = "rclone-test-access-key";
   const secretAccessKey = "rclone-test-secret-key-1234567890";
+  const secretId = "rclone-s3-secret";
+  const badSecretId = "rclone-s3-bad-secret";
+  const s3Secrets = createMapSecretResolver({
+    [secretId]: secretAccessKey,
+    [badSecretId]: "WRONG_SECRET_KEY_VALUE",
+  });
   const bucket = "attachments-bucket";
   const prefix = "vault/media";
 
@@ -378,7 +390,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
       bucket,
       prefix,
       accessKeyId,
-      secretAccessKey,
+      secretAccessKeySecretId: secretId,
       pathStyle: true,
       customHeaders: {},
     };
@@ -417,6 +429,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
       ["jpg", "png", "m4a", "mp4"],
       {
         requestFn: fetchAsRequestUrl,
+        secrets: s3Secrets,
         maxKeysPerPage: 2, // force real multi-page ContinuationToken pagination!
         deletePolicy: {
           deletePlaceholder: (file) => vault.delete(file),
@@ -449,6 +462,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
       ["jpg", "png", "m4a", "mp4"],
       {
         requestFn: fetchAsRequestUrl,
+        secrets: s3Secrets,
         maxKeysPerPage: 2,
         deletePolicy: {
           deletePlaceholder: (file) => vault.delete(file),
@@ -475,7 +489,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
 
     const badRule: S3Rule = {
       ...s3Rule,
-      secretAccessKey: "WRONG_SECRET_KEY_VALUE",
+      secretAccessKeySecretId: badSecretId,
     };
 
     const summary = await syncPlaceholdersForRule(
@@ -484,6 +498,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
       ["jpg", "png"],
       {
         requestFn: fetchAsRequestUrl,
+        secrets: s3Secrets,
         deletePolicy: {
           deletePlaceholder: (file) => vault.delete(file),
           removeLocalFile: async () => {
@@ -496,7 +511,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
     expect(summary.errors.length).toBeGreaterThan(0);
     expect(summary.errors[0]).toMatch(/HTTP 403/);
     expect(summary.errors.join("\n")).not.toContain(badRule.accessKeyId);
-    expect(summary.errors.join("\n")).not.toContain(badRule.secretAccessKey);
+    expect(summary.errors.join("\n")).not.toContain("WRONG_SECRET_KEY_VALUE");
     expect(summary.removedPlaceholders).toBe(0);
     expect(summary.removedLocalFiles).toBe(0);
     expect(tfiles.size).toBe(2);
@@ -526,6 +541,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
         isCancelled: () => false,
         log: () => {},
         requestFn: fetchAsRequestUrl,
+        secrets: s3Secrets,
       },
     );
     expect(imgRes).toEqual({
@@ -550,6 +566,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
         isCancelled: () => false,
         log: () => {},
         requestFn: fetchAsRequestUrl,
+        secrets: s3Secrets,
       },
     );
     expect(audioRes).toEqual({
@@ -584,6 +601,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
         isCancelled: () => false,
         log: () => {},
         requestFn: countingFetch,
+        secrets: s3Secrets,
       },
     );
     expect(videoRes).toEqual({
@@ -612,6 +630,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
         showErrorNotices: false,
       },
       fetchAsRequestUrl,
+      s3Secrets,
     );
 
     const file = tfiles.get("_ignore/s3/pics/photo + (1) #a.jpg")!;
@@ -637,7 +656,9 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
     ).toBe(0);
 
     // Dehydrate back to 0-byte placeholder -> immediately becomes a hydration candidate again
-    const deh = await dehydrateRuleFolder(vault, s3Rule, ["jpg"]);
+    const deh = await dehydrateRuleFolder(vault, s3Rule, ["jpg"], {
+      secrets: s3Secrets,
+    });
     expect(deh).toEqual({
       dehydratedFiles: 1,
       reclaimedBytes: smallImageBytes.byteLength,
@@ -684,7 +705,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
         vault,
         vhostRule,
         ["jpg", "m4a", "mp4"],
-        { requestFn: vhostRequestFn },
+        { requestFn: vhostRequestFn, secrets: s3Secrets },
       );
 
       expect(syncSummary.errors).toEqual([]);
@@ -701,6 +722,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
           isCancelled: () => false,
           log: () => {},
           requestFn: vhostRequestFn,
+          secrets: s3Secrets,
         },
       );
       expect(dlRes).toEqual({

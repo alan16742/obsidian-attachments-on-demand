@@ -1,4 +1,5 @@
 import type { RequestUrlParam, RequestUrlResponse } from "obsidian";
+import type { SecretResolver } from "../secrets";
 import type { FolderRule, RemoteProviderId } from "../types";
 
 export type RequestUrlFn = (
@@ -19,6 +20,7 @@ export interface PreparedRequest {
 export interface ListContext {
   extensions: string[];
   requestFn: RequestUrlFn;
+  secrets: SecretResolver;
   isCancelled: () => boolean;
   log: (msg: string, ...args: unknown[]) => void;
   dirConcurrency?: number;
@@ -41,7 +43,7 @@ export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
   readonly id: RemoteProviderId;
 
   /** Returns true if the rule has valid remote configuration to sync/hydrate/dehydrate. */
-  isRuleConfigured(rule: TRule): boolean;
+  isRuleConfigured(rule: TRule, secrets?: SecretResolver): boolean;
 
   /** Deterministically derives the remote object URL for a vault-relative file path under the rule. */
   buildObjectUrl(rule: TRule, relativePath: string): string;
@@ -53,5 +55,6 @@ export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
   prepareRequest(
     rule: TRule,
     request: { url: string; method: string; headers: Record<string, string> },
+    secrets: SecretResolver,
   ): Promise<PreparedRequest>;
 }

@@ -1,3 +1,9 @@
+import {
+  collectRuleSecretValues,
+  EMPTY_SECRET_RESOLVER,
+  resolveWebDavPassword,
+  type SecretResolver,
+} from "./secrets";
 import type {
   FolderRule,
   ResolvedRemoteTarget,
@@ -158,15 +164,23 @@ export function isS3Rule(rule: FolderRule): rule is S3Rule {
 
 /**
  * Checks whether a rule has valid localFolder and remote backend configuration.
+ * When `secrets` is provided, S3 rules also verify that the referenced Secret Access Key
+ * exists in Obsidian SecretStorage.
  */
-export function isRuleConfigured(rule: FolderRule): boolean {
+export function isRuleConfigured(
+  rule: FolderRule,
+  secrets?: SecretResolver,
+): boolean {
   if (!normalizeFolder(rule.localFolder)) return false;
   if (isS3Rule(rule)) {
-    return (
-      Boolean(buildS3BucketBaseUrl(rule)) &&
-      Boolean(rule.accessKeyId?.trim()) &&
-      Boolean(rule.secretAccessKey)
-    );
+    const secretId = rule.secretAccessKeySecretId?.trim() ?? "";
+    if (!buildS3BucketBaseUrl(rule) || !rule.accessKeyId?.trim() || !secretId) {
+      return false;
+    }
+    if (secrets) {
+      return Boolean(secrets.getSecret(secretId));
+    }
+    return true;
   }
   return Boolean(normalizeBaseUrl(rule.remoteBaseUrl));
 }
@@ -190,6 +204,7 @@ export function buildRemoteUrlForRule(
 export function resolveRemoteTarget(
   filePath: string,
   rules: FolderRule[],
+  secrets?: SecretResolver,
 ): ResolvedRemoteTarget | null {
   const normalizedPath = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
   let bestRule: FolderRule | null = null;
@@ -197,7 +212,7 @@ export function resolveRemoteTarget(
 
   for (const rule of rules) {
     if (!rule.enabled) continue;
-    if (!isRuleConfigured(rule)) continue;
+    if (!isRuleConfigured(rule, secrets)) continue;
     const folder = normalizeFolder(rule.localFolder);
 
     if (
@@ -250,13 +265,14 @@ export function setHeaderIgnoreCase(
   headers[name] = value;
 }
 
-export function buildRuleAuthHeaders(rule: WebDavRule): Record<string, string> {
+export function buildRuleAuthHeaders(
+  rule: WebDavRule,
+  secrets: SecretResolver = EMPTY_SECRET_RESOLVER,
+): Record<string, string> {
   const headers: Record<string, string> = {};
-  if (rule.useBasicAuth && (rule.username || rule.password)) {
-    headers["Authorization"] = encodeBasicAuth(
-      rule.username ?? "",
-      rule.password ?? "",
-    );
+  if (rule.useBasicAuth && (rule.username || rule.passwordSecretId)) {
+    const password = resolveWebDavPassword(rule, secrets);
+    headers["Authorization"] = encodeBasicAuth(rule.username ?? "", password);
   }
   if (rule.customHeaders) {
     for (const [rawName, rawValue] of Object.entries(rule.customHeaders)) {
@@ -272,17 +288,13 @@ export function buildRuleAuthHeaders(rule: WebDavRule): Record<string, string> {
 /**
  * Redacts any credentials from a rule that might accidentally appear in error messages.
  */
-export function redactRuleSecrets(message: string, rule: FolderRule): string {
+export function redactRuleSecrets(
+  message: string,
+  rule: FolderRule,
+  secrets?: SecretResolver,
+): string {
   let out = message;
-  const secrets: string[] = [];
-  if (isS3Rule(rule)) {
-    if (rule.accessKeyId) secrets.push(rule.accessKeyId);
-    if (rule.secretAccessKey) secrets.push(rule.secretAccessKey);
-    if (rule.sessionToken) secrets.push(rule.sessionToken);
-  } else {
-    if (rule.password) secrets.push(rule.password);
-  }
-  for (const secret of secrets) {
+  for (const secret of collectRuleSecretValues(rule, secrets)) {
     if (secret && secret.length > 0) {
       out = out.split(secret).join("[REDACTED]");
     }

@@ -5,6 +5,7 @@ import {
   normalizeFolder,
   resolveRemoteTarget,
 } from "./placeholder";
+import type { SecretResolver } from "./secrets";
 import type { DehydrateSummary, FolderRule } from "./types";
 
 export async function dehydrateFile(vault: Vault, file: TFile): Promise<number> {
@@ -21,6 +22,8 @@ export interface DehydrateRuleOptions {
   protectedPaths?: ReadonlySet<string>;
   /** Live predicate checked right before dehydrating each file. */
   isProtected?: (path: string) => boolean;
+  /** Optional secret resolver to ensure S3 rules have their secret available before dehydrating. */
+  secrets?: SecretResolver;
   log?: (msg: string, ...args: unknown[]) => void;
 }
 
@@ -31,7 +34,7 @@ export async function dehydrateRuleFolder(
   options: DehydrateRuleOptions = {},
 ): Promise<DehydrateSummary> {
   const folder = normalizeFolder(rule.localFolder);
-  if (!folder || !isRuleConfigured(rule)) {
+  if (!folder || !isRuleConfigured(rule, options.secrets)) {
     return { dehydratedFiles: 0, reclaimedBytes: 0 };
   }
 
@@ -54,7 +57,7 @@ export async function dehydrateRuleFolder(
     if (checkProtected(file.path)) continue;
 
     if (ownershipRules) {
-      const owner = resolveRemoteTarget(file.path, ownershipRules);
+      const owner = resolveRemoteTarget(file.path, ownershipRules, options.secrets);
       if (owner && owner.rule.id !== rule.id) continue;
     }
 
@@ -84,15 +87,18 @@ export function getHydratedFilesForRules(
   vault: Vault,
   rules: FolderRule[],
   extensions: string[],
+  secrets?: SecretResolver,
 ): TFile[] {
-  const hasValidRule = rules.some((r) => r.enabled && isRuleConfigured(r));
+  const hasValidRule = rules.some(
+    (r) => r.enabled && isRuleConfigured(r, secrets),
+  );
   if (!hasValidRule) return [];
 
   const result: TFile[] = [];
   for (const file of vault.getFiles()) {
     if (file.stat.size <= 0) continue;
     if (!isExtensionAllowed(file.path, extensions)) continue;
-    if (resolveRemoteTarget(file.path, rules)) {
+    if (resolveRemoteTarget(file.path, rules, secrets)) {
       result.push(file);
     }
   }
@@ -103,8 +109,9 @@ export function getCacheUsage(
   vault: Vault,
   rules: FolderRule[],
   extensions: string[],
+  secrets?: SecretResolver,
 ): CacheUsageStats {
-  const files = getHydratedFilesForRules(vault, rules, extensions);
+  const files = getHydratedFilesForRules(vault, rules, extensions, secrets);
   let totalBytes = 0;
   for (const f of files) {
     totalBytes += f.stat.size;
@@ -125,6 +132,7 @@ export async function enforceLocalCacheLimit(
   lastAccessedAt: ReadonlyMap<string, number>,
   protectedPaths: ReadonlySet<string> | ((path: string) => boolean),
   log?: (msg: string, ...args: unknown[]) => void,
+  secrets?: SecretResolver,
 ): Promise<DehydrateSummary> {
   if (maxBytes <= 0) {
     return { dehydratedFiles: 0, reclaimedBytes: 0 };
@@ -135,7 +143,7 @@ export async function enforceLocalCacheLimit(
       ? protectedPaths
       : (path: string) => protectedPaths.has(path);
 
-  const hydratedFiles = getHydratedFilesForRules(vault, rules, extensions);
+  const hydratedFiles = getHydratedFilesForRules(vault, rules, extensions, secrets);
   let totalBytes = 0;
   for (const f of hydratedFiles) {
     totalBytes += f.stat.size;

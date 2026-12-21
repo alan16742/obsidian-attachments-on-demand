@@ -100,6 +100,11 @@ function createTestEnv(initialSizes: Record<string, number>) {
     workspace: {
       iterateAllLeaves() {},
     },
+    secretStorage: {
+      getSecret: () => null,
+      setSecret: () => {},
+      listSecrets: () => [],
+    },
   } as unknown as App;
 
   return { app, storage, tfiles };

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_SETTINGS, sanitizeSettings } from "../src/settings";
 
 describe("settings sanitization", () => {
-  it("sanitizes autoUpdateDelaySeconds, WebDAV rules, customHeaders, and drops rules without valid provider", () => {
+  it("sanitizes autoUpdateDelaySeconds, WebDAV rules with SecretStorage IDs, customHeaders, and drops rules without valid provider", () => {
     expect(DEFAULT_SETTINGS.autoUpdateDelaySeconds).toBe(10);
     expect(sanitizeSettings(null).autoUpdateDelaySeconds).toBe(10);
     expect(
@@ -25,7 +25,7 @@ describe("settings sanitization", () => {
           enabled: true,
           useBasicAuth: true,
           username: "u",
-          password: "p",
+          passwordSecretId: " webdav-pass ",
           customHeaders: {
             " CF-Access-Client-Id ": "id-1",
             "": "drop-me",
@@ -48,7 +48,7 @@ describe("settings sanitization", () => {
       expect(rule.remoteBaseUrl).toBe("https://example.com/dav/assets");
       expect(rule.useBasicAuth).toBe(true);
       expect(rule.username).toBe("u");
-      expect(rule.password).toBe("p");
+      expect(rule.passwordSecretId).toBe("webdav-pass");
     }
     expect(rule.customHeaders).toEqual({
       "CF-Access-Client-Id": "id-1",
@@ -56,7 +56,7 @@ describe("settings sanitization", () => {
     });
   });
 
-  it("sanitizes S3 rules with normalized endpoint, bucket, prefix, and pathStyle defaults", () => {
+  it("sanitizes S3 rules with SecretStorage IDs and normalized endpoint, bucket, prefix, and pathStyle defaults", () => {
     const sanitized = sanitizeSettings({
       rules: [
         {
@@ -69,8 +69,8 @@ describe("settings sanitization", () => {
           bucket: "/my-bucket/",
           prefix: "/vault/media/",
           accessKeyId: " AKIA123 ",
-          secretAccessKey: "secret-val",
-          sessionToken: " tok-1 ",
+          secretAccessKeySecretId: " s3-secret-key ",
+          sessionTokenSecretId: " s3-session-tok ",
           pathStyle: false,
           customHeaders: { "X-Custom": "1" },
         },
@@ -81,7 +81,7 @@ describe("settings sanitization", () => {
           endpoint: "http://127.0.0.1:9000",
           bucket: "bkt",
           accessKeyId: "minio",
-          secretAccessKey: "minio123",
+          secretAccessKeySecretId: "minio-secret",
         },
       ],
     });
@@ -97,8 +97,8 @@ describe("settings sanitization", () => {
       bucket: "my-bucket",
       prefix: "vault/media",
       accessKeyId: "AKIA123",
-      secretAccessKey: "secret-val",
-      sessionToken: "tok-1",
+      secretAccessKeySecretId: "s3-secret-key",
+      sessionTokenSecretId: "s3-session-tok",
       pathStyle: false,
       customHeaders: { "X-Custom": "1" },
     });
@@ -113,8 +113,8 @@ describe("settings sanitization", () => {
       bucket: "bkt",
       prefix: "",
       accessKeyId: "minio",
-      secretAccessKey: "minio123",
-      sessionToken: "",
+      secretAccessKeySecretId: "minio-secret",
+      sessionTokenSecretId: "",
       pathStyle: true,
       customHeaders: {},
     });

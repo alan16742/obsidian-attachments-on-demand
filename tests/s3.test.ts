@@ -16,9 +16,22 @@ import {
   s3Provider,
   signS3Request,
 } from "../src/providers/s3";
+import {
+  createMapSecretResolver,
+  createObsidianSecretResolver,
+} from "../src/secrets";
 import { DEFAULT_SETTINGS } from "../src/settings";
 import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
 import type { AttachmentsOnDemandSettings, S3Rule } from "../src/types";
+
+const TEST_SECRET_ACCESS_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+const TEST_SESSION_TOKEN = "FwoGZXIvYXdzEBYaDExampleToken";
+
+const baseS3Secrets = createMapSecretResolver({
+  "s3-main-secret": TEST_SECRET_ACCESS_KEY,
+  "s3-session-token": TEST_SESSION_TOKEN,
+  "sensitive-session": "SENSITIVE_SESSION_TOKEN_999",
+});
 
 const baseS3Rule: S3Rule = {
   id: "s3-r1",
@@ -30,7 +43,7 @@ const baseS3Rule: S3Rule = {
   bucket: "my-bucket",
   prefix: "vault/assets",
   accessKeyId: "AKIAIOSFODNN7EXAMPLE",
-  secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  secretAccessKeySecretId: "s3-main-secret",
   pathStyle: true,
   customHeaders: {},
 };
@@ -243,7 +256,7 @@ describe("S3 SigV4 signing vectors", () => {
     const datetime = "20261221T120000Z";
     const ruleWithToken: S3Rule = {
       ...baseS3Rule,
-      sessionToken: "FwoGZXIvYXdzEBYaDExampleToken",
+      sessionTokenSecretId: "s3-session-token",
       customHeaders: {
         "CF-Access-Client-Id": "cf-id-1",
         Authorization: "Basic should-not-override-sigv4",
@@ -261,6 +274,7 @@ describe("S3 SigV4 signing vectors", () => {
           Range: "bytes=0-1023",
         },
       },
+      baseS3Secrets,
       { datetime },
     );
 
@@ -273,7 +287,7 @@ describe("S3 SigV4 signing vectors", () => {
         "range:bytes=0-1023",
         `x-amz-content-sha256:${EMPTY_PAYLOAD_SHA256}`,
         `x-amz-date:${datetime}`,
-        `x-amz-security-token:${ruleWithToken.sessionToken}`,
+        `x-amz-security-token:${TEST_SESSION_TOKEN}`,
       ].join("\n"),
       signedHeaders:
         "host;range;x-amz-content-sha256;x-amz-date;x-amz-security-token",
@@ -281,7 +295,7 @@ describe("S3 SigV4 signing vectors", () => {
       datetime,
       region: "us-east-1",
       service: "s3",
-      secretAccessKey: ruleWithToken.secretAccessKey,
+      secretAccessKey: TEST_SECRET_ACCESS_KEY,
     });
 
     expect(prepared.headers["Authorization"]).toBe(
@@ -289,24 +303,30 @@ describe("S3 SigV4 signing vectors", () => {
     );
     expect(prepared.headers["X-Amz-Date"]).toBe(datetime);
     expect(prepared.headers["X-Amz-Content-Sha256"]).toBe(EMPTY_PAYLOAD_SHA256);
-    expect(prepared.headers["X-Amz-Security-Token"]).toBe(
-      ruleWithToken.sessionToken,
-    );
+    expect(prepared.headers["X-Amz-Security-Token"]).toBe(TEST_SESSION_TOKEN);
     expect(prepared.headers["Range"]).toBe("bytes=0-1023");
     expect(prepared.headers["Accept-Encoding"]).toBe("identity");
     expect(prepared.headers["CF-Access-Client-Id"]).toBe("cf-id-1");
   });
 
-  it("matches exact AWS SigV4 signature vector for ListObjectsV2 sorted query parameters", async () => {
+  it("matches exact AWS SigV4 signature vector for ListObjectsV2 sorted query parameters and resolves via Obsidian app.secretStorage", async () => {
     const datetime = "20261221T120000Z";
     const listUrl = buildS3ListUrl(baseS3Rule, {
       continuationToken: "abc/def+ghi=",
       maxKeys: 100,
     });
 
+    const obsidianResolver = createObsidianSecretResolver({
+      secretStorage: {
+        getSecret: (id: string) =>
+          id === "s3-main-secret" ? TEST_SECRET_ACCESS_KEY : null,
+      },
+    } as never);
+
     const prepared = await signS3Request(
       baseS3Rule,
       { url: listUrl, method: "GET", headers: {} },
+      obsidianResolver,
       { datetime },
     );
 
@@ -325,12 +345,21 @@ describe("S3 SigV4 signing vectors", () => {
       datetime,
       region: "us-east-1",
       service: "s3",
-      secretAccessKey: baseS3Rule.secretAccessKey,
+      secretAccessKey: TEST_SECRET_ACCESS_KEY,
     });
 
     expect(prepared.headers["Authorization"]).toContain(
       `Signature=${expectedSig}`,
     );
+
+    // Missing secret in SecretStorage throws a clear error naming only the secret ID
+    await expect(
+      signS3Request(
+        baseS3Rule,
+        { url: listUrl, method: "GET", headers: {} },
+        createMapSecretResolver({}),
+      ),
+    ).rejects.toThrow(/s3-main-secret/);
   });
 });
 
@@ -440,6 +469,7 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       ["jpg", "png", "mp4"],
       {
         requestFn,
+        secrets: baseS3Secrets,
         deletePolicy: {
           deletePlaceholder: (file) => vault.delete(file),
           removeLocalFile: async (f) => {
@@ -491,6 +521,7 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       ["jpg", "png"],
       {
         requestFn,
+        secrets: baseS3Secrets,
         deletePolicy: {
           deletePlaceholder: (file) => vault.delete(file),
           removeLocalFile: async (f) => {
@@ -524,6 +555,7 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
 
     const s1 = await syncPlaceholdersForRule(vault, baseS3Rule, ["jpg", "png"], {
       requestFn: missingTokenFn,
+      secrets: baseS3Secrets,
       deletePolicy: {
         deletePlaceholder: (file) => vault.delete(file),
         removeLocalFile: async () => {
@@ -561,6 +593,7 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
 
     const s2 = await syncPlaceholdersForRule(vault, baseS3Rule, ["jpg", "png"], {
       requestFn: failPage2Fn,
+      secrets: baseS3Secrets,
       deletePolicy: {
         deletePlaceholder: (file) => vault.delete(file),
         removeLocalFile: async () => {
@@ -577,14 +610,14 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
   it("never leaks S3 accessKeyId, secretAccessKey, or sessionToken in logs or errors", async () => {
     const ruleWithSecrets: S3Rule = {
       ...baseS3Rule,
-      sessionToken: "SENSITIVE_SESSION_TOKEN_999",
+      sessionTokenSecretId: "sensitive-session",
     };
     const { vault } = createFakeVault({});
     const logs: string[] = [];
 
     const throwingRequestFn = async (): Promise<RequestUrlResponse> => {
       throw new Error(
-        `Network failed with ${ruleWithSecrets.accessKeyId} and ${ruleWithSecrets.secretAccessKey} and ${ruleWithSecrets.sessionToken}`,
+        `Network failed with ${ruleWithSecrets.accessKeyId} and ${TEST_SECRET_ACCESS_KEY} and SENSITIVE_SESSION_TOKEN_999`,
       );
     };
 
@@ -594,6 +627,7 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       ["jpg"],
       {
         requestFn: throwingRequestFn,
+        secrets: baseS3Secrets,
         log: (msg, ...args) =>
           logs.push([msg, ...args.map(String)].join(" ")),
       },
@@ -601,8 +635,8 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
 
     const combined = [...logs, ...summary.errors].join("\n");
     expect(combined).not.toContain(ruleWithSecrets.accessKeyId);
-    expect(combined).not.toContain(ruleWithSecrets.secretAccessKey);
-    expect(combined).not.toContain(ruleWithSecrets.sessionToken);
+    expect(combined).not.toContain(TEST_SECRET_ACCESS_KEY);
+    expect(combined).not.toContain("SENSITIVE_SESSION_TOKEN_999");
   });
 });
 
@@ -664,6 +698,7 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
         isCancelled: () => false,
         log: () => {},
         requestFn: s3RangeServer,
+        secrets: baseS3Secrets,
       },
     );
 
@@ -696,6 +731,7 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
         settings: DEFAULT_SETTINGS,
         isCancelled: () => false,
         log: () => {},
+        secrets: baseS3Secrets,
         requestFn: async (req) => {
           expect(req.headers?.Authorization).toMatch(/^AWS4-HMAC-SHA256 /);
           return {
@@ -722,6 +758,7 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
           settings: { ...DEFAULT_SETTINGS, maxNonRangeFallbackMB: 1 },
           isCancelled: () => false,
           log: () => {},
+          secrets: baseS3Secrets,
           requestFn: async () => ({
             status: 200,
             headers: { "content-type": "video/mp4" },

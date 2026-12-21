@@ -9,7 +9,15 @@ import {
   resolveRemoteTarget,
   validateDownloadPayload,
 } from "../src/placeholder";
-import type { FolderRule, S3Rule, WebDavRule } from "../src/types";
+import { createMapSecretResolver } from "../src/secrets";
+import type { S3Rule, WebDavRule } from "../src/types";
+
+const sampleSecrets = createMapSecretResolver({
+  "webdav-pass": "secret",
+  "cf-pass": "pw",
+  "s3-secret": "SUPER_SECRET_KEY",
+  "s3-session": "TEMP_SESSION_TOK",
+});
 
 const sampleRules: WebDavRule[] = [
   {
@@ -20,7 +28,7 @@ const sampleRules: WebDavRule[] = [
     enabled: true,
     useBasicAuth: true,
     username: "test",
-    password: "secret",
+    passwordSecretId: "webdav-pass",
     customHeaders: {},
   },
   {
@@ -93,16 +101,16 @@ describe("folder rule mapping & validation", () => {
     expect(isExtensionAllowed("_ignore/assets/noext", ["jpg"])).toBe(false);
   });
 
-  it("builds auth headers supporting Basic Auth, multiple custom headers, combined mode, and case-insensitive override", () => {
-    expect(buildRuleAuthHeaders(sampleRules[0])).toEqual({
+  it("builds auth headers from SecretStorage password, customHeaders, and case-insensitive override", () => {
+    expect(buildRuleAuthHeaders(sampleRules[0], sampleSecrets)).toEqual({
       Authorization: `Basic ${Buffer.from("test:secret").toString("base64")}`,
     });
-    expect(buildRuleAuthHeaders(sampleRules[1])).toEqual({
+    expect(buildRuleAuthHeaders(sampleRules[1], sampleSecrets)).toEqual({
       "X-Token": "tok123",
     });
-    expect(buildRuleAuthHeaders(sampleRules[2])).toEqual({});
+    expect(buildRuleAuthHeaders(sampleRules[2], sampleSecrets)).toEqual({});
 
-    // Combined Basic Auth + multiple Cloudflare Access headers
+    // Combined Basic Auth + multiple Cloudflare Access custom headers
     const cfRule: WebDavRule = {
       id: "cf",
       provider: "webdav",
@@ -111,7 +119,7 @@ describe("folder rule mapping & validation", () => {
       enabled: true,
       useBasicAuth: true,
       username: "alice",
-      password: "pw",
+      passwordSecretId: "cf-pass",
       customHeaders: {
         "CF-Access-Client-Id": "client-id-123",
         "CF-Access-Client-Secret": "client-secret-456",
@@ -119,7 +127,7 @@ describe("folder rule mapping & validation", () => {
         "X-Empty": "",
       },
     };
-    expect(buildRuleAuthHeaders(cfRule)).toEqual({
+    expect(buildRuleAuthHeaders(cfRule, sampleSecrets)).toEqual({
       Authorization: `Basic ${Buffer.from("alice:pw").toString("base64")}`,
       "CF-Access-Client-Id": "client-id-123",
       "CF-Access-Client-Secret": "client-secret-456",
@@ -133,13 +141,21 @@ describe("folder rule mapping & validation", () => {
         "CF-Access-Client-Id": "client-id-123",
       },
     };
-    expect(buildRuleAuthHeaders(overrideRule)).toEqual({
+    expect(buildRuleAuthHeaders(overrideRule, sampleSecrets)).toEqual({
       authorization: "Bearer custom-token",
       "CF-Access-Client-Id": "client-id-123",
     });
+
+    // Missing secret ID throws a clear error
+    expect(() =>
+      buildRuleAuthHeaders(
+        { ...cfRule, passwordSecretId: "missing-secret" },
+        sampleSecrets,
+      ),
+    ).toThrow(/missing-secret/);
   });
 
-  it("resolves S3 rules (path-style & virtual-host style), validates configuration, and redacts secrets", () => {
+  it("resolves S3 rules (path-style & virtual-host style), validates SecretStorage presence, and redacts resolved secrets", () => {
     const s3PathRule: S3Rule = {
       id: "s3-path",
       provider: "s3",
@@ -150,8 +166,8 @@ describe("folder rule mapping & validation", () => {
       bucket: "media",
       prefix: "/vault/assets/",
       accessKeyId: "AKIA_TEST_KEY",
-      secretAccessKey: "SUPER_SECRET_KEY",
-      sessionToken: "TEMP_SESSION_TOK",
+      secretAccessKeySecretId: "s3-secret",
+      sessionTokenSecretId: "s3-session",
       pathStyle: true,
       customHeaders: {},
     };
@@ -167,11 +183,19 @@ describe("folder rule mapping & validation", () => {
     };
 
     expect(isRuleConfigured(s3PathRule)).toBe(true);
-    expect(isRuleConfigured({ ...s3PathRule, secretAccessKey: "" })).toBe(false);
+    expect(isRuleConfigured(s3PathRule, sampleSecrets)).toBe(true);
+    expect(
+      isRuleConfigured({ ...s3PathRule, secretAccessKeySecretId: "" }),
+    ).toBe(false);
+    // Missing secret in SecretStorage marks rule unconfigured when resolver is supplied
+    expect(
+      isRuleConfigured(s3PathRule, createMapSecretResolver({})),
+    ).toBe(false);
 
     const t1 = resolveRemoteTarget(
       "_ignore/s3/pics/photo (1) + 12月.jpg",
       [s3PathRule, s3VhostRule],
+      sampleSecrets,
     );
     expect(t1?.rule.id).toBe("s3-path");
     expect(t1?.remoteUrl).toBe(
@@ -181,6 +205,7 @@ describe("folder rule mapping & validation", () => {
     const t2 = resolveRemoteTarget(
       "_ignore/s3/sub/doc.pdf",
       [s3PathRule, s3VhostRule],
+      sampleSecrets,
     );
     expect(t2?.rule.id).toBe("s3-vhost");
     expect(t2?.remoteUrl).toBe(
@@ -190,6 +215,7 @@ describe("folder rule mapping & validation", () => {
     const redacted = redactRuleSecrets(
       "auth failed for AKIA_TEST_KEY / SUPER_SECRET_KEY / TEMP_SESSION_TOK",
       s3PathRule,
+      sampleSecrets,
     );
     expect(redacted).not.toContain("AKIA_TEST_KEY");
     expect(redacted).not.toContain("SUPER_SECRET_KEY");

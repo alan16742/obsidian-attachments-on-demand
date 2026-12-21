@@ -2,8 +2,13 @@ import { describe, expect, it } from "vitest";
 import type { RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile } from "./mocks/obsidian";
 import { cleanupTempDir, downloadAndHydrateFile } from "../src/downloader";
+import { createMapSecretResolver } from "../src/secrets";
 import { DEFAULT_SETTINGS } from "../src/settings";
 import type { AttachmentsOnDemandSettings, FolderRule } from "../src/types";
+
+const testSecrets = createMapSecretResolver({
+  "webdav-pass": "secret",
+});
 
 const testRule: FolderRule = {
   id: "r1",
@@ -13,7 +18,7 @@ const testRule: FolderRule = {
   enabled: true,
   useBasicAuth: true,
   username: "test",
-  password: "secret",
+  passwordSecretId: "webdav-pass",
   customHeaders: {},
 };
 
@@ -151,6 +156,7 @@ describe("downloadAndHydrateFile", () => {
         isCancelled: () => false,
         log: () => {},
         requestFn: server.fn,
+        secrets: testSecrets,
       },
     );
 
@@ -190,6 +196,7 @@ describe("downloadAndHydrateFile", () => {
         isCancelled: () => false,
         log: () => {},
         requestFn: server.fn,
+        secrets: testSecrets,
       },
     );
 
@@ -250,6 +257,7 @@ describe("downloadAndHydrateFile", () => {
           isCancelled: () => false,
           log: () => {},
           requestFn: failingServer,
+          secrets: testSecrets,
         },
       ),
     ).rejects.toThrow(/HTTP 503/);
@@ -323,6 +331,7 @@ describe("downloadAndHydrateFile", () => {
         log: () => {},
         onProgress: (p) => progressEvents.push(p.downloadedBytes),
         requestFn: flakyServer,
+        secrets: testSecrets,
       },
     );
 
@@ -350,6 +359,7 @@ describe("downloadAndHydrateFile", () => {
           isCancelled: () => false,
           log: () => {},
           requestFn: server.fn,
+          secrets: testSecrets,
         },
       ),
     ).rejects.toThrow(/exceeds maxNonRangeFallbackMB/);
@@ -422,6 +432,7 @@ describe("downloadAndHydrateFile", () => {
         isCancelled: () => false,
         log: () => {},
         requestFn: server,
+        secrets: testSecrets,
         activeTempPaths,
       },
     );

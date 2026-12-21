@@ -8,6 +8,10 @@ import {
 } from "./downloader";
 import { isExtensionAllowed, resolveRemoteTarget } from "./placeholder";
 import type { RequestUrlFn } from "./providers";
+import {
+  createObsidianSecretResolver,
+  type SecretResolver,
+} from "./secrets";
 import { isPdfFile, SentinelRegistry } from "./sentinel";
 import type {
   AttachmentsOnDemandSettings,
@@ -27,6 +31,7 @@ export class PlaceholderHydrator {
   private readonly app: App;
   private settings: AttachmentsOnDemandSettings;
   private readonly requestFn?: RequestUrlFn;
+  private readonly secrets: SecretResolver;
 
   private readonly sentinels = new SentinelRegistry();
   private readonly pending = new Map<string, Promise<HydrateOutcome>>();
@@ -48,10 +53,12 @@ export class PlaceholderHydrator {
     app: App,
     settings: AttachmentsOnDemandSettings,
     requestFn?: RequestUrlFn,
+    secrets?: SecretResolver,
   ) {
     this.app = app;
     this.settings = settings;
     this.requestFn = requestFn;
+    this.secrets = secrets ?? createObsidianSecretResolver(app);
   }
 
   updateSettings(settings: AttachmentsOnDemandSettings): void {
@@ -75,7 +82,7 @@ export class PlaceholderHydrator {
     if (!isExtensionAllowed(file.path, this.settings.extensions)) {
       return false;
     }
-    if (!resolveRemoteTarget(file.path, this.settings.rules)) {
+    if (!resolveRemoteTarget(file.path, this.settings.rules, this.secrets)) {
       return false;
     }
     const fail = this.failed.get(file.path);
@@ -99,7 +106,7 @@ export class PlaceholderHydrator {
   ): string {
     if (file.stat.size > 0) {
       // Track LRU access time for hydrated rule files so cache eviction keeps active files.
-      if (resolveRemoteTarget(file.path, this.settings.rules)) {
+      if (resolveRemoteTarget(file.path, this.settings.rules, this.secrets)) {
         this.lastAccessedAt.set(file.path, Date.now());
       }
       return original(file);
@@ -241,6 +248,7 @@ export class PlaceholderHydrator {
           this.lastAccessedAt,
           isProtected,
           (m, ...a) => this.log(m, ...a),
+          this.secrets,
         );
         if (result.dehydratedFiles > 0) {
           this.log(
@@ -282,7 +290,11 @@ export class PlaceholderHydrator {
       return { status: "cancelled" };
     }
 
-    const target = resolveRemoteTarget(file.path, this.settings.rules);
+    const target = resolveRemoteTarget(
+      file.path,
+      this.settings.rules,
+      this.secrets,
+    );
     if (!target) {
       const realUrl = original(file);
       this.sentinels.markResolved(file.path, sentinel, realUrl);
@@ -346,6 +358,7 @@ export class PlaceholderHydrator {
             log: (m, ...a) => this.log(m, ...a),
             onProgress,
             requestFn: this.requestFn,
+            secrets: this.secrets,
             activeTempPaths: this.activeTempPaths,
           },
         );

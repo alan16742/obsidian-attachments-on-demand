@@ -9,6 +9,7 @@ import {
   redactRuleSecrets,
   setHeaderIgnoreCase,
 } from "../placeholder";
+import { resolveS3Credentials, type SecretResolver } from "../secrets";
 import type { S3Rule } from "../types";
 import type {
   ListContext,
@@ -239,13 +240,13 @@ export interface SignS3RequestOptions {
 export async function signS3Request(
   rule: S3Rule,
   request: { url: string; method: string; headers: Record<string, string> },
+  secrets: SecretResolver,
   options: SignS3RequestOptions = {},
 ): Promise<PreparedRequest> {
-  const accessKeyId = rule.accessKeyId?.trim() ?? "";
-  const secretAccessKey = rule.secretAccessKey ?? "";
-  if (!accessKeyId || !secretAccessKey) {
-    throw new Error("S3 rule is missing Access Key ID or Secret Access Key");
-  }
+  const { accessKeyId, secretAccessKey, sessionToken } = resolveS3Credentials(
+    rule,
+    secrets,
+  );
 
   // Merge non-reserved custom headers first, then explicit request headers.
   const mergedHeaders: Record<string, string> = {};
@@ -294,7 +295,7 @@ export async function signS3Request(
     headers: headersToSign,
     accessKeyId,
     secretAccessKey,
-    sessionToken: rule.sessionToken?.trim() || undefined,
+    sessionToken,
     service: "s3",
     region: rule.region?.trim() || "us-east-1",
     datetime: options.datetime,
@@ -330,8 +331,8 @@ export async function signS3Request(
 export class S3Provider implements RemoteProvider<S3Rule> {
   readonly id = "s3" as const;
 
-  isRuleConfigured(rule: S3Rule): boolean {
-    return isRuleConfigured(rule);
+  isRuleConfigured(rule: S3Rule, secrets?: SecretResolver): boolean {
+    return isRuleConfigured(rule, secrets);
   }
 
   buildObjectUrl(rule: S3Rule, relativePath: string): string {
@@ -341,8 +342,9 @@ export class S3Provider implements RemoteProvider<S3Rule> {
   async prepareRequest(
     rule: S3Rule,
     request: { url: string; method: string; headers: Record<string, string> },
+    secrets: SecretResolver,
   ): Promise<PreparedRequest> {
-    return signS3Request(rule, request);
+    return signS3Request(rule, request, secrets);
   }
 
   async list(rule: S3Rule, ctx: ListContext): Promise<RemoteListResult> {
@@ -385,14 +387,20 @@ export class S3Provider implements RemoteProvider<S3Rule> {
 
       let prepared: PreparedRequest;
       try {
-        prepared = await this.prepareRequest(rule, {
-          url: listUrl,
-          method: "GET",
-          headers: {},
-        });
+        prepared = await this.prepareRequest(
+          rule,
+          {
+            url: listUrl,
+            method: "GET",
+            headers: {},
+          },
+          ctx.secrets,
+        );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        errors.push(`S3 signing failed: ${redactRuleSecrets(msg, rule)}`);
+        errors.push(
+          `S3 signing failed: ${redactRuleSecrets(msg, rule, ctx.secrets)}`,
+        );
         break;
       }
 
@@ -407,7 +415,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(
-          `S3 ListObjectsV2 page ${scannedPages + 1} error: ${redactRuleSecrets(msg, rule)}`,
+          `S3 ListObjectsV2 page ${scannedPages + 1} error: ${redactRuleSecrets(msg, rule, ctx.secrets)}`,
         );
         break;
       }
@@ -425,7 +433,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(
-          `S3 ListObjectsV2 page ${scannedPages + 1} parse error: ${redactRuleSecrets(msg, rule)}`,
+          `S3 ListObjectsV2 page ${scannedPages + 1} parse error: ${redactRuleSecrets(msg, rule, ctx.secrets)}`,
         );
         break;
       }

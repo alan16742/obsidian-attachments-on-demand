@@ -3,6 +3,7 @@ import {
   ExtraButtonComponent,
   Notice,
   PluginSettingTab,
+  SecretComponent,
   Setting,
 } from "obsidian";
 import { getCacheUsage } from "./cache";
@@ -115,10 +116,14 @@ function sanitizeRule(
       typeof raw.prefix === "string" ? normalizeS3Prefix(raw.prefix) : "";
     const accessKeyId =
       typeof raw.accessKeyId === "string" ? raw.accessKeyId.trim() : "";
-    const secretAccessKey =
-      typeof raw.secretAccessKey === "string" ? raw.secretAccessKey : "";
-    const sessionToken =
-      typeof raw.sessionToken === "string" ? raw.sessionToken.trim() : "";
+    const secretAccessKeySecretId =
+      typeof raw.secretAccessKeySecretId === "string"
+        ? raw.secretAccessKeySecretId.trim()
+        : "";
+    const sessionTokenSecretId =
+      typeof raw.sessionTokenSecretId === "string"
+        ? raw.sessionTokenSecretId.trim()
+        : "";
     const pathStyle =
       typeof raw.pathStyle === "boolean" ? raw.pathStyle : true;
 
@@ -132,8 +137,8 @@ function sanitizeRule(
       bucket,
       prefix,
       accessKeyId,
-      secretAccessKey,
-      sessionToken,
+      secretAccessKeySecretId,
+      sessionTokenSecretId,
       pathStyle,
       customHeaders,
     };
@@ -151,7 +156,10 @@ function sanitizeRule(
     enabled,
     useBasicAuth: Boolean(raw.useBasicAuth),
     username: typeof raw.username === "string" ? raw.username : "",
-    password: typeof raw.password === "string" ? raw.password : "",
+    passwordSecretId:
+      typeof raw.passwordSecretId === "string"
+        ? raw.passwordSecretId.trim()
+        : "",
     customHeaders,
   };
   return webDavRule;
@@ -226,8 +234,8 @@ function switchRuleProvider(
       bucket: "",
       prefix: "",
       accessKeyId: "",
-      secretAccessKey: "",
-      sessionToken: "",
+      secretAccessKeySecretId: "",
+      sessionTokenSecretId: "",
       pathStyle: true,
       customHeaders: { ...rule.customHeaders },
     };
@@ -240,7 +248,7 @@ function switchRuleProvider(
     enabled: rule.enabled,
     useBasicAuth: false,
     username: "",
-    password: "",
+    passwordSecretId: "",
     customHeaders: { ...rule.customHeaders },
   };
 }
@@ -262,7 +270,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       "Important: This plugin operates strictly one-way (cloud -> local). " +
         "0-byte files inside configured WebDAV or S3 rule folders are hydrated on demand. " +
         "Exclude all rule folders in your sync plugins (e.g. Sync Engine, fast-note-sync) so hydrated files are never uploaded back. " +
-        "Note: WebDAV passwords and S3 credentials are saved in plain text in this plugin's data.json — avoid syncing data.json to untrusted locations and prefer read-only credentials.",
+        "WebDAV passwords, S3 secret access keys, and session tokens are stored in Obsidian SecretStorage (only secret IDs are written to data.json).",
     );
 
     containerEl.createEl("h3", { text: "Folder Mapping Rules" });
@@ -286,7 +294,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               enabled: true,
               useBasicAuth: false,
               username: "",
-              password: "",
+              passwordSecretId: "",
               customHeaders: {},
             });
             await this.plugin.saveSettings();
@@ -310,6 +318,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       this.app.vault,
       this.plugin.settings.rules,
       this.plugin.settings.extensions,
+      this.plugin.secrets,
     );
 
     new Setting(containerEl)
@@ -779,19 +788,20 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
             });
           }),
       );
-      new Setting(card).setName("Password").addText((text) => {
-        text.inputEl.type = "password";
-        text
-          .setPlaceholder("password")
-          .setValue(rule.password ?? "")
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              if (r.provider === "webdav") {
-                r.password = val;
-              }
-            });
-          });
-      });
+      new Setting(card)
+        .setName("Password")
+        .setDesc("Stored in Obsidian SecretStorage (never saved to data.json).")
+        .addComponent((el) =>
+          new SecretComponent(this.app, el)
+            .setValue(rule.passwordSecretId ?? "")
+            .onChange(async (val) => {
+              await this.updateRule(ruleId, (r) => {
+                if (r.provider === "webdav") {
+                  r.passwordSecretId = (val ?? "").trim();
+                }
+              });
+            }),
+        );
     }
   }
 
@@ -885,36 +895,35 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(card)
       .setName("Secret Access Key")
-      .addText((text) => {
-        text.inputEl.type = "password";
-        text
-          .setPlaceholder("Secret Access Key")
-          .setValue(rule.secretAccessKey)
+      .setDesc("Stored in Obsidian SecretStorage (never saved to data.json).")
+      .addComponent((el) =>
+        new SecretComponent(this.app, el)
+          .setValue(rule.secretAccessKeySecretId)
           .onChange(async (val) => {
             await this.updateRule(ruleId, (r) => {
               if (r.provider === "s3") {
-                r.secretAccessKey = val;
+                r.secretAccessKeySecretId = (val ?? "").trim();
               }
             });
-          });
-      });
+          }),
+      );
 
     new Setting(card)
       .setName("Session Token (optional)")
-      .setDesc("Optional temporary STS session token (X-Amz-Security-Token).")
-      .addText((text) => {
-        text.inputEl.type = "password";
-        text
-          .setPlaceholder("Optional session token")
-          .setValue(rule.sessionToken ?? "")
+      .setDesc(
+        "Optional temporary STS session token stored in Obsidian SecretStorage.",
+      )
+      .addComponent((el) =>
+        new SecretComponent(this.app, el)
+          .setValue(rule.sessionTokenSecretId ?? "")
           .onChange(async (val) => {
             await this.updateRule(ruleId, (r) => {
               if (r.provider === "s3") {
-                r.sessionToken = val.trim();
+                r.sessionTokenSecretId = (val ?? "").trim();
               }
             });
-          });
-      });
+          }),
+      );
 
     new Setting(card)
       .setName("Path-style addressing")

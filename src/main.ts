@@ -9,6 +9,10 @@ import {
 } from "./local-delete";
 import { isRuleConfigured } from "./placeholder";
 import {
+  createObsidianSecretResolver,
+  type SecretResolver,
+} from "./secrets";
+import {
   AttachmentsOnDemandSettingTab,
   formatBytes,
   sanitizeSettings,
@@ -24,6 +28,7 @@ import type {
 export default class AttachmentsOnDemandPlugin extends Plugin {
   settings!: AttachmentsOnDemandSettings;
   hydrator!: PlaceholderHydrator;
+  secrets!: SecretResolver;
   private unpatchVault: (() => void) | null = null;
   private unloading = false;
   private saveQueue: Promise<void> = Promise.resolve();
@@ -34,7 +39,13 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     this.unloading = false;
     await this.loadSettings();
 
-    this.hydrator = new PlaceholderHydrator(this.app, this.settings);
+    this.secrets = createObsidianSecretResolver(this.app);
+    this.hydrator = new PlaceholderHydrator(
+      this.app,
+      this.settings,
+      undefined,
+      this.secrets,
+    );
 
     this.patchVaultResourcePath();
     this.registerVaultEvents();
@@ -148,6 +159,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         log: (m, ...a) => this.hydrator.log(m, ...a),
         allRules: this.settings.rules,
         protectedPaths: this.hydrator.getPendingPaths(),
+        secrets: this.secrets,
         deletePolicy,
       },
     );
@@ -182,7 +194,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       return [];
     }
     const enabledRules = this.settings.rules.filter(
-      (r) => r.enabled && isRuleConfigured(r),
+      (r) => r.enabled && isRuleConfigured(r, this.secrets),
     );
     if (enabledRules.length === 0) {
       if (!quiet) {
@@ -218,9 +230,9 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
 
   async dehydrateRule(rule: FolderRule): Promise<DehydrateSummary> {
     const label = rule.localFolder || rule.id;
-    if (!isRuleConfigured(rule)) {
+    if (!isRuleConfigured(rule, this.secrets)) {
       new Notice(
-        `Attachments On-Demand ("${label}"): rule needs valid local folder and remote settings before dehydrating.`,
+        `Attachments On-Demand ("${label}"): rule needs valid local folder, remote settings, and configured secrets before dehydrating.`,
       );
       return { dehydratedFiles: 0, reclaimedBytes: 0 };
     }
@@ -231,6 +243,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       {
         allRules: this.settings.rules,
         isProtected: (path) => this.hydrator.isPathPending(path),
+        secrets: this.secrets,
         log: (m, ...a) => this.hydrator.log(m, ...a),
       },
     );
@@ -283,7 +296,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       name: "Dehydrate all folders",
       callback: async () => {
         const enabledRules = this.settings.rules.filter(
-          (r) => r.enabled && isRuleConfigured(r),
+          (r) => r.enabled && isRuleConfigured(r, this.secrets),
         );
         if (enabledRules.length === 0) {
           new Notice("Attachments On-Demand: no enabled folder mapping rules configured.");
@@ -299,6 +312,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
             {
               allRules: this.settings.rules,
               isProtected: (path) => this.hydrator.isPathPending(path),
+              secrets: this.secrets,
               log: (m, ...a) => this.hydrator.log(m, ...a),
             },
           );

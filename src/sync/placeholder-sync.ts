@@ -11,6 +11,7 @@ import {
   type RemoteProvider,
   type RequestUrlFn,
 } from "../providers";
+import { EMPTY_SECRET_RESOLVER, type SecretResolver } from "../secrets";
 import type { FolderRule, SyncRuleSummary } from "../types";
 
 async function ensureVaultFolderTree(
@@ -40,6 +41,7 @@ export interface SyncRuleOptions {
   maxKeysPerPage?: number;
   maxPages?: number;
   provider?: RemoteProvider;
+  secrets?: SecretResolver;
   isCancelled?: () => boolean;
   log?: (msg: string, ...args: unknown[]) => void;
   /** All configured rules, used to avoid pruning files owned by a more specific nested rule. */
@@ -89,6 +91,7 @@ export async function syncPlaceholdersForRule(
   }
 
   const doRequest = options.requestFn ?? requestUrl;
+  const secrets = options.secrets ?? EMPTY_SECRET_RESOLVER;
   const isCancelled = options.isCancelled ?? (() => false);
   const log = options.log ?? (() => {});
 
@@ -99,6 +102,7 @@ export async function syncPlaceholdersForRule(
     const listResult = await provider.list(rule, {
       extensions,
       requestFn: doRequest,
+      secrets,
       isCancelled,
       log,
       dirConcurrency: options.dirConcurrency,
@@ -108,7 +112,7 @@ export async function syncPlaceholdersForRule(
 
     summary.scannedDirs = listResult.scannedDirs;
     for (const err of listResult.errors) {
-      summary.errors.push(redactRuleSecrets(err, rule));
+      summary.errors.push(redactRuleSecrets(err, rule, secrets));
     }
     scanComplete =
       !isCancelled() && listResult.complete && listResult.errors.length === 0;
@@ -116,7 +120,7 @@ export async function syncPlaceholdersForRule(
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
     summary.errors.push(
-      `Remote list failed: ${redactRuleSecrets(rawMsg, rule)}`,
+      `Remote list failed: ${redactRuleSecrets(rawMsg, rule, secrets)}`,
     );
     scanComplete = false;
   }

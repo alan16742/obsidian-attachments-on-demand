@@ -40,6 +40,14 @@ export class Notice {
 export class PluginSettingTab {}
 export class Setting {}
 export class ExtraButtonComponent {}
+export class SecretComponent {
+  setValue(): this {
+    return this;
+  }
+  onChange(): this {
+    return this;
+  }
+}
 
 export async function requestUrl(): Promise<never> {
   throw new Error("requestUrl mock should be overridden via requestFn");

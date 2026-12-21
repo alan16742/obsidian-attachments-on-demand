@@ -18,6 +18,7 @@ import {
   type RemoteProvider,
   type RequestUrlFn,
 } from "./providers";
+import { EMPTY_SECRET_RESOLVER, type SecretResolver } from "./secrets";
 import type {
   ExtendedDataAdapter,
   FolderRule,
@@ -39,6 +40,7 @@ export interface DownloadContext {
   onProgress?: (progress: DownloadProgress) => void;
   requestFn?: RequestUrlFn;
   provider?: RemoteProvider;
+  secrets?: SecretResolver;
   /** Live set of in-flight .part paths so startup temp cleanup never deletes active downloads. */
   activeTempPaths?: Set<string>;
 }
@@ -50,6 +52,7 @@ async function requestWithRetry(
   doRequest: RequestUrlFn,
   buildParam: () => Promise<RequestUrlParam>,
   rule: FolderRule,
+  secrets: SecretResolver,
   isCancelled: () => boolean,
   log: (msg: string, ...args: unknown[]) => void,
   label: string,
@@ -77,8 +80,8 @@ async function requestWithRetry(
       }
       const safeErr =
         err instanceof Error
-          ? new Error(redactRuleSecrets(err.message, rule))
-          : new Error(redactRuleSecrets(String(err), rule));
+          ? new Error(redactRuleSecrets(err.message, rule, secrets))
+          : new Error(redactRuleSecrets(String(err), rule, secrets));
       lastErr = safeErr;
       if (attempt === MAX_CHUNK_ATTEMPTS) {
         throw safeErr;
@@ -264,6 +267,7 @@ export async function downloadAndHydrateFile(
   const { vault, settings, isCancelled, log } = ctx;
   const doRequest = ctx.requestFn ?? requestUrl;
   const provider = ctx.provider ?? getProviderForRule(rule);
+  const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
   const adapter = vault.adapter as ExtendedDataAdapter;
 
   if (isCancelled()) {
@@ -284,14 +288,18 @@ export async function downloadAndHydrateFile(
   );
 
   const buildRangeRequest = async (rangeHeader: string): Promise<RequestUrlParam> => {
-    const prepared = await provider.prepareRequest(rule, {
-      url,
-      method: "GET",
-      headers: {
-        "Accept-Encoding": "identity",
-        Range: rangeHeader,
+    const prepared = await provider.prepareRequest(
+      rule,
+      {
+        url,
+        method: "GET",
+        headers: {
+          "Accept-Encoding": "identity",
+          Range: rangeHeader,
+        },
       },
-    });
+      secrets,
+    );
     return {
       url: prepared.url,
       method: "GET",
@@ -306,6 +314,7 @@ export async function downloadAndHydrateFile(
     doRequest,
     () => buildRangeRequest(`bytes=0-${chunkSize - 1}`),
     rule,
+    secrets,
     isCancelled,
     log,
     `${file.name} chunk 0`,
@@ -462,6 +471,7 @@ export async function downloadAndHydrateFile(
             doRequest,
             () => buildRangeRequest(`bytes=${job.start}-${job.end}`),
             rule,
+            secrets,
             isCancelled,
             log,
             `${file.name} chunk ${job.index}`,

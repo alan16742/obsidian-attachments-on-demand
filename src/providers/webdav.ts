@@ -7,6 +7,7 @@ import {
   redactRuleSecrets,
   setHeaderIgnoreCase,
 } from "../placeholder";
+import { EMPTY_SECRET_RESOLVER, type SecretResolver } from "../secrets";
 import type { WebDavRule } from "../types";
 import type {
   ListContext,
@@ -135,8 +136,8 @@ export function extractRelativePathFromHref(
 export class WebDavProvider implements RemoteProvider<WebDavRule> {
   readonly id = "webdav" as const;
 
-  isRuleConfigured(rule: WebDavRule): boolean {
-    return isRuleConfigured(rule);
+  isRuleConfigured(rule: WebDavRule, secrets?: SecretResolver): boolean {
+    return isRuleConfigured(rule, secrets);
   }
 
   buildObjectUrl(rule: WebDavRule, relativePath: string): string {
@@ -148,9 +149,10 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
   async prepareRequest(
     rule: WebDavRule,
     request: { url: string; method: string; headers: Record<string, string> },
+    secrets: SecretResolver = EMPTY_SECRET_RESOLVER,
   ): Promise<PreparedRequest> {
     const headers: Record<string, string> = {};
-    const authHeaders = buildRuleAuthHeaders(rule);
+    const authHeaders = buildRuleAuthHeaders(rule, secrets);
     for (const [k, v] of Object.entries(authHeaders)) {
       setHeaderIgnoreCase(headers, k, v);
     }
@@ -184,11 +186,15 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
         : `${remoteBaseUrl}/`;
 
       ctx.log("PROPFIND Depth: 1", url);
-      const prepared = await this.prepareRequest(rule, {
-        url,
-        method: "PROPFIND",
-        headers: { Depth: "1" },
-      });
+      const prepared = await this.prepareRequest(
+        rule,
+        {
+          url,
+          method: "PROPFIND",
+          headers: { Depth: "1" },
+        },
+        ctx.secrets,
+      );
 
       const res = await ctx.requestFn({
         url: prepared.url,
@@ -239,7 +245,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
             .catch((err) => {
               const rawMsg = err instanceof Error ? err.message : String(err);
               errors.push(
-                `PROPFIND ${nextDir || "/"} error: ${redactRuleSecrets(rawMsg, rule)}`,
+                `PROPFIND ${nextDir || "/"} error: ${redactRuleSecrets(rawMsg, rule, ctx.secrets)}`,
               );
             })
             .finally(() => {

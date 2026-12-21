@@ -11,7 +11,12 @@ import {
   extractRelativePathFromHref,
   parsePropfindXml,
 } from "../src/providers/webdav";
+import { createMapSecretResolver } from "../src/secrets";
 import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
+
+const sampleSecrets = createMapSecretResolver({
+  "webdav-pass": "secret",
+});
 
 const sampleRule: FolderRule = {
   id: "r1",
@@ -21,7 +26,7 @@ const sampleRule: FolderRule = {
   enabled: true,
   useBasicAuth: true,
   username: "test",
-  password: "secret",
+  passwordSecretId: "webdav-pass",
   customHeaders: {},
 };
 
@@ -151,7 +156,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       vault,
       sampleRule,
       ["jpg", "png"],
-      { requestFn },
+      { requestFn, secrets: sampleSecrets },
     );
 
     expect(summary.errors).toEqual([]);
@@ -337,6 +342,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       ["jpg", "png"],
       {
         requestFn,
+        secrets: sampleSecrets,
         allRules: [sampleRule, childRule],
         protectedPaths: new Set(["_ignore/assets/hydrating.png"]),
         deletePolicy: {
@@ -426,6 +432,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       ["jpg", "png"],
       {
         requestFn,
+        secrets: sampleSecrets,
         deletePolicy: {
           deletePlaceholder: (file) => vault.delete(file),
           removeLocalFile: async (file) => {
@@ -560,6 +567,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       ["jpg", "png"],
       {
         requestFn,
+        secrets: sampleSecrets,
         deletePolicy: {
           deletePlaceholder: (file) => vault.delete(file),
         },

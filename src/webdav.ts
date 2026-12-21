@@ -161,27 +161,6 @@ export interface SyncRuleOptions {
   trashFile?: (file: TFile) => Promise<void>;
 }
 
-async function removeNonEmptyFile(
-  vault: Vault,
-  file: TFile,
-  trashFile?: (file: TFile) => Promise<void>,
-): Promise<void> {
-  if (trashFile) {
-    await trashFile(file);
-    return;
-  }
-  const trashOption = (
-    vault as unknown as { getConfig?: (key: string) => unknown }
-  ).getConfig?.("trashOption");
-  if (trashOption === "none") {
-    await vault.delete(file);
-  } else if (typeof vault.trash === "function") {
-    await vault.trash(file, trashOption === "system");
-  } else {
-    await vault.delete(file);
-  }
-}
-
 /**
  * Scans a rule's WebDAV remoteBaseUrl recursively (Depth: 1), creates 0-byte
  * empty placeholder files for remote files not yet present locally, and cleans
@@ -368,7 +347,11 @@ export async function syncPlaceholdersForRule(
           summary.removedPlaceholders++;
           log("Deleted stale 0-byte placeholder:", file.path);
         } else {
-          await removeNonEmptyFile(vault, file, options.trashFile);
+          if (options.trashFile) {
+            await options.trashFile(file);
+          } else {
+            await vault.delete(file);
+          }
           summary.removedLocalFiles++;
           log("Removed local-only file:", file.path);
         }
@@ -395,6 +378,8 @@ export async function dehydrateFile(vault: Vault, file: TFile): Promise<number> 
 }
 
 export interface DehydrateRuleOptions {
+  /** All configured rules, used to avoid dehydrating files owned by a more specific nested rule. */
+  allRules?: FolderRule[];
   /** Paths currently hydrating that must not be dehydrated. */
   protectedPaths?: ReadonlySet<string>;
   /** Live predicate checked right before dehydrating each file. */
@@ -409,19 +394,33 @@ export async function dehydrateRuleFolder(
   options: DehydrateRuleOptions = {},
 ): Promise<DehydrateSummary> {
   const folder = normalizeFolder(rule.localFolder);
-  if (!folder) return { dehydratedFiles: 0, reclaimedBytes: 0 };
+  const remoteBaseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
+  if (!folder || !remoteBaseUrl) {
+    return { dehydratedFiles: 0, reclaimedBytes: 0 };
+  }
 
   let dehydratedFiles = 0;
   let reclaimedBytes = 0;
   const prefix = `${folder}/`;
   const checkProtected = (path: string): boolean =>
     Boolean(options.protectedPaths?.has(path) || options.isProtected?.(path));
+  const ownershipRules =
+    options.allRules && options.allRules.length > 0
+      ? options.allRules.map((r) =>
+          r.id === rule.id ? { ...r, enabled: true } : r,
+        )
+      : null;
 
   for (const file of vault.getFiles()) {
     if (!file.path.startsWith(prefix)) continue;
     if (!isExtensionAllowed(file.path, extensions)) continue;
     if (file.stat.size <= 0) continue;
     if (checkProtected(file.path)) continue;
+
+    if (ownershipRules) {
+      const owner = resolveRemoteTarget(file.path, ownershipRules);
+      if (owner && owner.rule.id !== rule.id) continue;
+    }
 
     try {
       const freed = await dehydrateFile(vault, file);
@@ -450,19 +449,19 @@ export function getHydratedFilesForRules(
   rules: FolderRule[],
   extensions: string[],
 ): TFile[] {
-  const prefixes = rules
-    .filter((r) => r.enabled)
-    .map((r) => normalizeFolder(r.localFolder))
-    .filter(Boolean)
-    .map((f) => `${f}/`);
-
-  if (prefixes.length === 0) return [];
+  const hasValidRule = rules.some(
+    (r) =>
+      r.enabled &&
+      Boolean(normalizeFolder(r.localFolder)) &&
+      Boolean(normalizeBaseUrl(r.remoteBaseUrl)),
+  );
+  if (!hasValidRule) return [];
 
   const result: TFile[] = [];
   for (const file of vault.getFiles()) {
     if (file.stat.size <= 0) continue;
     if (!isExtensionAllowed(file.path, extensions)) continue;
-    if (prefixes.some((p) => file.path.startsWith(p))) {
+    if (resolveRemoteTarget(file.path, rules)) {
       result.push(file);
     }
   }

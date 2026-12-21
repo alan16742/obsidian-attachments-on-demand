@@ -120,29 +120,6 @@ export class PlaceholderHydrator {
     return sentinel;
   }
 
-  /**
-   * Manually triggers hydration for a 0-byte placeholder file.
-   */
-  async hydrateFileNow(
-    file: TFile,
-    original: (file: TFile) => string,
-  ): Promise<HydrateOutcome> {
-    this.failed.delete(file.path);
-    if (!this.isCandidate(file)) {
-      return { status: "skipped", reason: "Not a 0-byte rule placeholder" };
-    }
-    const existing = this.pending.get(file.path);
-    if (existing) {
-      return existing;
-    }
-    const sentinel = this.sentinels.getOrCreateLoadingSentinel(file.path);
-    const task = this.hydrate(file, sentinel, original).finally(() => {
-      this.pending.delete(file.path);
-    });
-    this.pending.set(file.path, task);
-    return task;
-  }
-
   retryFailed(): number {
     const count = this.failed.size;
     this.failed.clear();

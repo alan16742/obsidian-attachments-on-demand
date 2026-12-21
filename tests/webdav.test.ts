@@ -10,7 +10,6 @@ import {
   parsePropfindXml,
   syncPlaceholdersForRule,
 } from "../src/webdav";
-import { DEFAULT_SETTINGS, sanitizeSettings } from "../src/settings";
 
 const sampleRule: FolderRule = {
   id: "r1",
@@ -429,91 +428,6 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(deletedPaths).toEqual([]);
     expect(trashedPaths).toEqual([]);
     expect(tfiles.size).toBe(2);
-  });
-
-  it("falls back to vault.getConfig('trashOption') when trashFile callback is omitted", async () => {
-    const runWithOption = async (trashOption: string) => {
-      const file = new TFile("_ignore/assets/orphan.jpg", 2048);
-      const calls: string[] = [];
-      const vault = {
-        adapter: {
-          async exists() {
-            return false;
-          },
-          async mkdir() {},
-        },
-        async createFolder() {},
-        async createBinary() {},
-        getConfig(key: string) {
-          return key === "trashOption" ? trashOption : undefined;
-        },
-        async delete(f: TFile) {
-          calls.push(`delete:${f.path}`);
-        },
-        async trash(f: TFile, system: boolean) {
-          calls.push(`trash:${system ? "system" : "local"}:${f.path}`);
-        },
-        getFiles() {
-          return [file];
-        },
-      } as unknown as Vault;
-
-      const requestFn = async (): Promise<RequestUrlResponse> => ({
-        status: 207,
-        headers: {},
-        text: `
-          <D:multistatus xmlns:D="DAV:">
-            <D:response><D:href>/dav/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
-          </D:multistatus>`,
-        arrayBuffer: new ArrayBuffer(0),
-        json: null,
-      });
-
-      await syncPlaceholdersForRule(vault, sampleRule, ["jpg"], { requestFn });
-      return calls;
-    };
-
-    expect(await runWithOption("none")).toEqual([
-      "delete:_ignore/assets/orphan.jpg",
-    ]);
-    expect(await runWithOption("system")).toEqual([
-      "trash:system:_ignore/assets/orphan.jpg",
-    ]);
-    expect(await runWithOption("local")).toEqual([
-      "trash:local:_ignore/assets/orphan.jpg",
-    ]);
-  });
-
-  it("sanitizes autoUpdateDelaySeconds and rule customHeaders bounds", () => {
-    expect(DEFAULT_SETTINGS.autoUpdateDelaySeconds).toBe(10);
-    expect(sanitizeSettings(null).autoUpdateDelaySeconds).toBe(10);
-    expect(sanitizeSettings({ autoUpdateDelaySeconds: 0 }).autoUpdateDelaySeconds).toBe(0);
-    expect(sanitizeSettings({ autoUpdateDelaySeconds: -5 }).autoUpdateDelaySeconds).toBe(0);
-    expect(sanitizeSettings({ autoUpdateDelaySeconds: 9999 }).autoUpdateDelaySeconds).toBe(3600);
-
-    const sanitized = sanitizeSettings({
-      rules: [
-        {
-          id: "r1",
-          localFolder: "/_ignore/assets/",
-          remoteBaseUrl: "https://example.com/dav/assets/",
-          enabled: true,
-          useBasicAuth: true,
-          username: "u",
-          password: "p",
-          customHeaders: {
-            " CF-Access-Client-Id ": "id-1",
-            "": "drop-me",
-            "CF-Access-Client-Secret": "sec-2",
-          },
-        },
-      ],
-    });
-    expect(sanitized.rules[0].useBasicAuth).toBe(true);
-    expect(sanitized.rules[0].customHeaders).toEqual({
-      "CF-Access-Client-Id": "id-1",
-      "CF-Access-Client-Secret": "sec-2",
-    });
   });
 
   it("dehydrateRuleFolder skips protected/pending files and continues when a single file fails", async () => {

@@ -1,6 +1,7 @@
 import { around } from "monkey-around";
 import { Notice, Plugin, type TFile, type Vault } from "obsidian";
 import { PlaceholderHydrator } from "./hydrator";
+import { normalizeBaseUrl, normalizeFolder } from "./placeholder";
 import {
   AttachmentsOnDemandSettingTab,
   formatBytes,
@@ -202,16 +203,26 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
   }
 
   async dehydrateRule(rule: FolderRule): Promise<DehydrateSummary> {
+    const label = rule.localFolder || rule.id;
+    if (
+      !normalizeFolder(rule.localFolder) ||
+      !normalizeBaseUrl(rule.remoteBaseUrl)
+    ) {
+      new Notice(
+        `Attachments On-Demand ("${label}"): rule needs a valid local folder and remote base URL before dehydrating.`,
+      );
+      return { dehydratedFiles: 0, reclaimedBytes: 0 };
+    }
     const summary = await dehydrateRuleFolder(
       this.app.vault,
       rule,
       this.settings.extensions,
       {
+        allRules: this.settings.rules,
         isProtected: (path) => this.hydrator.isPathPending(path),
         log: (m, ...a) => this.hydrator.log(m, ...a),
       },
     );
-    const label = rule.localFolder || rule.id;
     new Notice(
       `Attachments On-Demand ("${label}"): dehydrated ${summary.dehydratedFiles} file(s), reclaimed ${formatBytes(summary.reclaimedBytes)}.`,
     );
@@ -261,7 +272,10 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       name: "Dehydrate all folders",
       callback: async () => {
         const enabledRules = this.settings.rules.filter(
-          (r) => r.enabled && r.localFolder,
+          (r) =>
+            r.enabled &&
+            Boolean(normalizeFolder(r.localFolder)) &&
+            Boolean(normalizeBaseUrl(r.remoteBaseUrl)),
         );
         if (enabledRules.length === 0) {
           new Notice("Attachments On-Demand: no enabled folder mapping rules configured.");
@@ -275,6 +289,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
             rule,
             this.settings.extensions,
             {
+              allRules: this.settings.rules,
               isProtected: (path) => this.hydrator.isPathPending(path),
               log: (m, ...a) => this.hydrator.log(m, ...a),
             },

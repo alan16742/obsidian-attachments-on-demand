@@ -3,7 +3,7 @@
   "name": "Attachments On-Demand",
   "version": "0.1.0",
   "minAppVersion": "1.11.4",
-  "description": "On-demand hydration for 0-byte placeholder attachments mapped to remote WebDAV or S3-compatible storage folders, with local space reclamation.",
+  "description": "Load placeholder attachments on demand from remote storage and reclaim local space.",
   "author": "alan16742",
   "isDesktopOnly": false
 }

@@ -114,17 +114,23 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     summary: SyncRuleSummary,
   ): string {
     const parts: string[] = [
-      `created ${summary.created} placeholder(s)`,
-      `skipped ${summary.skippedExisting} existing`,
+      `${summary.created} created`,
+      `${summary.skippedExisting} skipped existing`,
     ];
     if (summary.removedPlaceholders > 0) {
-      parts.push(`deleted ${summary.removedPlaceholders} stale placeholder(s)`);
+      parts.push(
+        `${summary.removedPlaceholders} stale ${summary.removedPlaceholders === 1 ? "placeholder" : "placeholders"} deleted`,
+      );
     }
     if (summary.removedLocalFiles > 0) {
-      parts.push(`removed ${summary.removedLocalFiles} local file(s)`);
+      parts.push(
+        `${summary.removedLocalFiles} local ${summary.removedLocalFiles === 1 ? "file" : "files"} removed`,
+      );
     }
     if (summary.errors.length > 0) {
-      parts.push(`${summary.errors.length} error(s)`);
+      parts.push(
+        `${summary.errors.length} ${summary.errors.length === 1 ? "error" : "errors"}`,
+      );
     }
     return `Attachments On-Demand ("${summary.localFolder || label}"): ${parts.join(", ")}.`;
   }
@@ -198,7 +204,9 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     );
     if (enabledRules.length === 0) {
       if (!quiet) {
-        new Notice("Attachments On-Demand: no enabled folder mapping rules configured.");
+        new Notice(
+          "Attachments On-Demand: no enabled, fully configured folder mapping rules.",
+        );
       }
       return [];
     }
@@ -299,7 +307,9 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
           (r) => r.enabled && isRuleConfigured(r, this.secrets),
         );
         if (enabledRules.length === 0) {
-          new Notice("Attachments On-Demand: no enabled folder mapping rules configured.");
+          new Notice(
+            "Attachments On-Demand: no enabled, fully configured folder mapping rules.",
+          );
           return;
         }
         let totalFiles = 0;

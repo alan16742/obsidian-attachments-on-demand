@@ -267,10 +267,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     const warn = containerEl.createDiv({ cls: "aod-warning-box" });
     warn.setText(
-      "Important: This plugin operates strictly one-way (cloud -> local). " +
-        "0-byte files inside configured WebDAV or S3 rule folders are hydrated on demand. " +
-        "Exclude all rule folders in your sync plugins (e.g. Sync Engine, fast-note-sync) so hydrated files are never uploaded back. " +
-        "WebDAV passwords, S3 secret access keys, and session tokens are stored in Obsidian SecretStorage (only secret IDs are written to data.json).",
+      "Important: Exclude all configured rule folders from your sync plugins so hydrated files are never uploaded back.",
     );
 
     containerEl.createEl("h3", { text: "Folder Mapping Rules" });
@@ -312,7 +309,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         }),
       );
 
-    containerEl.createEl("h3", { text: "Storage, Sync & Downloads" });
+    containerEl.createEl("h3", { text: "Storage & Downloads" });
 
     const usage = getCacheUsage(
       this.app.vault,
@@ -324,7 +321,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Max local cache size (MiB)")
       .setDesc(
-        `Shared across all enabled rule folders (0 = unlimited). When exceeded after hydration, least-recently-used files are dehydrated back to 0-byte placeholders. Currently using ${formatBytes(usage.totalBytes)} across ${usage.hydratedFiles} hydrated file(s).`,
+        `Soft cap across enabled rule folders (0 = unlimited). Excess LRU files are dehydrated back to 0-byte placeholders; a file currently in use may temporarily exceed the cap. Currently using ${formatBytes(usage.totalBytes)} across ${usage.hydratedFiles} file(s).`,
       )
       .addText((text) =>
         text
@@ -368,7 +365,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Startup auto-update delay (seconds)")
       .setDesc(
-        'Automatically run "Update all placeholders" once after Obsidian finishes loading (0 = disabled; takes effect on next startup).',
+        "Run a quiet placeholder update once after Obsidian loads (0 = disabled; takes effect on next startup). Non-empty local-only files are not removed by this startup update.",
       )
       .addText((text) =>
         text
@@ -477,7 +474,9 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Failure retry cooldown (seconds)")
-      .setDesc("Wait time before automatically retrying a failed placeholder.")
+      .setDesc(
+        "Minimum wait before a failed placeholder can be retried on next view.",
+      )
       .addText((text) =>
         text
           .setValue(String(this.plugin.settings.failureCooldownSeconds))
@@ -522,7 +521,11 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       .addButton((btn) =>
         btn.setButtonText("Clear failure cooldowns").onClick(() => {
           const count = this.plugin.hydrator.retryFailed();
-          new Notice(`Cleared ${count} failed hydration cooldown(s).`);
+          new Notice(
+            count > 0
+              ? `Cleared ${count} failed hydration ${count === 1 ? "cooldown" : "cooldowns"}.`
+              : "No failed hydrations to clear.",
+          );
         }),
       );
   }
@@ -576,10 +579,10 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(card)
       .setName("Storage provider")
-      .setDesc("Choose WebDAV/HTTP or S3-compatible object storage (AWS S3, R2, MinIO, B2, etc.).")
+      .setDesc("Choose a storage provider.")
       .addDropdown((dropdown) =>
         dropdown
-          .addOption("webdav", "WebDAV / HTTP")
+          .addOption("webdav", "WebDAV")
           .addOption("s3", "S3-compatible")
           .setValue(rule.provider)
           .onChange(async (val) => {
@@ -653,7 +656,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           nameInputEl = text.inputEl;
           text.inputEl.addClass("aod-header-name");
           text
-            .setPlaceholder("CF-Access-Client-Id")
+            .setPlaceholder("Header name")
             .setValue(row.name)
             .onChange(async (val) => {
               row.name = val;
@@ -692,7 +695,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     new Setting(card)
       .setName("Custom headers")
       .setDesc(
-        "Optional extra HTTP headers sent with every request (e.g. Cloudflare Access tokens).",
+        "Optional extra HTTP headers sent with every request. Values are stored in data.json in plain text.",
       )
       .addButton((btn) =>
         btn.setButtonText("Add header").onClick(() => {
@@ -744,7 +747,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(card)
       .setName("Remote base URL")
-      .setDesc("WebDAV/HTTP base URL mapped to the local folder.")
+      .setDesc("WebDAV base URL mapped to the local folder.")
       .addText((text) => {
         text
           .setPlaceholder("https://example.com/dav/assets")
@@ -811,7 +814,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     new Setting(card)
       .setName("Endpoint URL")
       .setDesc(
-        "S3-compatible endpoint (e.g. https://s3.us-east-1.amazonaws.com, https://<account>.r2.cloudflarestorage.com, or http://127.0.0.1:9000).",
+        "Endpoint URL of the S3-compatible service.",
       )
       .addText((text) => {
         text
@@ -829,7 +832,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(card)
       .setName("Region")
-      .setDesc('AWS region (e.g. "us-east-1", or "auto" for Cloudflare R2).')
+      .setDesc("Region required by the provider (for example, us-east-1 or auto).")
       .addText((text) =>
         text
           .setPlaceholder("us-east-1")
@@ -879,7 +882,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(card)
       .setName("Access Key ID")
-      .setDesc("Prefer read-only credentials (s3:ListBucket, s3:GetObject).")
+      .setDesc("Use read-only credentials with list and object read permissions.")
       .addText((text) =>
         text
           .setPlaceholder("AKIA...")
@@ -928,7 +931,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     new Setting(card)
       .setName("Path-style addressing")
       .setDesc(
-        "Use endpoint/bucket/key instead of bucket.endpoint/key. Enable for MinIO, rclone serve s3, R2, or self-hosted endpoints.",
+        "Use endpoint/bucket/key instead of bucket.endpoint/key. Enable if your provider requires path-style addressing.",
       )
       .addToggle((toggle) =>
         toggle.setValue(rule.pathStyle).onChange(async (val) => {

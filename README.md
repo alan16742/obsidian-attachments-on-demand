@@ -1,10 +1,10 @@
 # Attachments On-Demand
 
-On-demand hydration for **0-byte placeholder attachment files** mapped to remote WebDAV/HTTP or S3-compatible object storage folder rules in Obsidian (Desktop & Mobile).
+On-demand hydration for **0-byte placeholder attachment files** mapped to remote WebDAV or S3-compatible object storage folder rules in Obsidian (Desktop & Mobile).
 
 ## Demo
 
-Opening a note that embeds a **0-byte placeholder** (`_ignore/assets/pics/20220223104737.png`) automatically fetches the real file from the mapped WebDAV folder and hands rendering straight back to Obsidian's native renderer:
+Opening a note that embeds a **0-byte placeholder** (`_ignore/assets/pics/20220223104737.png`) automatically fetches the real file from the mapped remote folder and hands rendering straight back to Obsidian's native renderer:
 
 | 1. 0-byte placeholder (hydrating on view) | 2. Native Obsidian render after hydration |
 | :---: | :---: |
@@ -12,7 +12,7 @@ Opening a note that embeds a **0-byte placeholder** (`_ignore/assets/pics/202202
 
 ## Concept
 
-Instead of syncing gigabytes of binary attachments to mobile devices or storing URLs inside placeholder files, configure **Folder Mapping Rules** (WebDAV/HTTP or S3-compatible storage such as AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, or `rclone serve s3`):
+Instead of syncing gigabytes of binary attachments to mobile devices or storing URLs inside placeholder files, configure **Folder Mapping Rules** (WebDAV or S3-compatible storage such as AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, or `rclone serve s3`):
 
 - Example WebDAV rule: `_ignore/assets` ↔ `https://example.com/dav/assets`
 - Example S3 rule: `_ignore/s3-assets` ↔ `endpoint` + `bucket` + optional `prefix` (signed per request with AWS SigV4)
@@ -26,9 +26,9 @@ Instead of syncing gigabytes of binary attachments to mobile devices or storing 
 
 ## Strict Boundaries
 
-- **Cloud -> Local one-way only**: No uploading, no remote rename/delete.
-- **No Sync Engine coupling**: Works as a standalone Obsidian plugin.
-- **Sync exclusion required**: Exclude all rule folders in your bidirectional sync plugins (e.g. Sync Engine, fast-note-sync) so hydrated files are not uploaded back.
+- **Remote -> local one-way only**: No uploading, no remote rename/delete.
+- **No sync plugin coupling**: Works as a standalone Obsidian plugin.
+- **Sync exclusion required**: Exclude all rule folders in your sync plugins so hydrated files are not uploaded back.
 
 ## Development
 

@@ -9,6 +9,7 @@ import {
 import {
   buildRuleAuthHeaders,
   getHeaderIgnoreCase,
+  normalizeFolder,
   parseContentRange,
   validateDownloadPayload,
 } from "./placeholder";
@@ -31,12 +32,13 @@ export interface DownloadProgress {
 
 export interface DownloadContext {
   vault: Vault;
-  pluginTmpDir: string;
   settings: AttachmentsOnDemandSettings;
   isCancelled: () => boolean;
   log: (msg: string, ...args: unknown[]) => void;
   onProgress?: (progress: DownloadProgress) => void;
   requestFn?: RequestUrlFn;
+  /** Live set of in-flight .part paths so startup temp cleanup never deletes active downloads. */
+  activeTempPaths?: Set<string>;
 }
 
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
@@ -93,6 +95,41 @@ export class HydrationCancelledError extends Error {
   constructor() {
     super("Hydration cancelled");
     this.name = "HydrationCancelledError";
+  }
+}
+
+export const RULE_TMP_DIR_NAME = ".aod-tmp";
+
+export function getRuleTempDir(ruleLocalFolder: string): string {
+  const normalized = normalizeFolder(ruleLocalFolder);
+  return normalized ? `${normalized}/${RULE_TMP_DIR_NAME}` : "";
+}
+
+function hasActiveTempInDir(
+  dirPath: string,
+  activePaths?: ReadonlySet<string>,
+): boolean {
+  if (!activePaths || activePaths.size === 0) return false;
+  const prefix = `${dirPath}/`;
+  for (const p of activePaths) {
+    if (p.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+async function removeEmptyDirQuietly(
+  adapter: ExtendedDataAdapter,
+  dirPath: string,
+): Promise<void> {
+  if (typeof adapter.rmdir !== "function") return;
+  try {
+    if (!(await adapter.exists(dirPath))) return;
+    const listed = await adapter.list(dirPath);
+    if (listed.files.length === 0 && listed.folders.length === 0) {
+      await adapter.rmdir(dirPath, false);
+    }
+  } catch {
+    // Ignore cleanup errors.
   }
 }
 
@@ -355,10 +392,15 @@ export async function downloadAndHydrateFile(
     totalChunks,
   });
 
-  await ensureDirExists(adapter, ctx.pluginTmpDir);
-  const tmpPath = makeTempPartPath(ctx.pluginTmpDir, file.path);
+  const tmpDir = getRuleTempDir(rule.localFolder);
+  if (!tmpDir) {
+    throw new Error("Rule has empty localFolder");
+  }
+  const tmpPath = makeTempPartPath(tmpDir, file.path);
+  ctx.activeTempPaths?.add(tmpPath);
 
   try {
+    await ensureDirExists(adapter, tmpDir);
     await adapter.writeBinary(tmpPath, firstBuf);
     let bytesWritten = firstBuf.byteLength;
     let downloadedBytes = firstBuf.byteLength;
@@ -473,23 +515,32 @@ export async function downloadAndHydrateFile(
     return { bytesWritten: totalSize, streamed: true };
   } finally {
     await removeQuietly(adapter, tmpPath);
+    ctx.activeTempPaths?.delete(tmpPath);
+    if (ctx.activeTempPaths && !hasActiveTempInDir(tmpDir, ctx.activeTempPaths)) {
+      await removeEmptyDirQuietly(adapter, tmpDir);
+    }
   }
 }
 
 export async function cleanupTempDir(
   vault: Vault,
-  pluginTmpDir: string,
+  tmpDir: string,
+  excludePaths?: ReadonlySet<string>,
 ): Promise<void> {
+  if (!tmpDir) return;
   const adapter = vault.adapter as ExtendedDataAdapter;
   try {
-    if (!(await adapter.exists(pluginTmpDir))) return;
-    const listed = await adapter.list(pluginTmpDir);
+    if (!(await adapter.exists(tmpDir))) return;
+    const listed = await adapter.list(tmpDir);
     for (const file of listed.files) {
-      if (file.endsWith(".part")) {
-        await removeQuietly(adapter, file);
-      }
+      if (!file.endsWith(".part")) continue;
+      if (excludePaths?.has(file)) continue;
+      await removeQuietly(adapter, file);
+    }
+    if (!hasActiveTempInDir(tmpDir, excludePaths)) {
+      await removeEmptyDirQuietly(adapter, tmpDir);
     }
   } catch {
-    // Ignore cleanup errors on unload.
+    // Ignore cleanup errors.
   }
 }

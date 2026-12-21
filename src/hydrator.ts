@@ -2,6 +2,7 @@ import { Notice, TFile, type App } from "obsidian";
 import {
   cleanupTempDir,
   downloadAndHydrateFile,
+  getRuleTempDir,
   HydrationCancelledError,
   type DownloadProgress,
   type RequestUrlFn,
@@ -25,7 +26,6 @@ interface FailureRecord {
 export class PlaceholderHydrator {
   private readonly app: App;
   private settings: AttachmentsOnDemandSettings;
-  private readonly pluginTmpDir: string;
   private readonly requestFn?: RequestUrlFn;
 
   private readonly sentinels = new SentinelRegistry();
@@ -33,6 +33,7 @@ export class PlaceholderHydrator {
   private readonly failed = new Map<string, FailureRecord>();
   private readonly lastAccessedAt = new Map<string, number>();
   private readonly recentlyHydratedAt = new Map<string, number>();
+  private readonly activeTempPaths = new Set<string>();
   private evictionQueue: Promise<void> = Promise.resolve();
 
   private hydratedCount = 0;
@@ -46,12 +47,10 @@ export class PlaceholderHydrator {
   constructor(
     app: App,
     settings: AttachmentsOnDemandSettings,
-    pluginTmpDir: string,
     requestFn?: RequestUrlFn,
   ) {
     this.app = app;
     this.settings = settings;
-    this.pluginTmpDir = pluginTmpDir;
     this.requestFn = requestFn;
   }
 
@@ -156,6 +155,24 @@ export class PlaceholderHydrator {
 
   isPathPending(path: string): boolean {
     return this.pending.has(path);
+  }
+
+  private getAllTempDirs(): string[] {
+    const dirs = new Set<string>();
+    for (const rule of this.settings.rules) {
+      const ruleTmpDir = getRuleTempDir(rule.localFolder);
+      if (ruleTmpDir) {
+        dirs.add(ruleTmpDir);
+      }
+    }
+    return Array.from(dirs);
+  }
+
+  async cleanupStaleTempFiles(): Promise<void> {
+    if (this.destroyed) return;
+    for (const dir of this.getAllTempDirs()) {
+      await cleanupTempDir(this.app.vault, dir, this.activeTempPaths);
+    }
   }
 
   getStats(): {
@@ -347,12 +364,12 @@ export class PlaceholderHydrator {
           target.rule,
           {
             vault: this.app.vault,
-            pluginTmpDir: this.pluginTmpDir,
             settings: this.settings,
             isCancelled: () => this.destroyed,
             log: (m, ...a) => this.log(m, ...a),
             onProgress,
             requestFn: this.requestFn,
+            activeTempPaths: this.activeTempPaths,
           },
         );
 
@@ -582,6 +599,8 @@ export class PlaceholderHydrator {
       next?.();
     }
     this.sentinels.destroy();
-    await cleanupTempDir(this.app.vault, this.pluginTmpDir);
+    for (const dir of this.getAllTempDirs()) {
+      await cleanupTempDir(this.app.vault, dir);
+    }
   }
 }

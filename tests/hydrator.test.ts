@@ -16,6 +16,7 @@ const sampleRule: FolderRule = {
 
 function createTestEnv(initialSizes: Record<string, number>) {
   const storage = new Map<string, Uint8Array>();
+  const dirs = new Set<string>();
   const tfiles = new Map<string, TFile>();
   let mtime = 1000;
 
@@ -23,13 +24,22 @@ function createTestEnv(initialSizes: Record<string, number>) {
     const bytes = new Uint8Array(size);
     storage.set(p, bytes);
     tfiles.set(p, new TFile(p, size, mtime++));
+    const lastSlash = p.lastIndexOf("/");
+    if (lastSlash > 0) {
+      dirs.add(p.slice(0, lastSlash));
+    }
   }
 
   const adapter = {
     async exists(p: string) {
-      return storage.has(p);
+      return storage.has(p) || dirs.has(p);
     },
-    async mkdir() {},
+    async mkdir(p: string) {
+      dirs.add(p);
+    },
+    async rmdir(p: string) {
+      dirs.delete(p);
+    },
     async writeBinary(p: string, data: ArrayBuffer) {
       const bytes = new Uint8Array(data.slice(0));
       storage.set(p, bytes);
@@ -50,8 +60,13 @@ function createTestEnv(initialSizes: Record<string, number>) {
         ? { type: "file" as const, size: b.byteLength, mtime, ctime: 1000 }
         : null;
     },
-    async list() {
-      return { files: [], folders: [] };
+    async list(dir: string) {
+      const out: string[] = [];
+      const prefix = `${dir}/`;
+      for (const p of storage.keys()) {
+        if (p.startsWith(prefix)) out.push(p);
+      }
+      return { files: out, folders: [] };
     },
   };
 
@@ -106,7 +121,6 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     const hydrator = new PlaceholderHydrator(
       app,
       { ...DEFAULT_SETTINGS, rules: [sampleRule], showErrorNotices: false },
-      ".obsidian/plugins/attachments-on-demand/tmp",
       requestFn,
     );
 
@@ -163,7 +177,6 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
         showErrorNotices: false,
         failureCooldownSeconds: 60,
       },
-      ".obsidian/plugins/attachments-on-demand/tmp",
       requestFn,
     );
 
@@ -226,7 +239,6 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     const hydrator = new PlaceholderHydrator(
       app,
       { ...DEFAULT_SETTINGS, rules: [sampleRule], showErrorNotices: false },
-      ".obsidian/plugins/attachments-on-demand/tmp",
       requestFn,
     );
 
@@ -284,7 +296,6 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
         maxLocalCacheMB: 1, // 1 MiB cap; a + b = 1.4 MiB > 1 MiB
         showErrorNotices: false,
       },
-      ".obsidian/plugins/attachments-on-demand/tmp",
       requestFn,
     );
 
@@ -370,7 +381,6 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
         maxLocalCacheMB: 1, // 1 MiB
         showErrorNotices: false,
       },
-      ".obsidian/plugins/attachments-on-demand/tmp",
       requestFn,
     );
 
@@ -403,6 +413,24 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     const outcome = await hydrator.hydrateFileNow(newFile, orig);
     expect(outcome.status).toBe("hydrated");
     await new Promise((r) => setTimeout(r, 30));
+
+    await hydrator.destroy();
+  });
+
+  it("cleanupStaleTempFiles cleans stale .part files under rule .aod-tmp dirs", async () => {
+    const ruleStale = "_ignore/assets/.aod-tmp/old.mp4.part";
+    const { app, storage } = createTestEnv({
+      [ruleStale]: 1024,
+    });
+
+    const hydrator = new PlaceholderHydrator(app, {
+      ...DEFAULT_SETTINGS,
+      rules: [sampleRule],
+      showErrorNotices: false,
+    });
+
+    await hydrator.cleanupStaleTempFiles();
+    expect(storage.has(ruleStale)).toBe(false);
 
     await hydrator.destroy();
   });

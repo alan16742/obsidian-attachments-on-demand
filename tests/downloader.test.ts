@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile } from "./mocks/obsidian";
-import { downloadAndHydrateFile } from "../src/downloader";
+import { cleanupTempDir, downloadAndHydrateFile } from "../src/downloader";
 import { DEFAULT_SETTINGS } from "../src/settings";
 import type { AttachmentsOnDemandSettings, FolderRule } from "../src/types";
 
@@ -32,6 +32,9 @@ function createFakeVault(initialFiles: Record<string, Uint8Array>) {
     },
     async mkdir(path: string): Promise<void> {
       dirs.add(path);
+    },
+    async rmdir(path: string): Promise<void> {
+      dirs.delete(path);
     },
     async writeBinary(path: string, data: ArrayBuffer): Promise<void> {
       const bytes = new Uint8Array(data.slice(0));
@@ -89,7 +92,7 @@ function createFakeVault(initialFiles: Record<string, Uint8Array>) {
     },
   } as unknown as Vault;
 
-  return { vault, files, tfiles };
+  return { vault, files, dirs, tfiles };
 }
 
 function makeRangeServer(payload: Uint8Array, supportRange = true) {
@@ -143,7 +146,6 @@ describe("downloadAndHydrateFile", () => {
       testRule,
       {
         vault,
-        pluginTmpDir: ".obsidian/plugins/attachments-on-demand/tmp",
         settings: { ...DEFAULT_SETTINGS, chunkSizeMB: 1 },
         isCancelled: () => false,
         log: () => {},
@@ -183,7 +185,6 @@ describe("downloadAndHydrateFile", () => {
       testRule,
       {
         vault,
-        pluginTmpDir: ".obsidian/plugins/attachments-on-demand/tmp",
         settings,
         isCancelled: () => false,
         log: () => {},
@@ -240,7 +241,6 @@ describe("downloadAndHydrateFile", () => {
         testRule,
         {
           vault,
-          pluginTmpDir: ".obsidian/plugins/attachments-on-demand/tmp",
           settings: {
             ...DEFAULT_SETTINGS,
             chunkSizeMB: 0.25,
@@ -317,7 +317,6 @@ describe("downloadAndHydrateFile", () => {
       testRule,
       {
         vault,
-        pluginTmpDir: ".obsidian/plugins/attachments-on-demand/tmp",
         settings: { ...DEFAULT_SETTINGS, chunkSizeMB: 0.25, chunkConcurrency: 2 },
         isCancelled: () => false,
         log: () => {},
@@ -346,7 +345,6 @@ describe("downloadAndHydrateFile", () => {
         testRule,
         {
           vault,
-          pluginTmpDir: ".obsidian/plugins/attachments-on-demand/tmp",
           settings: { ...DEFAULT_SETTINGS, maxNonRangeFallbackMB: 1 },
           isCancelled: () => false,
           log: () => {},
@@ -356,5 +354,101 @@ describe("downloadAndHydrateFile", () => {
     ).rejects.toThrow(/exceeds maxNonRangeFallbackMB/);
 
     expect(files.get("_ignore/assets/huge.mp4")?.byteLength).toBe(0);
+  });
+
+  it("writes multi-chunk .part files inside <rule.localFolder>/.aod-tmp and cleanupTempDir preserves active downloads", async () => {
+    const ruleTmpDir = "_ignore/assets/.aod-tmp";
+    const stalePart = `${ruleTmpDir}/1000-stale-old.mp4.part`;
+    const otherFile = `${ruleTmpDir}/keep.txt`;
+    const { vault, files, dirs, tfiles } = createFakeVault({
+      "_ignore/assets/streaming.mp4": new Uint8Array(0),
+      [stalePart]: new Uint8Array(512),
+      [otherFile]: new Uint8Array(16),
+    });
+    dirs.add(ruleTmpDir);
+
+    const chunkLen = 256 * 1024;
+    const total = chunkLen * 2;
+    const payload = new Uint8Array(total);
+    for (let i = 0; i < total; i++) payload[i] = i % 251;
+
+    const activeTempPaths = new Set<string>();
+    let releaseChunk1: () => void = () => {};
+    let chunk1StartedResolve: () => void = () => {};
+    const chunk1Started = new Promise<void>((r) => {
+      chunk1StartedResolve = r;
+    });
+
+    const server = async (
+      req: RequestUrlParam,
+    ): Promise<RequestUrlResponse> => {
+      const range = req.headers?.Range ?? "";
+      if (range.startsWith(`bytes=${chunkLen}-`)) {
+        chunk1StartedResolve();
+        await new Promise<void>((r) => {
+          releaseChunk1 = r;
+        });
+        return {
+          status: 206,
+          headers: {
+            "content-type": "video/mp4",
+            "content-range": `bytes ${chunkLen}-${total - 1}/${total}`,
+          },
+          arrayBuffer: payload.slice(chunkLen, total).buffer,
+          json: null,
+          text: "",
+        };
+      }
+      return {
+        status: 206,
+        headers: {
+          "content-type": "video/mp4",
+          "content-range": `bytes 0-${chunkLen - 1}/${total}`,
+        },
+        arrayBuffer: payload.slice(0, chunkLen).buffer,
+        json: null,
+        text: "",
+      };
+    };
+
+    const downloadPromise = downloadAndHydrateFile(
+      tfiles.get("_ignore/assets/streaming.mp4")!,
+      "https://example.com/dav/assets/streaming.mp4",
+      testRule,
+      {
+        vault,
+        settings: { ...DEFAULT_SETTINGS, chunkSizeMB: 0.25, chunkConcurrency: 1 },
+        isCancelled: () => false,
+        log: () => {},
+        requestFn: server,
+        activeTempPaths,
+      },
+    );
+
+    await chunk1Started;
+    expect(activeTempPaths.size).toBe(1);
+    const activePart = Array.from(activeTempPaths)[0];
+    // Temp file lives inside rule folder's .aod-tmp
+    expect(activePart.startsWith(`${ruleTmpDir}/`)).toBe(true);
+    expect(files.has(activePart)).toBe(true);
+
+    // Delayed startup cleanup runs while a multi-chunk download is active!
+    await cleanupTempDir(vault, ruleTmpDir, activeTempPaths);
+    expect(files.has(stalePart)).toBe(false);
+    expect(files.has(activePart)).toBe(true);
+    expect(files.has(otherFile)).toBe(true);
+    expect(dirs.has(ruleTmpDir)).toBe(true);
+
+    releaseChunk1();
+    const res = await downloadPromise;
+    expect(res).toEqual({ bytesWritten: total, streamed: true });
+    expect(files.get("_ignore/assets/streaming.mp4")?.byteLength).toBe(total);
+    expect(activeTempPaths.size).toBe(0);
+    expect(files.has(activePart)).toBe(false);
+
+    // Once all files are gone, cleanupTempDir also removes the empty .aod-tmp dir
+    files.delete(otherFile);
+    await cleanupTempDir(vault, ruleTmpDir, activeTempPaths);
+    expect(dirs.has(ruleTmpDir)).toBe(false);
   });
 });

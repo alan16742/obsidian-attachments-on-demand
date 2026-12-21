@@ -27,18 +27,13 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     this.unloading = false;
     await this.loadSettings();
 
-    const pluginTmpDir = `${this.app.vault.configDir}/plugins/${this.manifest.id}/tmp`;
-    this.hydrator = new PlaceholderHydrator(
-      this.app,
-      this.settings,
-      pluginTmpDir,
-    );
+    this.hydrator = new PlaceholderHydrator(this.app, this.settings);
 
     this.patchVaultResourcePath();
     this.registerVaultEvents();
     this.registerCommands();
     this.addSettingTab(new AttachmentsOnDemandSettingTab(this.app, this));
-    this.scheduleStartupAutoUpdate();
+    this.scheduleStartupTasks();
   }
 
   onunload(): void {
@@ -70,23 +65,27 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     await this.saveQueue;
   }
 
-  private scheduleStartupAutoUpdate(): void {
-    const delaySeconds = this.settings.autoUpdateDelaySeconds;
-    if (!Number.isFinite(delaySeconds) || delaySeconds <= 0) {
-      return;
-    }
-
+  private scheduleStartupTasks(): void {
     this.app.workspace.onLayoutReady(() => {
       if (this.unloading) return;
       const latestDelay = this.settings.autoUpdateDelaySeconds;
-      if (!Number.isFinite(latestDelay) || latestDelay <= 0) return;
+      const hasDelay = Number.isFinite(latestDelay) && latestDelay > 0;
+
+      if (!hasDelay) {
+        this.hydrator.log(
+          "Cleaning up stale temporary files after layout ready",
+        );
+        void this.hydrator.cleanupStaleTempFiles();
+        return;
+      }
 
       this.hydrator.log(
-        `Scheduling startup placeholder update in ${latestDelay}s`,
+        `Scheduling startup temp cleanup and placeholder update in ${latestDelay}s`,
       );
       this.startupUpdateTimer = setTimeout(() => {
         this.startupUpdateTimer = null;
         if (this.unloading) return;
+        void this.hydrator.cleanupStaleTempFiles();
         void this.updateAllPlaceholders({ quiet: true });
       }, latestDelay * 1000);
     });

@@ -515,4 +515,76 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       "CF-Access-Client-Secret": "sec-2",
     });
   });
+
+  it("dehydrateRuleFolder skips protected/pending files and continues when a single file fails", async () => {
+    const pendingFile = new TFile("_ignore/assets/pending.jpg", 3000);
+    const lockedFile = new TFile("_ignore/assets/locked.jpg", 4000);
+    const normalFile = new TFile("_ignore/assets/normal.jpg", 5000);
+    const allFiles = [pendingFile, lockedFile, normalFile];
+
+    const logged: string[] = [];
+    const vault = {
+      getFiles: () => allFiles,
+      async modifyBinary(file: TFile, buf: ArrayBuffer) {
+        if (file.path === lockedFile.path) {
+          throw new Error("EPERM: locked");
+        }
+        file.stat.size = buf.byteLength;
+      },
+    } as unknown as Vault;
+
+    const summary = await dehydrateRuleFolder(vault, sampleRule, ["jpg"], {
+      isProtected: (p) => p === pendingFile.path,
+      log: (msg) => logged.push(msg),
+    });
+
+    expect(summary).toEqual({ dehydratedFiles: 1, reclaimedBytes: 5000 });
+    expect(pendingFile.stat.size).toBe(3000);
+    expect(lockedFile.stat.size).toBe(4000);
+    expect(normalFile.stat.size).toBe(0);
+    expect(logged.length).toBe(1);
+  });
+
+  it("enforceLocalCacheLimit re-checks live protection mid-loop and continues after per-file errors", async () => {
+    const f1 = new TFile("_ignore/assets/1-fails.jpg", 4000, 100);
+    const f2 = new TFile("_ignore/assets/2-ok.jpg", 4000, 200);
+    const f3 = new TFile("_ignore/assets/3-becomes-pending.jpg", 4000, 300);
+    const f4 = new TFile("_ignore/assets/4-evicted.jpg", 4000, 400);
+    const allFiles = [f1, f2, f3, f4];
+
+    const dynamicPending = new Set<string>();
+    const logged: string[] = [];
+
+    const vault = {
+      getFiles: () => allFiles,
+      async modifyBinary(file: TFile, buf: ArrayBuffer) {
+        if (file.path === f1.path) {
+          throw new Error("EBUSY");
+        }
+        if (file.path === f2.path) {
+          // Simulate f3 entering pending while f2 is being dehydrated
+          dynamicPending.add(f3.path);
+        }
+        file.stat.size = buf.byteLength;
+      },
+    } as unknown as Vault;
+
+    // Total = 16000, limit = 8000 -> must free >= 8000 bytes (2 files)
+    const summary = await enforceLocalCacheLimit(
+      vault,
+      [sampleRule],
+      ["jpg"],
+      8000,
+      new Map(),
+      (p) => dynamicPending.has(p),
+      (msg) => logged.push(msg),
+    );
+
+    expect(summary).toEqual({ dehydratedFiles: 2, reclaimedBytes: 8000 });
+    expect(f1.stat.size).toBe(4000); // failed, did not abort loop
+    expect(f2.stat.size).toBe(0); // dehydrated
+    expect(f3.stat.size).toBe(4000); // skipped because became pending mid-loop!
+    expect(f4.stat.size).toBe(0); // dehydrated instead
+    expect(logged.length).toBe(1);
+  });
 });

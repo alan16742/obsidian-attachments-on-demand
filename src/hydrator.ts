@@ -15,6 +15,8 @@ import type {
 } from "./types";
 import { enforceLocalCacheLimit } from "./webdav";
 
+const RECENT_HYDRATION_GRACE_MS = 10_000;
+
 interface FailureRecord {
   at: number;
   reason: string;
@@ -30,6 +32,7 @@ export class PlaceholderHydrator {
   private readonly pending = new Map<string, Promise<HydrateOutcome>>();
   private readonly failed = new Map<string, FailureRecord>();
   private readonly lastAccessedAt = new Map<string, number>();
+  private readonly recentlyHydratedAt = new Map<string, number>();
   private evictionQueue: Promise<void> = Promise.resolve();
 
   private hydratedCount = 0;
@@ -151,6 +154,10 @@ export class PlaceholderHydrator {
     return new Set(this.pending.keys());
   }
 
+  isPathPending(path: string): boolean {
+    return this.pending.has(path);
+  }
+
   getStats(): {
     pending: number;
     hydratedSession: number;
@@ -166,6 +173,7 @@ export class PlaceholderHydrator {
   onFileDeleted(path: string): void {
     this.failed.delete(path);
     this.lastAccessedAt.delete(path);
+    this.recentlyHydratedAt.delete(path);
   }
 
   onFileRenamed(oldPath: string, newPath: string): void {
@@ -176,30 +184,69 @@ export class PlaceholderHydrator {
       this.lastAccessedAt.delete(oldPath);
       this.lastAccessedAt.set(newPath, ts);
     }
+    const hydratedTs = this.recentlyHydratedAt.get(oldPath);
+    if (hydratedTs !== undefined) {
+      this.recentlyHydratedAt.delete(oldPath);
+      this.recentlyHydratedAt.set(newPath, hydratedTs);
+    }
   }
 
-  async enforceCacheLimit(extraProtectedPath?: string): Promise<DehydrateSummary> {
-    const limitMB = this.settings.maxLocalCacheMB;
-    if (!Number.isFinite(limitMB) || limitMB <= 0) {
+  private isRecentlyHydrated(path: string, now: number): boolean {
+    const hydratedAt = this.recentlyHydratedAt.get(path);
+    if (hydratedAt === undefined) return false;
+    if (now - hydratedAt < RECENT_HYDRATION_GRACE_MS) {
+      return true;
+    }
+    this.recentlyHydratedAt.delete(path);
+    return false;
+  }
+
+  async enforceCacheLimit(
+    extraProtectedPath?: string,
+    options: { respectGracePeriod?: boolean } = {},
+  ): Promise<DehydrateSummary> {
+    const initialLimitMB = this.settings.maxLocalCacheMB;
+    if (!Number.isFinite(initialLimitMB) || initialLimitMB <= 0) {
       return { dehydratedFiles: 0, reclaimedBytes: 0 };
     }
-    const maxBytes = Math.floor(limitMB * 1024 * 1024);
-    const protectedPaths = new Set<string>(this.pending.keys());
-    if (extraProtectedPath) {
-      protectedPaths.add(extraProtectedPath);
-    }
+    const respectGracePeriod = Boolean(options.respectGracePeriod);
     let result: DehydrateSummary = { dehydratedFiles: 0, reclaimedBytes: 0 };
-    this.evictionQueue = this.evictionQueue
+    const task = this.evictionQueue
       .catch(() => {})
       .then(async () => {
         if (this.destroyed) return;
+        const limitMB = this.settings.maxLocalCacheMB;
+        if (!Number.isFinite(limitMB) || limitMB <= 0) {
+          return;
+        }
+        const maxBytes = Math.floor(limitMB * 1024 * 1024);
+
+        if (respectGracePeriod) {
+          const now = Date.now();
+          for (const [p, ts] of this.recentlyHydratedAt) {
+            if (now - ts >= RECENT_HYDRATION_GRACE_MS) {
+              this.recentlyHydratedAt.delete(p);
+            }
+          }
+        }
+
+        const isProtected = (path: string): boolean => {
+          if (this.pending.has(path)) return true;
+          if (extraProtectedPath && path === extraProtectedPath) return true;
+          if (respectGracePeriod && this.isRecentlyHydrated(path, Date.now())) {
+            return true;
+          }
+          return false;
+        };
+
         result = await enforceLocalCacheLimit(
           this.app.vault,
           this.settings.rules,
           this.settings.extensions,
           maxBytes,
           this.lastAccessedAt,
-          protectedPaths,
+          isProtected,
+          (m, ...a) => this.log(m, ...a),
         );
         if (result.dehydratedFiles > 0) {
           this.log(
@@ -207,7 +254,8 @@ export class PlaceholderHydrator {
           );
         }
       });
-    await this.evictionQueue;
+    this.evictionQueue = task;
+    await task;
     return result;
   }
 
@@ -316,9 +364,11 @@ export class PlaceholderHydrator {
         const latestFile =
           latestAbstract instanceof TFile ? latestAbstract : currentFile;
 
+        const now = Date.now();
         this.hydratedCount++;
         this.failed.delete(latestFile.path);
-        this.lastAccessedAt.set(latestFile.path, Date.now());
+        this.lastAccessedAt.set(latestFile.path, now);
+        this.recentlyHydratedAt.set(latestFile.path, now);
 
         const newUrl = original(latestFile);
         this.sentinels.markResolved(latestFile.path, sentinel, newUrl);
@@ -332,9 +382,17 @@ export class PlaceholderHydrator {
           `Hydrated ${latestFile.path} (${result.bytesWritten} bytes, streamed=${result.streamed})`,
         );
 
-        // Enforce global local cache cap asynchronously (never evicting this just-hydrated file).
+        // Enforce global local cache cap asynchronously (never evicting this just-hydrated file
+        // or other concurrently hydrated files still within the short grace window).
         if (this.settings.maxLocalCacheMB > 0) {
-          void this.enforceCacheLimit(latestFile.path);
+          void this.enforceCacheLimit(latestFile.path, {
+            respectGracePeriod: true,
+          }).catch((err) => {
+            this.log(
+              "Async cache eviction failed:",
+              err instanceof Error ? err.message : String(err),
+            );
+          });
         }
 
         return {

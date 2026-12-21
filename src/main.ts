@@ -207,6 +207,10 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       this.app.vault,
       rule,
       this.settings.extensions,
+      {
+        isProtected: (path) => this.hydrator.isPathPending(path),
+        log: (m, ...a) => this.hydrator.log(m, ...a),
+      },
     );
     const label = rule.localFolder || rule.id;
     new Notice(
@@ -271,6 +275,10 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
             this.app.vault,
             rule,
             this.settings.extensions,
+            {
+              isProtected: (path) => this.hydrator.isPathPending(path),
+              log: (m, ...a) => this.hydrator.log(m, ...a),
+            },
           );
           totalFiles += s.dehydratedFiles;
           totalBytes += s.reclaimedBytes;

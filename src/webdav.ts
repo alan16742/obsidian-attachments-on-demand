@@ -394,10 +394,19 @@ export async function dehydrateFile(vault: Vault, file: TFile): Promise<number> 
   return prevSize;
 }
 
+export interface DehydrateRuleOptions {
+  /** Paths currently hydrating that must not be dehydrated. */
+  protectedPaths?: ReadonlySet<string>;
+  /** Live predicate checked right before dehydrating each file. */
+  isProtected?: (path: string) => boolean;
+  log?: (msg: string, ...args: unknown[]) => void;
+}
+
 export async function dehydrateRuleFolder(
   vault: Vault,
   rule: FolderRule,
   extensions: string[],
+  options: DehydrateRuleOptions = {},
 ): Promise<DehydrateSummary> {
   const folder = normalizeFolder(rule.localFolder);
   if (!folder) return { dehydratedFiles: 0, reclaimedBytes: 0 };
@@ -405,14 +414,27 @@ export async function dehydrateRuleFolder(
   let dehydratedFiles = 0;
   let reclaimedBytes = 0;
   const prefix = `${folder}/`;
+  const checkProtected = (path: string): boolean =>
+    Boolean(options.protectedPaths?.has(path) || options.isProtected?.(path));
 
   for (const file of vault.getFiles()) {
     if (!file.path.startsWith(prefix)) continue;
     if (!isExtensionAllowed(file.path, extensions)) continue;
     if (file.stat.size <= 0) continue;
+    if (checkProtected(file.path)) continue;
 
-    reclaimedBytes += await dehydrateFile(vault, file);
-    dehydratedFiles++;
+    try {
+      const freed = await dehydrateFile(vault, file);
+      if (freed > 0) {
+        reclaimedBytes += freed;
+        dehydratedFiles++;
+      }
+    } catch (err) {
+      options.log?.(
+        `Failed to dehydrate ${file.path}:`,
+        err instanceof Error ? err.message : String(err),
+      );
+    }
   }
 
   return { dehydratedFiles, reclaimedBytes };
@@ -471,11 +493,17 @@ export async function enforceLocalCacheLimit(
   extensions: string[],
   maxBytes: number,
   lastAccessedAt: ReadonlyMap<string, number>,
-  protectedPaths: ReadonlySet<string>,
+  protectedPaths: ReadonlySet<string> | ((path: string) => boolean),
+  log?: (msg: string, ...args: unknown[]) => void,
 ): Promise<DehydrateSummary> {
   if (maxBytes <= 0) {
     return { dehydratedFiles: 0, reclaimedBytes: 0 };
   }
+
+  const isProtected =
+    typeof protectedPaths === "function"
+      ? protectedPaths
+      : (path: string) => protectedPaths.has(path);
 
   const hydratedFiles = getHydratedFilesForRules(vault, rules, extensions);
   let totalBytes = 0;
@@ -488,7 +516,7 @@ export async function enforceLocalCacheLimit(
   }
 
   const candidates = hydratedFiles
-    .filter((f) => !protectedPaths.has(f.path))
+    .filter((f) => !isProtected(f.path))
     .sort((a, b) => {
       const aTime = lastAccessedAt.get(a.path) ?? a.stat.mtime;
       const bTime = lastAccessedAt.get(b.path) ?? b.stat.mtime;
@@ -501,11 +529,21 @@ export async function enforceLocalCacheLimit(
 
   for (const file of candidates) {
     if (totalBytes <= maxBytes) break;
-    const freed = await dehydrateFile(vault, file);
-    if (freed > 0) {
-      totalBytes -= freed;
-      reclaimedBytes += freed;
-      dehydratedFiles++;
+    if (isProtected(file.path)) continue;
+    if (file.stat.size <= 0) continue;
+
+    try {
+      const freed = await dehydrateFile(vault, file);
+      if (freed > 0) {
+        totalBytes -= freed;
+        reclaimedBytes += freed;
+        dehydratedFiles++;
+      }
+    } catch (err) {
+      log?.(
+        `Failed to dehydrate ${file.path} during cache eviction:`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
   }
 

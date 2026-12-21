@@ -12,11 +12,7 @@ import {
 } from "./placeholder";
 import { getCacheUsage } from "./webdav";
 import type AttachmentsOnDemandPlugin from "./main";
-import type {
-  AttachmentsOnDemandSettings,
-  FolderRule,
-  RuleAuthType,
-} from "./types";
+import type { AttachmentsOnDemandSettings, FolderRule } from "./types";
 
 export const DEFAULT_EXTENSIONS = [
   "png",
@@ -67,9 +63,19 @@ function clampInt(
   return Math.max(min, Math.min(max, Math.round(num)));
 }
 
-function sanitizeAuthType(raw: unknown): RuleAuthType {
-  if (raw === "basic" || raw === "header") return raw;
-  return "none";
+function sanitizeCustomHeaders(raw: unknown): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return result;
+  }
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const key = k.trim();
+    if (!key) continue;
+    if (typeof v === "string") {
+      result[key] = v;
+    }
+  }
+  return result;
 }
 
 export function sanitizeSettings(
@@ -101,11 +107,10 @@ export function sanitizeSettings(
               ? normalizeBaseUrl(r.remoteBaseUrl) || r.remoteBaseUrl.trim()
               : "",
           enabled: r.enabled !== false,
-          authType: sanitizeAuthType(r.authType),
+          useBasicAuth: Boolean(r.useBasicAuth),
           username: typeof r.username === "string" ? r.username : "",
           password: typeof r.password === "string" ? r.password : "",
-          headerName: typeof r.headerName === "string" ? r.headerName : "",
-          headerValue: typeof r.headerValue === "string" ? r.headerValue : "",
+          customHeaders: sanitizeCustomHeaders(r.customHeaders),
         }))
     : [];
 
@@ -175,11 +180,10 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               localFolder: "_ignore/assets",
               remoteBaseUrl: "",
               enabled: true,
-              authType: "none",
+              useBasicAuth: false,
               username: "",
               password: "",
-              headerName: "Authorization",
-              headerValue: "",
+              customHeaders: {},
             });
             await this.plugin.saveSettings();
             this.display();
@@ -488,22 +492,18 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       });
 
     new Setting(card)
-      .setName("Authentication")
-      .addDropdown((dd) =>
-        dd
-          .addOption("none", "None (Public)")
-          .addOption("basic", "Basic Auth (Username + Password)")
-          .addOption("header", "Custom Header")
-          .setValue(rule.authType)
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              r.authType = sanitizeAuthType(val);
-            });
-            this.display();
-          }),
+      .setName("Basic Auth")
+      .setDesc("Send HTTP Basic Auth credentials (can be combined with custom headers).")
+      .addToggle((toggle) =>
+        toggle.setValue(rule.useBasicAuth).onChange(async (val) => {
+          await this.updateRule(ruleId, (r) => {
+            r.useBasicAuth = val;
+          });
+          this.display();
+        }),
       );
 
-    if (rule.authType === "basic") {
+    if (rule.useBasicAuth) {
       new Setting(card).setName("Username").addText((text) =>
         text
           .setPlaceholder("username")
@@ -525,28 +525,90 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
             });
           });
       });
-    } else if (rule.authType === "header") {
-      new Setting(card).setName("Header name").addText((text) =>
-        text
-          .setPlaceholder("Authorization")
-          .setValue(rule.headerName ?? "")
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              r.headerName = val.trim();
-            });
-          }),
-      );
-      new Setting(card).setName("Header value").addText((text) => {
-        text.inputEl.type = "password";
-        text
-          .setPlaceholder("Bearer ...")
-          .setValue(rule.headerValue ?? "")
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              r.headerValue = val;
-            });
-          });
+    }
+
+    const headerRows: Array<{ name: string; value: string }> = Object.entries(
+      rule.customHeaders ?? {},
+    ).map(([name, value]) => ({ name, value }));
+
+    const syncHeaderRows = async (): Promise<void> => {
+      const next: Record<string, string> = {};
+      for (const row of headerRows) {
+        const key = row.name.trim();
+        if (key) {
+          next[key] = row.value;
+        }
+      }
+      await this.updateRule(ruleId, (r) => {
+        r.customHeaders = next;
       });
+    };
+
+    let headersListEl: HTMLElement;
+
+    const renderHeaderRow = (
+      row: { name: string; value: string },
+      focusName = false,
+    ): void => {
+      const rowSetting = new Setting(headersListEl).setClass("aod-header-row");
+      let nameInputEl: HTMLInputElement | null = null;
+      rowSetting
+        .addText((text) => {
+          nameInputEl = text.inputEl;
+          text.inputEl.addClass("aod-header-name");
+          text
+            .setPlaceholder("CF-Access-Client-Id")
+            .setValue(row.name)
+            .onChange(async (val) => {
+              row.name = val;
+              await syncHeaderRows();
+            });
+        })
+        .addText((text) => {
+          text.inputEl.type = "password";
+          text.inputEl.addClass("aod-header-value");
+          text
+            .setPlaceholder("Header value")
+            .setValue(row.value)
+            .onChange(async (val) => {
+              row.value = val;
+              await syncHeaderRows();
+            });
+        })
+        .addExtraButton((btn) =>
+          btn
+            .setIcon("trash-2")
+            .setTooltip("Remove header")
+            .onClick(async () => {
+              const idx = headerRows.indexOf(row);
+              if (idx >= 0) {
+                headerRows.splice(idx, 1);
+              }
+              rowSetting.settingEl.remove();
+              await syncHeaderRows();
+            }),
+        );
+      if (focusName && nameInputEl) {
+        (nameInputEl as HTMLInputElement).focus();
+      }
+    };
+
+    new Setting(card)
+      .setName("Custom headers")
+      .setDesc(
+        "Optional extra HTTP headers sent with every request (e.g. Cloudflare Access tokens).",
+      )
+      .addButton((btn) =>
+        btn.setButtonText("Add header").onClick(() => {
+          const row = { name: "", value: "" };
+          headerRows.push(row);
+          renderHeaderRow(row, true);
+        }),
+      );
+
+    headersListEl = card.createDiv({ cls: "aod-headers-list" });
+    for (const row of headerRows) {
+      renderHeaderRow(row, false);
     }
 
     new Setting(card)

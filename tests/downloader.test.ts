@@ -10,9 +10,10 @@ const testRule: FolderRule = {
   localFolder: "_ignore/assets",
   remoteBaseUrl: "https://example.com/dav/assets",
   enabled: true,
-  authType: "basic",
+  useBasicAuth: true,
   username: "test",
   password: "secret",
+  customHeaders: {},
 };
 
 function createFakeVault(initialFiles: Record<string, Uint8Array>) {

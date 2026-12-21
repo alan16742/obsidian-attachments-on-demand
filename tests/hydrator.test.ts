@@ -10,7 +10,8 @@ const sampleRule: FolderRule = {
   localFolder: "_ignore/assets",
   remoteBaseUrl: "https://example.com/dav/assets",
   enabled: true,
-  authType: "none",
+  useBasicAuth: false,
+  customHeaders: {},
 };
 
 function createTestEnv(initialSizes: Record<string, number>) {

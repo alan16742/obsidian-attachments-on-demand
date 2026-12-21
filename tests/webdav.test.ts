@@ -17,9 +17,10 @@ const sampleRule: FolderRule = {
   localFolder: "_ignore/assets",
   remoteBaseUrl: "https://example.com/dav/assets",
   enabled: true,
-  authType: "basic",
+  useBasicAuth: true,
   username: "test",
   password: "secret",
+  customHeaders: {},
 };
 
 describe("WebDAV PROPFIND scanner & dehydrator", () => {
@@ -180,21 +181,24 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       localFolder: "_ignore/a",
       remoteBaseUrl: "https://example.com/a",
       enabled: true,
-      authType: "none",
+      useBasicAuth: false,
+      customHeaders: {},
     };
     const ruleB: FolderRule = {
       id: "b",
       localFolder: "_ignore/b",
       remoteBaseUrl: "https://example.com/b",
       enabled: true,
-      authType: "none",
+      useBasicAuth: false,
+      customHeaders: {},
     };
     const ruleDisabled: FolderRule = {
       id: "c",
       localFolder: "_ignore/c",
       remoteBaseUrl: "https://example.com/c",
       enabled: false,
-      authType: "none",
+      useBasicAuth: false,
+      customHeaders: {},
     };
 
     const f1 = new TFile("_ignore/a/old.jpg", 4000, 1000);
@@ -258,7 +262,8 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       localFolder: "_ignore/assets/private",
       remoteBaseUrl: "https://example.com/dav/private",
       enabled: true,
-      authType: "none",
+      useBasicAuth: false,
+      customHeaders: {},
     };
 
     const tfiles = new Map<string, TFile>([
@@ -479,11 +484,35 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     ]);
   });
 
-  it("sanitizes autoUpdateDelaySeconds setting bounds", () => {
+  it("sanitizes autoUpdateDelaySeconds and rule customHeaders bounds", () => {
     expect(DEFAULT_SETTINGS.autoUpdateDelaySeconds).toBe(10);
     expect(sanitizeSettings(null).autoUpdateDelaySeconds).toBe(10);
     expect(sanitizeSettings({ autoUpdateDelaySeconds: 0 }).autoUpdateDelaySeconds).toBe(0);
     expect(sanitizeSettings({ autoUpdateDelaySeconds: -5 }).autoUpdateDelaySeconds).toBe(0);
     expect(sanitizeSettings({ autoUpdateDelaySeconds: 9999 }).autoUpdateDelaySeconds).toBe(3600);
+
+    const sanitized = sanitizeSettings({
+      rules: [
+        {
+          id: "r1",
+          localFolder: "/_ignore/assets/",
+          remoteBaseUrl: "https://example.com/dav/assets/",
+          enabled: true,
+          useBasicAuth: true,
+          username: "u",
+          password: "p",
+          customHeaders: {
+            " CF-Access-Client-Id ": "id-1",
+            "": "drop-me",
+            "CF-Access-Client-Secret": "sec-2",
+          },
+        },
+      ],
+    });
+    expect(sanitized.rules[0].useBasicAuth).toBe(true);
+    expect(sanitized.rules[0].customHeaders).toEqual({
+      "CF-Access-Client-Id": "id-1",
+      "CF-Access-Client-Secret": "sec-2",
+    });
   });
 });

@@ -1,7 +1,5 @@
 import type { DataAdapter } from "obsidian";
 
-export type RuleAuthType = "none" | "basic" | "header";
-
 export interface FolderRule {
   id: string;
   /** Vault-relative folder path (e.g. "_ignore/assets"). */
@@ -10,12 +8,12 @@ export interface FolderRule {
   remoteBaseUrl: string;
   /** Whether this rule participates in hydration and batch scanning. */
   enabled: boolean;
-  /** Authentication method for this rule's remoteBaseUrl. */
-  authType: RuleAuthType;
+  /** Whether to send HTTP Basic Auth using username and password. */
+  useBasicAuth: boolean;
   username?: string;
   password?: string;
-  headerName?: string;
-  headerValue?: string;
+  /** Optional custom HTTP headers sent with every request (can be combined with Basic Auth). */
+  customHeaders: Record<string, string>;
 }
 
 export interface AttachmentsOnDemandSettings {

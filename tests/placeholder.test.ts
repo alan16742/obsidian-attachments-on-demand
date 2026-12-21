@@ -15,25 +15,28 @@ const sampleRules: FolderRule[] = [
     localFolder: "_ignore/assets",
     remoteBaseUrl: "https://example.com/dav/assets/",
     enabled: true,
-    authType: "basic",
+    useBasicAuth: true,
     username: "test",
     password: "secret",
+    customHeaders: {},
   },
   {
     id: "r2",
     localFolder: "_ignore/assets/special",
     remoteBaseUrl: "https://cdn.example.com/special",
     enabled: true,
-    authType: "header",
-    headerName: "X-Token",
-    headerValue: "tok123",
+    useBasicAuth: false,
+    customHeaders: {
+      "X-Token": "tok123",
+    },
   },
   {
     id: "r3",
     localFolder: "_ignore/disabled",
     remoteBaseUrl: "https://disabled.example.com",
     enabled: false,
-    authType: "none",
+    useBasicAuth: false,
+    customHeaders: {},
   },
 ];
 
@@ -85,7 +88,7 @@ describe("folder rule mapping & validation", () => {
     expect(isExtensionAllowed("_ignore/assets/noext", ["jpg"])).toBe(false);
   });
 
-  it("builds auth headers directly from rule config", () => {
+  it("builds auth headers supporting Basic Auth, multiple custom headers, combined mode, and case-insensitive override", () => {
     expect(buildRuleAuthHeaders(sampleRules[0])).toEqual({
       Authorization: `Basic ${Buffer.from("test:secret").toString("base64")}`,
     });
@@ -93,6 +96,41 @@ describe("folder rule mapping & validation", () => {
       "X-Token": "tok123",
     });
     expect(buildRuleAuthHeaders(sampleRules[2])).toEqual({});
+
+    // Combined Basic Auth + multiple Cloudflare Access headers
+    const cfRule: FolderRule = {
+      id: "cf",
+      localFolder: "_ignore/cf",
+      remoteBaseUrl: "https://example.com/dav/cf",
+      enabled: true,
+      useBasicAuth: true,
+      username: "alice",
+      password: "pw",
+      customHeaders: {
+        "CF-Access-Client-Id": "client-id-123",
+        "CF-Access-Client-Secret": "client-secret-456",
+        "   ": "ignored",
+        "X-Empty": "",
+      },
+    };
+    expect(buildRuleAuthHeaders(cfRule)).toEqual({
+      Authorization: `Basic ${Buffer.from("alice:pw").toString("base64")}`,
+      "CF-Access-Client-Id": "client-id-123",
+      "CF-Access-Client-Secret": "client-secret-456",
+    });
+
+    // Explicit custom Authorization overrides Basic Auth case-insensitively without duplicates
+    const overrideRule: FolderRule = {
+      ...cfRule,
+      customHeaders: {
+        authorization: "Bearer custom-token",
+        "CF-Access-Client-Id": "client-id-123",
+      },
+    };
+    expect(buildRuleAuthHeaders(overrideRule)).toEqual({
+      authorization: "Bearer custom-token",
+      "CF-Access-Client-Id": "client-id-123",
+    });
   });
 
   it("parses Content-Range headers strictly", () => {

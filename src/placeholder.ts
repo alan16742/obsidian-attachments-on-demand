@@ -142,17 +142,24 @@ export function encodeBasicAuth(username: string, password: string): string {
 
 export function buildRuleAuthHeaders(rule: FolderRule): Record<string, string> {
   const headers: Record<string, string> = {};
-  if (rule.authType === "basic") {
-    if (rule.username || rule.password) {
-      headers["Authorization"] = encodeBasicAuth(
-        rule.username ?? "",
-        rule.password ?? "",
-      );
-    }
-  } else if (rule.authType === "header") {
-    const name = rule.headerName?.trim();
-    const value = rule.headerValue ?? "";
-    if (name && value) {
+  if (rule.useBasicAuth && (rule.username || rule.password)) {
+    headers["Authorization"] = encodeBasicAuth(
+      rule.username ?? "",
+      rule.password ?? "",
+    );
+  }
+  if (rule.customHeaders) {
+    for (const [rawName, rawValue] of Object.entries(rule.customHeaders)) {
+      const name = rawName.trim();
+      const value = typeof rawValue === "string" ? rawValue : "";
+      if (!name || !value) continue;
+
+      const lower = name.toLowerCase();
+      for (const existingKey of Object.keys(headers)) {
+        if (existingKey.toLowerCase() === lower) {
+          delete headers[existingKey];
+        }
+      }
       headers[name] = value;
     }
   }

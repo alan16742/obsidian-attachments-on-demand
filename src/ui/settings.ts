@@ -6,22 +6,22 @@ import {
   SecretComponent,
   Setting,
 } from "obsidian";
-import { getCacheUsage } from "./cache";
+import { getCacheUsage } from "../download";
 import {
   normalizeBaseUrl,
   normalizeExtension,
   normalizeFolder,
   normalizeS3Bucket,
   normalizeS3Prefix,
-} from "./placeholder";
-import type AttachmentsOnDemandPlugin from "./main";
+} from "../rules";
+import type AttachmentsOnDemandPlugin from "../main";
 import type {
   AttachmentsOnDemandSettings,
   FolderRule,
   RemoteProviderId,
   S3Rule,
   WebDavRule,
-} from "./types";
+} from "../types";
 
 export const DEFAULT_EXTENSIONS = [
   "png",
@@ -55,6 +55,8 @@ export const DEFAULT_SETTINGS: AttachmentsOnDemandSettings = {
   maxConcurrentFiles: 4,
   maxNonRangeFallbackMB: 32,
   maxLocalCacheMB: 0,
+  maxUploadSizeMB: 100,
+  overwriteExisting: false,
   autoUpdateDelaySeconds: 10,
   failureCooldownSeconds: 15,
   showErrorNotices: true,
@@ -101,6 +103,7 @@ function sanitizeRule(
       ? normalizeFolder(raw.localFolder)
       : "";
   const enabled = raw.enabled !== false;
+  const autoUpload = raw.autoUpload !== false;
   const customHeaders = sanitizeCustomHeaders(raw.customHeaders);
 
   if (raw.provider === "s3") {
@@ -132,6 +135,7 @@ function sanitizeRule(
       provider: "s3",
       localFolder,
       enabled,
+      autoUpload,
       endpoint,
       region,
       bucket,
@@ -154,6 +158,7 @@ function sanitizeRule(
         ? normalizeBaseUrl(raw.remoteBaseUrl) || raw.remoteBaseUrl.trim()
         : "",
     enabled,
+    autoUpload,
     useBasicAuth: Boolean(raw.useBasicAuth),
     username: typeof raw.username === "string" ? raw.username : "",
     passwordSecretId:
@@ -197,6 +202,8 @@ export function sanitizeSettings(
     maxConcurrentFiles: clampInt(merged.maxConcurrentFiles, 4, 1, 12),
     maxNonRangeFallbackMB: clampInt(merged.maxNonRangeFallbackMB, 32, 1, 256),
     maxLocalCacheMB: clampInt(merged.maxLocalCacheMB, 0, 0, 102400),
+    maxUploadSizeMB: clampInt(merged.maxUploadSizeMB, 100, 1, 512),
+    overwriteExisting: Boolean(merged.overwriteExisting),
     autoUpdateDelaySeconds: clampInt(
       merged.autoUpdateDelaySeconds,
       10,
@@ -229,6 +236,7 @@ function switchRuleProvider(
       provider: "s3",
       localFolder: rule.localFolder,
       enabled: rule.enabled,
+      autoUpload: rule.autoUpload !== false,
       endpoint: "",
       region: "us-east-1",
       bucket: "",
@@ -246,6 +254,7 @@ function switchRuleProvider(
     localFolder: rule.localFolder,
     remoteBaseUrl: "",
     enabled: rule.enabled,
+    autoUpload: rule.autoUpload !== false,
     useBasicAuth: false,
     username: "",
     passwordSecretId: "",
@@ -289,6 +298,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               localFolder: "_ignore/assets",
               remoteBaseUrl: "",
               enabled: true,
+              autoUpload: true,
               useBasicAuth: false,
               username: "",
               passwordSecretId: "",
@@ -309,13 +319,14 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         }),
       );
 
-    containerEl.createEl("h3", { text: "Storage & Downloads" });
+    containerEl.createEl("h3", { text: "Storage & Transfers" });
 
     const usage = getCacheUsage(
       this.app.vault,
       this.plugin.settings.rules,
       this.plugin.settings.extensions,
       this.plugin.secrets,
+      (p) => this.plugin.uploader.isPathPending(p),
     );
 
     new Setting(containerEl)
@@ -442,7 +453,9 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("Max concurrent files")
-      .setDesc("Global maximum number of files hydrating simultaneously (1–12).")
+      .setDesc(
+        "Global maximum number of files hydrating or uploading simultaneously (1–12).",
+      )
       .addText((text) =>
         text
           .setValue(String(this.plugin.settings.maxConcurrentFiles))
@@ -452,6 +465,37 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               this.plugin.settings.maxConcurrentFiles = Math.round(parsed);
               await this.plugin.saveSettings();
             }
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Max upload file size (MiB)")
+      .setDesc(
+        "Maximum size of a single local file uploaded automatically (1–512 MiB). Files above this limit remain local and protected.",
+      )
+      .addText((text) =>
+        text
+          .setValue(String(this.plugin.settings.maxUploadSizeMB))
+          .onChange(async (value) => {
+            const parsed = Number(value.trim());
+            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 512) {
+              this.plugin.settings.maxUploadSizeMB = Math.round(parsed);
+              await this.plugin.saveSettings();
+            }
+          }),
+      );
+
+    new Setting(containerEl)
+      .setName("Overwrite existing remote files")
+      .setDesc(
+        "When disabled (default), remote name collisions automatically rename the local file with a millisecond timestamp (e.g. photo_20261222175537123.png), update note links, and restore a 0-byte placeholder at the original path.",
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.overwriteExisting)
+          .onChange(async (value) => {
+            this.plugin.settings.overwriteExisting = value;
+            await this.plugin.saveSettings();
           }),
       );
 
@@ -578,6 +622,37 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       );
 
     new Setting(card)
+      .setName("Local folder")
+      .setDesc("Vault-relative folder where 0-byte placeholders live.")
+      .addText((text) =>
+        text
+          .setPlaceholder("_ignore/assets")
+          .setValue(rule.localFolder)
+          .onChange(async (val) => {
+            const normalized = normalizeFolder(val);
+            titleEl.setText(
+              `${providerTag} ${normalized || `Rule #${index + 1}`}`,
+            );
+            await this.updateRule(ruleId, (r) => {
+              r.localFolder = normalized;
+            });
+          }),
+      );
+
+    new Setting(card)
+      .setName("Auto-upload new files")
+      .setDesc(
+        "Automatically upload newly added or moved non-empty attachments in this folder.",
+      )
+      .addToggle((toggle) =>
+        toggle.setValue(rule.autoUpload !== false).onChange(async (val) => {
+          await this.updateRule(ruleId, (r) => {
+            r.autoUpload = val;
+          });
+        }),
+      );
+
+    new Setting(card)
       .setName("Storage provider")
       .setDesc("Choose a storage provider.")
       .addDropdown((dropdown) =>
@@ -599,24 +674,6 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               await this.plugin.saveSettings();
               this.display();
             }
-          }),
-      );
-
-    new Setting(card)
-      .setName("Local folder")
-      .setDesc("Vault-relative folder where 0-byte placeholders live.")
-      .addText((text) =>
-        text
-          .setPlaceholder("_ignore/assets")
-          .setValue(rule.localFolder)
-          .onChange(async (val) => {
-            const normalized = normalizeFolder(val);
-            titleEl.setText(
-              `${providerTag} ${normalized || `Rule #${index + 1}`}`,
-            );
-            await this.updateRule(ruleId, (r) => {
-              r.localFolder = normalized;
-            });
           }),
       );
 
@@ -882,7 +939,9 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(card)
       .setName("Access Key ID")
-      .setDesc("Use read-only credentials with list and object read permissions.")
+      .setDesc(
+        "Credentials with list, object read, and (if auto-upload is enabled) object write permissions.",
+      )
       .addText((text) =>
         text
           .setPlaceholder("AKIA...")

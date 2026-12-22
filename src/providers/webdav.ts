@@ -1,21 +1,49 @@
+import { requestUrl, type RequestUrlResponse } from "obsidian";
 import {
-  buildRuleAuthHeaders,
   encodePathSegments,
   isExtensionAllowed,
   isRuleConfigured,
   normalizeBaseUrl,
+} from "../rules";
+import {
+  EMPTY_SECRET_RESOLVER,
   redactRuleSecrets,
-  setHeaderIgnoreCase,
-} from "../placeholder";
-import { EMPTY_SECRET_RESOLVER, type SecretResolver } from "../secrets";
+  type SecretResolver,
+} from "../secrets";
 import type { WebDavRule } from "../types";
+import {
+  buildRuleAuthHeaders,
+  requestWithRetry,
+  sendHeadObject,
+  sendPutObject,
+  setHeaderIgnoreCase,
+  TransferCancelledError,
+} from "./http";
 import type {
   ListContext,
+  ObjectTransferContext,
   PreparedRequest,
+  PrepareRequestInput,
   RemoteEntry,
+  RemoteHeadResult,
   RemoteListResult,
   RemoteProvider,
 } from "./types";
+import {
+  asXmlArray,
+  asXmlText,
+  isXmlRecord,
+  parseXmlRoot,
+} from "./xml";
+
+const MKCOL_OK_STATUSES = new Set([200, 201, 204, 301, 405]);
+/**
+ * For WebDAV uploads up to this size, issue PUT optimistically without pre-flight MKCOL
+ * (saves 1+ RTTs when parent folders already exist) and fall back to MKCOL only on 404/409.
+ * Larger bodies pre-create unverified nested folders via bottom-up MKCOL to avoid re-uploading large payloads.
+ */
+const OPTIMISTIC_WEBDAV_PUT_MAX_BYTES = 2 * 1024 * 1024;
+const WEBDAV_CONFIG_ERROR = "Rule has empty localFolder or invalid remoteBaseUrl";
 
 export interface PropfindEntry {
   href: string;
@@ -23,56 +51,107 @@ export interface PropfindEntry {
   contentLength?: number;
 }
 
-export function decodeXmlEntities(input: string): string {
-  return input
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex: string) =>
-      String.fromCodePoint(parseInt(hex, 16)),
-    )
-    .replace(/&#(\d+);/g, (_, dec: string) =>
-      String.fromCodePoint(parseInt(dec, 10)),
-    )
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&amp;/g, "&");
+export function getWebDavParentDirs(relativePath: string): string[] {
+  const segments = relativePath.split("/").filter(Boolean);
+  if (segments.length <= 1) return [];
+  const dirs: string[] = [];
+  let current = "";
+  for (let i = 0; i < segments.length - 1; i++) {
+    current = current ? `${current}/${segments[i]}` : segments[i];
+    dirs.push(current);
+  }
+  return dirs;
+}
+
+function isDavNamespace(uri: string): boolean {
+  return uri === "" || uri.toLowerCase() === "dav:";
 }
 
 /**
- * Namespace-agnostic WebDAV PROPFIND multistatus XML parser.
- * Works identically in browser WebViews and Node test environments.
+ * Namespace-aware WebDAV PROPFIND multistatus XML parser powered by `saxes`.
+ * Fail-closed: throws on empty, malformed, HTML, or non-DAV multistatus payloads
+ * so protocol/parse errors can never be mistaken for an empty remote directory.
+ * Properly handles multiple <propstat> blocks (ignoring non-200 propstats), CDATA, and XML entities.
  */
 export function parsePropfindXml(xmlText: string): PropfindEntry[] {
+  if (!xmlText || !xmlText.trim()) {
+    throw new Error("Empty WebDAV PROPFIND XML response");
+  }
+
+  let parsedRoot;
+  try {
+    parsedRoot = parseXmlRoot(xmlText, { namespaceFilter: isDavNamespace });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid WebDAV PROPFIND XML response: ${msg}`);
+  }
+
+  if (
+    parsedRoot.rootName !== "multistatus" ||
+    !isDavNamespace(parsedRoot.rootUri)
+  ) {
+    throw new Error(
+      `Invalid WebDAV PROPFIND XML response: unexpected root <${parsedRoot.rootName}>`,
+    );
+  }
+
+  if (typeof parsedRoot.value === "string") {
+    if (parsedRoot.value.trim() === "") {
+      // Valid empty <D:multistatus xmlns:D="DAV:"/> with zero responses.
+      return [];
+    }
+    throw new Error(
+      "Invalid WebDAV PROPFIND XML response: unexpected text content in <multistatus>",
+    );
+  }
+
+  const multistatus = parsedRoot.value;
+
   const entries: PropfindEntry[] = [];
-  const responseRe =
-    /<(?:[a-zA-Z0-9_-]+:)?response\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?response>/gi;
-  const hrefRe =
-    /<(?:[a-zA-Z0-9_-]+:)?href\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?href>/i;
-  const resTypeRe =
-    /<(?:[a-zA-Z0-9_-]+:)?resourcetype\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?resourcetype>/i;
-  const collectionRe = /<(?:[a-zA-Z0-9_-]+:)?collection\b/i;
-  const lenRe =
-    /<(?:[a-zA-Z0-9_-]+:)?getcontentlength\b[^>]*>(\d+)<\/(?:[a-zA-Z0-9_-]+:)?getcontentlength>/i;
+  for (const response of asXmlArray(multistatus.response)) {
+    if (!isXmlRecord(response)) continue;
 
-  let match: RegExpExecArray | null;
-  while ((match = responseRe.exec(xmlText)) !== null) {
-    const block = match[1];
-    const hrefMatch = hrefRe.exec(block);
-    if (!hrefMatch) continue;
-
-    const href = decodeXmlEntities(hrefMatch[1].trim());
+    const href = asXmlText(response.href)?.trim();
     if (!href) continue;
 
-    const resTypeMatch = resTypeRe.exec(block);
-    const isCollection = resTypeMatch
-      ? collectionRe.test(resTypeMatch[1])
-      : href.endsWith("/");
+    const allPropstats = asXmlArray(response.propstat).filter(isXmlRecord);
+    const okPropstats = allPropstats.filter((ps) => {
+      const status = asXmlText(ps.status)?.trim();
+      return !status || /\b200\b/.test(status);
+    });
+    const activePropstats = okPropstats.length > 0 ? okPropstats : allPropstats;
 
-    const lenMatch = lenRe.exec(block);
-    const contentLength = lenMatch ? Number(lenMatch[1]) : undefined;
+    let hasResourceType = false;
+    let isCollection = false;
+    let contentLength: number | undefined;
+
+    for (const ps of activePropstats) {
+      const prop = ps.prop;
+      if (!isXmlRecord(prop)) continue;
+
+      if ("resourcetype" in prop) {
+        hasResourceType = true;
+        const rt = prop.resourcetype;
+        if (isXmlRecord(rt) && "collection" in rt) {
+          isCollection = true;
+        }
+      }
+
+      if (contentLength === undefined && "getcontentlength" in prop) {
+        const rawLen = asXmlText(prop.getcontentlength)?.trim();
+        if (rawLen && /^\d+$/.test(rawLen)) {
+          contentLength = Number(rawLen);
+        }
+      }
+    }
+
+    if (!hasResourceType) {
+      isCollection = href.endsWith("/");
+    }
 
     entries.push({ href, isCollection, contentLength });
   }
+
   return entries;
 }
 
@@ -135,9 +214,14 @@ export function extractRelativePathFromHref(
 
 export class WebDavProvider implements RemoteProvider<WebDavRule> {
   readonly id = "webdav" as const;
+  private readonly verifiedDirsByScope = new WeakMap<object, Set<string>>();
 
   isRuleConfigured(rule: WebDavRule, secrets?: SecretResolver): boolean {
     return isRuleConfigured(rule, secrets);
+  }
+
+  getConfigError(rule: WebDavRule, secrets?: SecretResolver): string | null {
+    return this.isRuleConfigured(rule, secrets) ? null : WEBDAV_CONFIG_ERROR;
   }
 
   buildObjectUrl(rule: WebDavRule, relativePath: string): string {
@@ -146,9 +230,16 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     return `${baseUrl}/${encodePathSegments(relativePath)}`;
   }
 
+  buildCollectionUrl(rule: WebDavRule, relativeDir: string): string {
+    const baseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
+    if (!baseUrl) return "";
+    const trimmed = relativeDir.replace(/^\/+|\/+$/g, "");
+    return trimmed ? `${baseUrl}/${encodePathSegments(trimmed)}/` : `${baseUrl}/`;
+  }
+
   async prepareRequest(
     rule: WebDavRule,
-    request: { url: string; method: string; headers: Record<string, string> },
+    request: PrepareRequestInput,
     secrets: SecretResolver = EMPTY_SECRET_RESOLVER,
   ): Promise<PreparedRequest> {
     const headers: Record<string, string> = {};
@@ -162,6 +253,171 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     return { url: request.url, headers };
   }
 
+  async headObject(
+    rule: WebDavRule,
+    relativePath: string,
+    ctx: ObjectTransferContext = {},
+  ): Promise<RemoteHeadResult> {
+    return sendHeadObject(this, rule, relativePath, ctx);
+  }
+
+  private getVerifiedDirSet(cacheScope?: object): Set<string> | undefined {
+    if (!cacheScope) return undefined;
+    let set = this.verifiedDirsByScope.get(cacheScope);
+    if (!set) {
+      set = new Set<string>();
+      this.verifiedDirsByScope.set(cacheScope, set);
+    }
+    return set;
+  }
+
+  private markDirsVerified(
+    verifiedDirs: Set<string> | undefined,
+    ruleId: string,
+    dirs: string[],
+  ): void {
+    if (!verifiedDirs) return;
+    for (const dir of dirs) {
+      verifiedDirs.add(`${ruleId}:${dir}`);
+    }
+  }
+
+  /**
+   * Ensures WebDAV parent collections exist using a bottom-up strategy:
+   * tries creating the deepest missing folder first (1 RTT when ancestors already exist),
+   * and only recurses upward if the server responds with 404/409 (missing ancestor).
+   */
+  private async ensureParentDirs(
+    rule: WebDavRule,
+    parentDirs: string[],
+    verifiedDirs: Set<string> | undefined,
+    ctx: ObjectTransferContext,
+  ): Promise<void> {
+    if (parentDirs.length === 0) return;
+
+    const doRequest = ctx.requestFn ?? requestUrl;
+    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
+    const isCancelled = ctx.isCancelled ?? (() => false);
+    const log = ctx.log ?? (() => {});
+
+    const mkcolDir = async (dir: string): Promise<RequestUrlResponse> => {
+      const dirUrl = this.buildCollectionUrl(rule, dir);
+      if (!dirUrl) {
+        throw new Error("Invalid WebDAV remoteBaseUrl");
+      }
+      log("WebDAV MKCOL", dirUrl);
+      return requestWithRetry({
+        doRequest,
+        buildParam: async () => {
+          const prepared = await this.prepareRequest(
+            rule,
+            { url: dirUrl, method: "MKCOL", headers: {} },
+            secrets,
+          );
+          return {
+            url: prepared.url,
+            method: "MKCOL",
+            headers: prepared.headers,
+            throw: false,
+          };
+        },
+        rule,
+        secrets,
+        isCancelled,
+        log,
+        label: `MKCOL ${dir}`,
+        retryDelayBaseMs: ctx.retryDelayBaseMs,
+      });
+    };
+
+    const ensureAtIndex = async (idx: number): Promise<void> => {
+      if (idx < 0) return;
+      if (isCancelled()) {
+        throw new TransferCancelledError();
+      }
+      const dir = parentDirs[idx];
+      if (verifiedDirs?.has(`${rule.id}:${dir}`)) {
+        return;
+      }
+
+      let res = await mkcolDir(dir);
+      if ((res.status === 409 || res.status === 404) && idx > 0) {
+        await ensureAtIndex(idx - 1);
+        res = await mkcolDir(dir);
+      }
+
+      if (!MKCOL_OK_STATUSES.has(res.status)) {
+        throw new Error(
+          redactRuleSecrets(
+            `WebDAV MKCOL ${dir} failed with HTTP ${res.status}`,
+            rule,
+            secrets,
+          ),
+        );
+      }
+
+      this.markDirsVerified(verifiedDirs, rule.id, parentDirs.slice(0, idx + 1));
+    };
+
+    await ensureAtIndex(parentDirs.length - 1);
+  }
+
+  async putObject(
+    rule: WebDavRule,
+    relativePath: string,
+    body: ArrayBuffer,
+    ctx: ObjectTransferContext = {},
+  ): Promise<void> {
+    const url = this.buildObjectUrl(rule, relativePath);
+    if (!url) {
+      throw new Error(WEBDAV_CONFIG_ERROR);
+    }
+
+    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
+    const log = ctx.log ?? (() => {});
+    const verifiedDirs = this.getVerifiedDirSet(ctx.cacheScope);
+    const parentDirs = getWebDavParentDirs(relativePath);
+    const deepestParent =
+      parentDirs.length > 0 ? parentDirs[parentDirs.length - 1] : "";
+    const parentAlreadyVerified =
+      !deepestParent || Boolean(verifiedDirs?.has(`${rule.id}:${deepestParent}`));
+
+    if (
+      parentDirs.length > 0 &&
+      !parentAlreadyVerified &&
+      body.byteLength > OPTIMISTIC_WEBDAV_PUT_MAX_BYTES
+    ) {
+      await this.ensureParentDirs(rule, parentDirs, verifiedDirs, ctx);
+    }
+
+    let res = await sendPutObject(this, rule, url, relativePath, body, ctx);
+
+    if (parentDirs.length > 0 && (res.status === 409 || res.status === 404)) {
+      for (const dir of parentDirs) {
+        verifiedDirs?.delete(`${rule.id}:${dir}`);
+      }
+      log(
+        `WebDAV PUT got HTTP ${res.status} for ${relativePath}, ensuring parent dirs via MKCOL and retrying`,
+      );
+      await this.ensureParentDirs(rule, parentDirs, verifiedDirs, ctx);
+      res = await sendPutObject(this, rule, url, relativePath, body, ctx);
+    }
+
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(
+        redactRuleSecrets(
+          `HTTP ${res.status} while uploading ${relativePath}`,
+          rule,
+          secrets,
+        ),
+      );
+    }
+
+    if (parentDirs.length > 0) {
+      this.markDirsVerified(verifiedDirs, rule.id, parentDirs);
+    }
+  }
+
   async list(rule: WebDavRule, ctx: ListContext): Promise<RemoteListResult> {
     const remoteBaseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
     if (!remoteBaseUrl) {
@@ -169,7 +425,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
         entries: [],
         scannedDirs: 0,
         complete: false,
-        errors: ["Rule has empty localFolder or invalid remoteBaseUrl"],
+        errors: [WEBDAV_CONFIG_ERROR],
       };
     }
 
@@ -208,8 +464,18 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
         return;
       }
 
+      let parsed: PropfindEntry[];
+      try {
+        parsed = parsePropfindXml(res.text);
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        errors.push(
+          `PROPFIND ${relDir || "/"} parse error: ${redactRuleSecrets(rawMsg, rule, ctx.secrets)}`,
+        );
+        return;
+      }
+
       scannedDirs++;
-      const parsed = parsePropfindXml(res.text);
       for (const entry of parsed) {
         const rel = extractRelativePathFromHref(entry.href, remoteBaseUrl);
         if (rel === null || rel === "" || rel === relDir) {

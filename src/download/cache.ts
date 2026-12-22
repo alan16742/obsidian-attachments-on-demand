@@ -4,9 +4,10 @@ import {
   isRuleConfigured,
   normalizeFolder,
   resolveRemoteTarget,
-} from "./placeholder";
-import type { SecretResolver } from "./secrets";
-import type { DehydrateSummary, FolderRule } from "./types";
+} from "../rules";
+import type { SecretResolver } from "../secrets";
+import type { DehydrateSummary, FolderRule } from "../types";
+import type { InternalWriteSuppressor } from "../write-suppressor";
 
 export async function dehydrateFile(vault: Vault, file: TFile): Promise<number> {
   const prevSize = file.stat.size;
@@ -18,10 +19,14 @@ export async function dehydrateFile(vault: Vault, file: TFile): Promise<number> 
 export interface DehydrateRuleOptions {
   /** All configured rules, used to avoid dehydrating files owned by a more specific nested rule. */
   allRules?: FolderRule[];
-  /** Paths currently hydrating that must not be dehydrated. */
+  /** Paths currently hydrating/uploading that must not be dehydrated. */
   protectedPaths?: ReadonlySet<string>;
   /** Live predicate checked right before dehydrating each file. */
   isProtected?: (path: string) => boolean;
+  /** Optional internal write suppressor so dehydrate writes never trigger upload listeners. */
+  suppressor?: InternalWriteSuppressor;
+  /** Optional callback invoked after each file is dehydrated (e.g. to prune LRU store). */
+  onDehydrated?: (path: string) => void;
   /** Optional secret resolver to ensure S3 rules have their secret available before dehydrating. */
   secrets?: SecretResolver;
   log?: (msg: string, ...args: unknown[]) => void;
@@ -62,10 +67,15 @@ export async function dehydrateRuleFolder(
     }
 
     try {
-      const freed = await dehydrateFile(vault, file);
+      const freed = options.suppressor
+        ? await options.suppressor.withSuppression(file.path, () =>
+            dehydrateFile(vault, file),
+          )
+        : await dehydrateFile(vault, file);
       if (freed > 0) {
         reclaimedBytes += freed;
         dehydratedFiles++;
+        options.onDehydrated?.(file.path);
       }
     } catch (err) {
       options.log?.(
@@ -110,19 +120,32 @@ export function getCacheUsage(
   rules: FolderRule[],
   extensions: string[],
   secrets?: SecretResolver,
+  isExcluded?: (path: string) => boolean,
 ): CacheUsageStats {
   const files = getHydratedFilesForRules(vault, rules, extensions, secrets);
+  let hydratedFiles = 0;
   let totalBytes = 0;
   for (const f of files) {
+    if (isExcluded?.(f.path)) continue;
+    hydratedFiles++;
     totalBytes += f.stat.size;
   }
-  return { hydratedFiles: files.length, totalBytes };
+  return { hydratedFiles, totalBytes };
+}
+
+export interface EnforceCacheLimitOptions {
+  /** Paths excluded from both eviction and cache-cap byte accounting (e.g. pending uploads). */
+  isExcludedFromUsage?: (path: string) => boolean;
+  /** Optional internal write suppressor so eviction writes never trigger upload listeners. */
+  suppressor?: InternalWriteSuppressor;
+  /** Optional callback invoked after each file is evicted (e.g. to prune LRU store). */
+  onDehydrated?: (path: string) => void;
 }
 
 /**
  * Enforces the global local cache cap by dehydrating least-recently-used files
  * back to 0-byte placeholders until total hydrated size is within maxBytes.
- * Never evicts paths in protectedPaths (e.g. just-hydrated or currently hydrating files).
+ * Never evicts paths in protectedPaths (e.g. just-hydrated, currently hydrating, or pending upload files).
  */
 export async function enforceLocalCacheLimit(
   vault: Vault,
@@ -133,6 +156,7 @@ export async function enforceLocalCacheLimit(
   protectedPaths: ReadonlySet<string> | ((path: string) => boolean),
   log?: (msg: string, ...args: unknown[]) => void,
   secrets?: SecretResolver,
+  options: EnforceCacheLimitOptions = {},
 ): Promise<DehydrateSummary> {
   if (maxBytes <= 0) {
     return { dehydratedFiles: 0, reclaimedBytes: 0 };
@@ -143,7 +167,13 @@ export async function enforceLocalCacheLimit(
       ? protectedPaths
       : (path: string) => protectedPaths.has(path);
 
-  const hydratedFiles = getHydratedFilesForRules(vault, rules, extensions, secrets);
+  const hydratedFiles = getHydratedFilesForRules(
+    vault,
+    rules,
+    extensions,
+    secrets,
+  ).filter((f) => !options.isExcludedFromUsage?.(f.path));
+
   let totalBytes = 0;
   for (const f of hydratedFiles) {
     totalBytes += f.stat.size;
@@ -168,14 +198,20 @@ export async function enforceLocalCacheLimit(
   for (const file of candidates) {
     if (totalBytes <= maxBytes) break;
     if (isProtected(file.path)) continue;
+    if (options.isExcludedFromUsage?.(file.path)) continue;
     if (file.stat.size <= 0) continue;
 
     try {
-      const freed = await dehydrateFile(vault, file);
+      const freed = options.suppressor
+        ? await options.suppressor.withSuppression(file.path, () =>
+            dehydrateFile(vault, file),
+          )
+        : await dehydrateFile(vault, file);
       if (freed > 0) {
         totalBytes -= freed;
         reclaimedBytes += freed;
         dehydratedFiles++;
+        options.onDehydrated?.(file.path);
       }
     } catch (err) {
       log?.(
@@ -186,4 +222,37 @@ export async function enforceLocalCacheLimit(
   }
 
   return { dehydratedFiles, reclaimedBytes };
+}
+
+/**
+ * Dehydrates all enabled, properly configured folder rules and aggregates totals.
+ */
+export async function dehydrateAllRules(
+  vault: Vault,
+  rules: FolderRule[],
+  extensions: string[],
+  options: Omit<DehydrateRuleOptions, "allRules"> = {},
+): Promise<{
+  configuredRules: number;
+  dehydratedFiles: number;
+  reclaimedBytes: number;
+}> {
+  const enabledRules = rules.filter(
+    (r) => r.enabled && isRuleConfigured(r, options.secrets),
+  );
+  let dehydratedFiles = 0;
+  let reclaimedBytes = 0;
+  for (const rule of enabledRules) {
+    const s = await dehydrateRuleFolder(vault, rule, extensions, {
+      ...options,
+      allRules: rules,
+    });
+    dehydratedFiles += s.dehydratedFiles;
+    reclaimedBytes += s.reclaimedBytes;
+  }
+  return {
+    configuredRules: enabledRules.length,
+    dehydratedFiles,
+    reclaimedBytes,
+  };
 }

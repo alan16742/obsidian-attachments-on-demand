@@ -1,34 +1,41 @@
 # Attachments On-Demand
 
-On-demand hydration for **0-byte placeholder attachment files** mapped to remote WebDAV or S3-compatible object storage folder rules in Obsidian (Desktop & Mobile).
+Keep binary attachments in WebDAV or S3-compatible storage instead of syncing full files across devices. Local vault folders hold lightweight **0-byte placeholders** that download on demand when viewed and can be dehydrated back to 0 bytes anytime.
 
 ## Demo
 
-Opening a note that embeds a **0-byte placeholder** (`_ignore/assets/pics/20220223104737.png`) automatically fetches the real file from the mapped remote folder and hands rendering straight back to Obsidian's native renderer:
+Opening a note with a 0-byte placeholder fetches the file automatically and hands it back to Obsidian's native renderer:
 
-| 1. 0-byte placeholder (hydrating on view) | 2. Native Obsidian render after hydration |
+| 1. Loading placeholder | 2. Native render after download |
 | :---: | :---: |
 | ![0-byte placeholder loading](assets/demo-loading.png) | ![Hydrated native render](assets/demo-hydrated.png) |
 
-## Concept
+## How It Works
 
-Instead of syncing gigabytes of binary attachments to mobile devices or storing URLs inside placeholder files, configure **Folder Mapping Rules** (WebDAV or S3-compatible storage such as AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, or `rclone serve s3`):
+Configure one or more **Folder Mapping Rules** linking a vault folder (e.g. `_ignore/assets`) to a WebDAV directory or S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, `rclone serve s3`, etc.):
 
-- Example WebDAV rule: `_ignore/assets` ↔ `https://example.com/dav/assets`
-- Example S3 rule: `_ignore/s3-assets` ↔ `endpoint` + `bucket` + optional `prefix` (signed per request with AWS SigV4)
-- Any **0-byte empty file** inside `_ignore/assets/` with an allowed extension (e.g. `_ignore/assets/pics/20220223104737.png`) is recognized synchronously as a placeholder and mapped deterministically to its remote object URL.
-- Run **Update all placeholders** (or configure **Startup auto-update delay** to run it automatically once after Obsidian loads) to scan remote directories (`PROPFIND Depth: 1` for WebDAV or paginated `ListObjectsV2` for S3), create missing 0-byte placeholders locally, and clean up local files missing from remote once the scan completes cleanly (0-byte placeholders are deleted directly; non-empty local-only files are only cleaned on manual updates after confirmation and follow your Obsidian deletion preference).
-- When Obsidian renders an image, audio, video, or PDF embed/view:
-  1. The plugin intercepts `app.vault.getResourcePath(file)` synchronously and returns a unique SVG loading sentinel.
-  2. It downloads the real bytes (using HTTP `Range` chunked streaming with per-chunk retry, live progress notices for large files, and `adapter.appendBinary`), validates the payload, and commits the real file locally.
-  3. It updates matching DOM elements (`<img>`, `<video>`, `<audio>`, `<source>`, preserving media fragments like `#t=0.001`) and hands everything back to Obsidian's native renderer.
-- Whenever you want to free up mobile storage, run **Dehydrate all folders** (or per-rule **Dehydrate**, or configure **Max local cache size (MiB)** for automatic LRU eviction) to truncate hydrated files back to 0-byte placeholders — no sidecar database needed.
+- **On-demand download**: Any 0-byte file in an enabled rule folder with an allowed extension is fetched automatically when Obsidian displays it (images, audio, video, PDFs).
+- **Placeholder sync**: **Update all placeholders** scans the remote folder, creates missing 0-byte placeholders locally, and cleans up files removed from remote once the scan completes cleanly:
+  - Stale 0-byte placeholders are deleted directly.
+  - Non-empty local-only files are only removed on manual updates after confirmation (following your Obsidian deletion setting) and are never touched during quiet startup updates.
+  - Files waiting to be uploaded are always protected.
+- **Auto-upload**: When enabled on a rule (default), newly added or moved non-empty attachments upload automatically and stay cached locally after upload. Pending uploads survive restarts and are protected from cleanup, dehydration, and cache eviction.
+  - On remote name collisions, the default mode renames the local file with a millisecond timestamp (`name_YYYYMMDDHHmmssSSS.ext`), updates note links automatically, restores a 0-byte placeholder at the original path for the existing remote file, and uploads the renamed file. Enable **Overwrite existing remote files** to overwrite instead.
+- **Space reclamation**: Dehydrate a single rule, run **Dehydrate all folders**, or set **Max local cache size (MiB)** to automatically truncate least-recently-used local files back to 0-byte placeholders.
 
-## Strict Boundaries
+## Commands
 
-- **Remote -> local one-way only**: No uploading, no remote rename/delete.
-- **No sync plugin coupling**: Works as a standalone Obsidian plugin.
-- **Sync exclusion required**: Exclude all rule folders in your sync plugins so hydrated files are not uploaded back.
+- **Update all placeholders** — Sync placeholders from remote and prune removed files after confirmation.
+- **Dehydrate all folders** — Truncate hydrated files in all enabled rules back to 0-byte placeholders.
+- **Upload local-only files** — Queue non-empty local files in auto-upload rules that do not exist on remote.
+- **Retry pending uploads** — Retry all queued or failed uploads immediately.
+- **Clear pending upload queue** — Drop pending upload records without deleting local files.
+
+## Boundaries
+
+- **No remote delete or rename**: Uploads only add objects (or overwrite if explicitly enabled). Deleting or renaming an already-uploaded local file does not modify remote storage.
+- **Exclude rule folders from sync**: Add all rule folders to your sync tool's ignore list (Obsidian Sync, Git, iCloud, etc.) so downloaded or newly created attachments are not synced twice.
+- **Standalone**: Works independently of any sync plugin.
 
 ## Development
 

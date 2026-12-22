@@ -115,3 +115,20 @@ export function collectRuleSecretValues(
 
   return values;
 }
+
+/**
+ * Redacts any credentials from a rule that might accidentally appear in error messages.
+ */
+export function redactRuleSecrets(
+  message: string,
+  rule: FolderRule,
+  secrets?: SecretResolver,
+): string {
+  let out = message;
+  for (const secret of collectRuleSecretValues(rule, secrets)) {
+    if (secret && secret.length > 0) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  return out;
+}

@@ -6,21 +6,30 @@ import {
   HydrationCancelledError,
   type DownloadProgress,
 } from "./downloader";
-import { isExtensionAllowed, resolveRemoteTarget } from "./placeholder";
-import type { RequestUrlFn } from "./providers";
+import { isExtensionAllowed, resolveRemoteTarget } from "../rules";
+import type { RequestUrlFn } from "../providers";
 import {
   createObsidianSecretResolver,
   type SecretResolver,
-} from "./secrets";
+} from "../secrets";
 import { isPdfFile, SentinelRegistry } from "./sentinel";
+import { createMemoryTable, LruAccessStore } from "../storage";
 import type {
   AttachmentsOnDemandSettings,
   DehydrateSummary,
   HydrateOutcome,
-} from "./types";
-import { enforceLocalCacheLimit } from "./cache";
+} from "../types";
+import type { InternalWriteSuppressor } from "../write-suppressor";
+import { enforceLocalCacheLimit, getHydratedFilesForRules } from "./cache";
 
 const RECENT_HYDRATION_GRACE_MS = 10_000;
+
+export interface PlaceholderHydratorOptions {
+  lruStore?: LruAccessStore;
+  suppressor?: InternalWriteSuppressor;
+  isExternalProtected?: (path: string) => boolean;
+  isExcludedFromCacheUsage?: (path: string) => boolean;
+}
 
 interface FailureRecord {
   at: number;
@@ -36,7 +45,10 @@ export class PlaceholderHydrator {
   private readonly sentinels = new SentinelRegistry();
   private readonly pending = new Map<string, Promise<HydrateOutcome>>();
   private readonly failed = new Map<string, FailureRecord>();
-  private readonly lastAccessedAt = new Map<string, number>();
+  private readonly lruStore: LruAccessStore;
+  private readonly suppressor?: InternalWriteSuppressor;
+  private readonly isExternalProtected?: (path: string) => boolean;
+  private readonly isExcludedFromCacheUsage?: (path: string) => boolean;
   private readonly recentlyHydratedAt = new Map<string, number>();
   private readonly activeTempPaths = new Set<string>();
   private evictionQueue: Promise<void> = Promise.resolve();
@@ -54,11 +66,17 @@ export class PlaceholderHydrator {
     settings: AttachmentsOnDemandSettings,
     requestFn?: RequestUrlFn,
     secrets?: SecretResolver,
+    options: PlaceholderHydratorOptions = {},
   ) {
     this.app = app;
     this.settings = settings;
     this.requestFn = requestFn;
     this.secrets = secrets ?? createObsidianSecretResolver(app);
+    this.lruStore =
+      options.lruStore ?? new LruAccessStore(createMemoryTable<number>());
+    this.suppressor = options.suppressor;
+    this.isExternalProtected = options.isExternalProtected;
+    this.isExcludedFromCacheUsage = options.isExcludedFromCacheUsage;
   }
 
   updateSettings(settings: AttachmentsOnDemandSettings): void {
@@ -107,7 +125,7 @@ export class PlaceholderHydrator {
     if (file.stat.size > 0) {
       // Track LRU access time for hydrated rule files so cache eviction keeps active files.
       if (resolveRemoteTarget(file.path, this.settings.rules, this.secrets)) {
-        this.lastAccessedAt.set(file.path, Date.now());
+        this.lruStore.touch(file.path, Date.now());
       }
       return original(file);
     }
@@ -116,7 +134,7 @@ export class PlaceholderHydrator {
       return original(file);
     }
 
-    this.lastAccessedAt.set(file.path, Date.now());
+    this.lruStore.touch(file.path, Date.now());
     const sentinel = this.sentinels.getOrCreateLoadingSentinel(file.path);
     if (!this.pending.has(file.path)) {
       const task = this.hydrate(file, sentinel, original).finally(() => {
@@ -171,20 +189,29 @@ export class PlaceholderHydrator {
     };
   }
 
+  onFileOpened(file: TFile | null): void {
+    if (this.destroyed || !file || file.stat.size <= 0) return;
+    if (!isExtensionAllowed(file.path, this.settings.extensions)) return;
+    if (resolveRemoteTarget(file.path, this.settings.rules, this.secrets)) {
+      this.lruStore.touch(file.path, Date.now());
+    }
+  }
+
+  onFileDehydrated(path: string): void {
+    this.lruStore.delete(path);
+    this.recentlyHydratedAt.delete(path);
+  }
+
   onFileDeleted(path: string): void {
     this.failed.delete(path);
-    this.lastAccessedAt.delete(path);
+    this.lruStore.delete(path);
     this.recentlyHydratedAt.delete(path);
   }
 
   onFileRenamed(oldPath: string, newPath: string): void {
     this.failed.delete(oldPath);
     this.failed.delete(newPath);
-    const ts = this.lastAccessedAt.get(oldPath);
-    if (ts !== undefined) {
-      this.lastAccessedAt.delete(oldPath);
-      this.lastAccessedAt.set(newPath, ts);
-    }
+    this.lruStore.rename(oldPath, newPath);
     const hydratedTs = this.recentlyHydratedAt.get(oldPath);
     if (hydratedTs !== undefined) {
       this.recentlyHydratedAt.delete(oldPath);
@@ -233,6 +260,7 @@ export class PlaceholderHydrator {
 
         const isProtected = (path: string): boolean => {
           if (this.pending.has(path)) return true;
+          if (this.isExternalProtected?.(path)) return true;
           if (extraProtectedPath && path === extraProtectedPath) return true;
           if (respectGracePeriod && this.isRecentlyHydrated(path, Date.now())) {
             return true;
@@ -240,15 +268,31 @@ export class PlaceholderHydrator {
           return false;
         };
 
+        // Prune stale LRU entries for files that were deleted/dehydrated externally.
+        const liveHydratedPaths = new Set(
+          getHydratedFilesForRules(
+            this.app.vault,
+            this.settings.rules,
+            this.settings.extensions,
+            this.secrets,
+          ).map((f) => f.path),
+        );
+        this.lruStore.prune(liveHydratedPaths);
+
         result = await enforceLocalCacheLimit(
           this.app.vault,
           this.settings.rules,
           this.settings.extensions,
           maxBytes,
-          this.lastAccessedAt,
+          this.lruStore.asReadonlyMap(),
           isProtected,
           (m, ...a) => this.log(m, ...a),
           this.secrets,
+          {
+            isExcludedFromUsage: this.isExcludedFromCacheUsage,
+            suppressor: this.suppressor,
+            onDehydrated: (p) => this.onFileDehydrated(p),
+          },
         );
         if (result.dehydratedFiles > 0) {
           this.log(
@@ -360,6 +404,7 @@ export class PlaceholderHydrator {
             requestFn: this.requestFn,
             secrets: this.secrets,
             activeTempPaths: this.activeTempPaths,
+            suppressor: this.suppressor,
           },
         );
 
@@ -374,7 +419,7 @@ export class PlaceholderHydrator {
         const now = Date.now();
         this.hydratedCount++;
         this.failed.delete(latestFile.path);
-        this.lastAccessedAt.set(latestFile.path, now);
+        this.lruStore.touch(latestFile.path, now);
         this.recentlyHydratedAt.set(latestFile.path, now);
 
         const newUrl = original(latestFile);
@@ -584,6 +629,7 @@ export class PlaceholderHydrator {
   async destroy(): Promise<void> {
     this.destroyed = true;
     this.stopObserver();
+    await this.lruStore.destroy();
     while (this.waitQueue.length > 0) {
       const next = this.waitQueue.shift();
       next?.();

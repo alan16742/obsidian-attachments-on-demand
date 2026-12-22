@@ -2,12 +2,12 @@ import { createHash, createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import type { RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile } from "./mocks/obsidian";
-import { downloadAndHydrateFile } from "../src/downloader";
+import { downloadAndHydrateFile } from "../src/download";
 import {
   buildS3BucketBaseUrl,
   buildS3ObjectUrl,
   encodeS3PathSegments,
-} from "../src/placeholder";
+} from "../src/rules";
 import {
   buildS3ListUrl,
   EMPTY_PAYLOAD_SHA256,
@@ -20,7 +20,7 @@ import {
   createMapSecretResolver,
   createObsidianSecretResolver,
 } from "../src/secrets";
-import { DEFAULT_SETTINGS } from "../src/settings";
+import { DEFAULT_SETTINGS } from "../src/ui/settings";
 import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
 import type { AttachmentsOnDemandSettings, S3Rule } from "../src/types";
 
@@ -401,6 +401,24 @@ describe("S3 ListObjectsV2 XML parsing", () => {
     const page2 = parseListObjectsV2Xml(urlEncodedXml);
     expect(page2.objects[0].key).toBe("vault/assets/12月 pic+1.png");
     expect(page2.isTruncated).toBe(false);
+
+    // Preserves leading/trailing spaces inside S3 keys and handles CDATA/comments.
+    const spacesXml = `<ListBucketResult>
+      <!-- S3 comment -->
+      <IsTruncated>false</IsTruncated>
+      <Contents>
+        <Key><![CDATA[vault/assets/ leading & trailing .png ]]></Key>
+        <Size>77</Size>
+      </Contents>
+    </ListBucketResult>`;
+    const page3 = parseListObjectsV2Xml(spacesXml);
+    expect(page3.objects).toEqual([
+      {
+        key: "vault/assets/ leading & trailing .png ",
+        size: 77,
+        etag: undefined,
+      },
+    ]);
   });
 
   it("throws on malformed XML, empty body, HTML pages, and S3 Error responses", () => {
@@ -770,5 +788,30 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
       ),
     ).rejects.toThrow(/exceeds maxNonRangeFallbackMB/);
     expect(files.get("_ignore/s3/huge.mp4")?.byteLength).toBe(0);
+  });
+
+  it("rejects S3Provider.list() early when ctx.secrets is missing the configured secret", async () => {
+    let requests = 0;
+    const emptySecrets = createMapSecretResolver({});
+    const res = await s3Provider.list(baseS3Rule, {
+      extensions: ["jpg"],
+      secrets: emptySecrets,
+      isCancelled: () => false,
+      log: () => {},
+      requestFn: async () => {
+        requests++;
+        return {
+          status: 200,
+          headers: {},
+          text: "<ListBucketResult/>",
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+
+    expect(res.complete).toBe(false);
+    expect(res.errors.length).toBeGreaterThan(0);
+    expect(requests).toBe(0);
   });
 });

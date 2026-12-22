@@ -1,15 +1,13 @@
 import { describe, expect, it } from "vitest";
+import { validateDownloadPayload } from "../src/download";
+import { buildRuleAuthHeaders, parseContentRange } from "../src/providers";
 import {
-  buildRuleAuthHeaders,
   encodePathSegments,
   isExtensionAllowed,
   isRuleConfigured,
-  parseContentRange,
-  redactRuleSecrets,
   resolveRemoteTarget,
-  validateDownloadPayload,
-} from "../src/placeholder";
-import { createMapSecretResolver } from "../src/secrets";
+} from "../src/rules";
+import { createMapSecretResolver, redactRuleSecrets } from "../src/secrets";
 import type { S3Rule, WebDavRule } from "../src/types";
 
 const sampleSecrets = createMapSecretResolver({

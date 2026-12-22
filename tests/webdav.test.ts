@@ -6,7 +6,7 @@ import {
   dehydrateRuleFolder,
   enforceLocalCacheLimit,
   getCacheUsage,
-} from "../src/cache";
+} from "../src/download";
 import {
   extractRelativePathFromHref,
   parsePropfindXml,
@@ -56,6 +56,30 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       isCollection: false,
       contentLength: 12345,
     });
+
+    // Handles multiple <propstat> blocks (ignoring 404 propstat) and XML comments/CDATA.
+    const multiPropstatXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <d:multistatus xmlns:d="DAV:">
+      <!-- comment should be ignored -->
+      <d:response>
+        <d:href><![CDATA[/dav/assets/pics/video.mp4]]></d:href>
+        <d:propstat>
+          <d:prop><d:getcontentlength/></d:prop>
+          <d:status>HTTP/1.1 404 Not Found</d:status>
+        </d:propstat>
+        <d:propstat>
+          <d:prop><d:resourcetype/><d:getcontentlength>98765</d:getcontentlength></d:prop>
+          <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+      </d:response>
+    </d:multistatus>`;
+    expect(parsePropfindXml(multiPropstatXml)).toEqual([
+      {
+        href: "/dav/assets/pics/video.mp4",
+        isCollection: false,
+        contentLength: 98765,
+      },
+    ]);
   });
 
   it("extracts safe relative paths from relative or absolute WebDAV hrefs", () => {
@@ -579,5 +603,109 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(deletedPaths).toEqual([stalePlaceholder.path]);
     expect(trashedPaths).toEqual([]);
     expect(tfiles.has(localKeep.path)).toBe(true);
+  });
+
+  it("fails closed on empty, malformed, HTML, or non-DAV multistatus XML and ignores foreign extension namespaces", () => {
+    expect(() => parsePropfindXml("")).toThrow(/Empty WebDAV PROPFIND/);
+    expect(() => parsePropfindXml("   \n  ")).toThrow(/Empty WebDAV PROPFIND/);
+    expect(() =>
+      parsePropfindXml("<D:multistatus xmlns:D='DAV:'><D:response><D:href>/a"),
+    ).toThrow(/Invalid WebDAV PROPFIND/);
+    expect(() =>
+      parsePropfindXml("<html><body>Login required</body></html>"),
+    ).toThrow(/unexpected root <html>/);
+    expect(() =>
+      parsePropfindXml(
+        `<multistatus xmlns="http://example.com/other"><response><href>/a</href></response></multistatus>`,
+      ),
+    ).toThrow(/unexpected root <multistatus>/);
+
+    // Valid self-closing empty DAV multistatus returns [].
+    expect(parsePropfindXml(`<D:multistatus xmlns:D="DAV:"/>`)).toEqual([]);
+
+    // Foreign extension tags (e.g. Nextcloud/OwnCloud <oc:href>) do not collide with DAV <D:href>.
+    const withExtensionXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <D:multistatus xmlns:D="DAV:" xmlns:oc="http://owncloud.org/ns">
+      <D:response>
+        <D:href>/dav/assets/pic.png</D:href>
+        <oc:href>/should-be-ignored</oc:href>
+        <D:propstat>
+          <D:prop>
+            <D:resourcetype/>
+            <D:getcontentlength>4321</D:getcontentlength>
+            <oc:getcontentlength>999999</oc:getcontentlength>
+          </D:prop>
+          <D:status>HTTP/1.1 200 OK</D:status>
+        </D:propstat>
+      </D:response>
+    </D:multistatus>`;
+    expect(parsePropfindXml(withExtensionXml)).toEqual([
+      {
+        href: "/dav/assets/pic.png",
+        isCollection: false,
+        contentLength: 4321,
+      },
+    ]);
+  });
+
+  it("never deletes local placeholders or files when WebDAV PROPFIND returns malformed XML or HTML", async () => {
+    const stalePlaceholder = new TFile("_ignore/assets/keep-placeholder.png", 0);
+    const localFile = new TFile("_ignore/assets/keep-local.jpg", 2048);
+    const tfiles = new Map<string, TFile>([
+      [stalePlaceholder.path, stalePlaceholder],
+      [localFile.path, localFile],
+    ]);
+
+    let deleteCalls = 0;
+    const vault = {
+      adapter: {
+        async exists(p: string) {
+          return tfiles.has(p);
+        },
+        async mkdir() {},
+      },
+      async createFolder() {},
+      async createBinary() {},
+      async delete() {
+        deleteCalls++;
+      },
+      getFiles() {
+        return Array.from(tfiles.values());
+      },
+    } as unknown as Vault;
+
+    for (const badResponse of [
+      { status: 207, text: "<D:multistatus xmlns:D='DAV:'><D:response>" },
+      { status: 207, text: "" },
+      { status: 200, text: "<html><body>Sign in</body></html>" },
+    ]) {
+      const summary = await syncPlaceholdersForRule(
+        vault,
+        sampleRule,
+        ["jpg", "png"],
+        {
+          requestFn: async () => ({
+            status: badResponse.status,
+            headers: {},
+            text: badResponse.text,
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          }),
+          secrets: sampleSecrets,
+          deletePolicy: {
+            deletePlaceholder: (f) => vault.delete(f),
+            removeLocalFile: (f) => vault.delete(f),
+          },
+        },
+      );
+
+      expect(summary.errors.length).toBeGreaterThan(0);
+      expect(summary.scannedDirs).toBe(0);
+      expect(summary.removedPlaceholders).toBe(0);
+      expect(summary.removedLocalFiles).toBe(0);
+      expect(deleteCalls).toBe(0);
+      expect(tfiles.has(stalePlaceholder.path)).toBe(true);
+      expect(tfiles.has(localFile.path)).toBe(true);
+    }
   });
 });

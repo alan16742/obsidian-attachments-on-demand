@@ -1,4 +1,4 @@
-import { getLowerExtension } from "./placeholder";
+import { getLowerExtension } from "../rules";
 
 const IMAGE_EXTENSIONS = new Set([
   "png",

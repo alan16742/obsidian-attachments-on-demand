@@ -4,7 +4,7 @@ import { TFile } from "./mocks/obsidian";
 import {
   createObsidianLocalDeletePolicy,
   getLocalDeleteMode,
-} from "../src/local-delete";
+} from "../src/sync/local-delete";
 import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
 import type { WebDavRule } from "../src/types";
 

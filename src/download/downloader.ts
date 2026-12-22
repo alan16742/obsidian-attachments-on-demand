@@ -2,28 +2,26 @@ import {
   Platform,
   requestUrl,
   type RequestUrlParam,
-  type RequestUrlResponse,
   type TFile,
   type Vault,
 } from "obsidian";
 import {
   getHeaderIgnoreCase,
-  normalizeFolder,
-  parseContentRange,
-  redactRuleSecrets,
-  validateDownloadPayload,
-} from "./placeholder";
-import {
   getProviderForRule,
+  parseContentRange,
+  requestWithRetry,
   type RemoteProvider,
   type RequestUrlFn,
-} from "./providers";
-import { EMPTY_SECRET_RESOLVER, type SecretResolver } from "./secrets";
+} from "../providers";
+import { normalizeFolder } from "../rules";
+import { EMPTY_SECRET_RESOLVER, type SecretResolver } from "../secrets";
 import type {
   ExtendedDataAdapter,
   FolderRule,
   AttachmentsOnDemandSettings,
-} from "./types";
+} from "../types";
+import type { InternalWriteSuppressor } from "../write-suppressor";
+import { validateDownloadPayload } from "./payload";
 
 export interface DownloadProgress {
   downloadedBytes: number;
@@ -43,58 +41,8 @@ export interface DownloadContext {
   secrets?: SecretResolver;
   /** Live set of in-flight .part paths so startup temp cleanup never deletes active downloads. */
   activeTempPaths?: Set<string>;
-}
-
-const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
-const MAX_CHUNK_ATTEMPTS = 3;
-
-async function requestWithRetry(
-  doRequest: RequestUrlFn,
-  buildParam: () => Promise<RequestUrlParam>,
-  rule: FolderRule,
-  secrets: SecretResolver,
-  isCancelled: () => boolean,
-  log: (msg: string, ...args: unknown[]) => void,
-  label: string,
-): Promise<RequestUrlResponse> {
-  let lastErr: unknown;
-  for (let attempt = 1; attempt <= MAX_CHUNK_ATTEMPTS; attempt++) {
-    if (isCancelled()) {
-      throw new HydrationCancelledError();
-    }
-    try {
-      const param = await buildParam();
-      const res = await doRequest(param);
-      if (
-        !RETRYABLE_HTTP_STATUSES.has(res.status) ||
-        attempt === MAX_CHUNK_ATTEMPTS
-      ) {
-        return res;
-      }
-      log(
-        `${label}: transient HTTP ${res.status} (attempt ${attempt}/${MAX_CHUNK_ATTEMPTS}), retrying...`,
-      );
-    } catch (err) {
-      if (err instanceof HydrationCancelledError || isCancelled()) {
-        throw new HydrationCancelledError();
-      }
-      const safeErr =
-        err instanceof Error
-          ? new Error(redactRuleSecrets(err.message, rule, secrets))
-          : new Error(redactRuleSecrets(String(err), rule, secrets));
-      lastErr = safeErr;
-      if (attempt === MAX_CHUNK_ATTEMPTS) {
-        throw safeErr;
-      }
-      log(
-        `${label}: network error (attempt ${attempt}/${MAX_CHUNK_ATTEMPTS}), retrying...`,
-        safeErr.message,
-      );
-    }
-    const delayMs = 400 * Math.pow(3, attempt - 1); // 400ms, 1200ms
-    await new Promise((r) => setTimeout(r, delayMs));
-  }
-  throw lastErr ?? new Error(`Failed after ${MAX_CHUNK_ATTEMPTS} attempts`);
+  /** Optional internal write suppressor so hydration writes never trigger upload listeners. */
+  suppressor?: InternalWriteSuppressor;
 }
 
 export interface DownloadResult {
@@ -310,15 +258,16 @@ export async function downloadAndHydrateFile(
 
   log("Starting Range probe:", file.path, "->", url);
 
-  const firstRes = await requestWithRetry(
+  const firstRes = await requestWithRetry({
     doRequest,
-    () => buildRangeRequest(`bytes=0-${chunkSize - 1}`),
+    buildParam: () => buildRangeRequest(`bytes=0-${chunkSize - 1}`),
     rule,
     secrets,
     isCancelled,
     log,
-    `${file.name} chunk 0`,
-  );
+    label: `${file.name} chunk 0`,
+    createCancelError: () => new HydrationCancelledError(),
+  });
 
   if (isCancelled()) {
     throw new HydrationCancelledError();
@@ -341,7 +290,13 @@ export async function downloadAndHydrateFile(
         `Server ignored Range header and file (${(buf.byteLength / 1024 / 1024).toFixed(1)} MiB) exceeds maxNonRangeFallbackMB (${settings.maxNonRangeFallbackMB} MiB)`,
       );
     }
-    await vault.modifyBinary(file, buf);
+    if (ctx.suppressor) {
+      await ctx.suppressor.withSuppression(file.path, () =>
+        vault.modifyBinary(file, buf),
+      );
+    } else {
+      await vault.modifyBinary(file, buf);
+    }
     return { bytesWritten: buf.byteLength, streamed: false };
   }
 
@@ -380,7 +335,13 @@ export async function downloadAndHydrateFile(
 
   // Fast path: entire file arrived in the very first Range request.
   if (rangeInfo.end + 1 >= rangeInfo.total) {
-    await vault.modifyBinary(file, firstBuf);
+    if (ctx.suppressor) {
+      await ctx.suppressor.withSuppression(file.path, () =>
+        vault.modifyBinary(file, firstBuf),
+      );
+    } else {
+      await vault.modifyBinary(file, firstBuf);
+    }
     log("Hydrated single-chunk:", file.path, firstBuf.byteLength, "bytes");
     return { bytesWritten: firstBuf.byteLength, streamed: false };
   }
@@ -467,15 +428,16 @@ export async function downloadAndHydrateFile(
         const job = ranges[jobIdx];
 
         try {
-          const res = await requestWithRetry(
+          const res = await requestWithRetry({
             doRequest,
-            () => buildRangeRequest(`bytes=${job.start}-${job.end}`),
+            buildParam: () => buildRangeRequest(`bytes=${job.start}-${job.end}`),
             rule,
             secrets,
             isCancelled,
             log,
-            `${file.name} chunk ${job.index}`,
-          );
+            label: `${file.name} chunk ${job.index}`,
+            createCancelError: () => new HydrationCancelledError(),
+          });
           if (isCancelled()) {
             firstError = new HydrationCancelledError();
             break;
@@ -526,7 +488,13 @@ export async function downloadAndHydrateFile(
       );
     }
 
-    await commitPartFile(adapter, tmpPath, file.path, totalSize, log);
+    if (ctx.suppressor) {
+      await ctx.suppressor.withSuppression(file.path, () =>
+        commitPartFile(adapter, tmpPath, file.path, totalSize, log),
+      );
+    } else {
+      await commitPartFile(adapter, tmpPath, file.path, totalSize, log);
+    }
 
     return { bytesWritten: totalSize, streamed: true };
   } finally {

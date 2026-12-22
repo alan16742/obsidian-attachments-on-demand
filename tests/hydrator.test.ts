@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { App, RequestUrlParam, RequestUrlResponse } from "obsidian";
 import { TFile } from "./mocks/obsidian";
-import { PlaceholderHydrator } from "../src/hydrator";
-import { DEFAULT_SETTINGS } from "../src/settings";
+import { PlaceholderHydrator } from "../src/download";
+import { DEFAULT_SETTINGS } from "../src/ui/settings";
 import type { FolderRule } from "../src/types";
 
 const sampleRule: FolderRule = {

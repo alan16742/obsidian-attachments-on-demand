@@ -9,6 +9,8 @@ export interface BaseRule {
   localFolder: string;
   /** Whether this rule participates in hydration and batch scanning. */
   enabled: boolean;
+  /** Automatically upload newly created/moved non-empty attachments in this folder (default: true). */
+  autoUpload?: boolean;
   /** Optional custom HTTP headers sent with every request. */
   customHeaders: Record<string, string>;
 }
@@ -61,6 +63,10 @@ export interface AttachmentsOnDemandSettings {
   maxNonRangeFallbackMB: number;
   /** Max total hydrated cache size in MiB across all enabled rule folders (0 = unlimited). */
   maxLocalCacheMB: number;
+  /** Max single file size in MiB allowed for upload (loaded into memory for requestUrl). */
+  maxUploadSizeMB: number;
+  /** Overwrite remote object on name collision instead of auto-renaming local file (default: false). */
+  overwriteExisting: boolean;
   /** Delay in seconds after startup before automatically running placeholder update once (0 = disabled). */
   autoUpdateDelaySeconds: number;
   /** Cooldown in seconds before automatically retrying a failed hydration. */
@@ -92,6 +98,7 @@ export interface SyncRuleSummary {
   skippedExisting: number;
   removedPlaceholders: number;
   removedLocalFiles: number;
+  protectedSkipped: number;
   errors: string[];
 }
 

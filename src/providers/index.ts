@@ -3,24 +3,52 @@ import { s3Provider } from "./s3";
 import type { RemoteProvider } from "./types";
 import { webDavProvider } from "./webdav";
 
+export {
+  buildRuleAuthHeaders,
+  encodeBasicAuth,
+  getHeaderIgnoreCase,
+  parseContentRange,
+  requestWithRetry,
+  RETRYABLE_HTTP_STATUSES,
+  sendHeadObject,
+  sendPutObject,
+  setHeaderIgnoreCase,
+  TransferCancelledError,
+  type ContentRangeInfo,
+  type RequestWithRetryOptions,
+} from "./http";
 export type {
   ListContext,
+  ObjectTransferContext,
   PreparedRequest,
+  PrepareRequestInput,
   RemoteEntry,
+  RemoteHeadResult,
   RemoteListResult,
   RemoteProvider,
   RequestUrlFn,
 } from "./types";
 export {
-  decodeXmlEntities,
   extractRelativePathFromHref,
+  getWebDavParentDirs,
   parsePropfindXml,
   WebDavProvider,
   webDavProvider,
   type PropfindEntry,
 } from "./webdav";
 export {
+  asXmlArray,
+  asXmlText,
+  isXmlRecord,
+  parseXmlDocument,
+  parseXmlRoot,
+  type ParsedXmlRoot,
+  type ParseXmlOptions,
+  type XmlRecord,
+} from "./xml";
+export {
   buildS3ListUrl,
+  computePayloadSha256Hex,
   EMPTY_PAYLOAD_SHA256,
   extractRelativePathFromS3Key,
   parseListObjectsV2Xml,

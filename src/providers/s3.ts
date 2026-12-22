@@ -2,26 +2,71 @@ import { AwsV4Signer } from "aws4fetch";
 import {
   buildS3BucketBaseUrl,
   buildS3ObjectUrl,
-  getHeaderIgnoreCase,
   isExtensionAllowed,
   isRuleConfigured,
   normalizeS3Prefix,
+} from "../rules";
+import {
+  EMPTY_SECRET_RESOLVER,
   redactRuleSecrets,
-  setHeaderIgnoreCase,
-} from "../placeholder";
-import { resolveS3Credentials, type SecretResolver } from "../secrets";
+  resolveS3Credentials,
+  type SecretResolver,
+} from "../secrets";
 import type { S3Rule } from "../types";
+import {
+  getHeaderIgnoreCase,
+  sendHeadObject,
+  sendPutObject,
+  setHeaderIgnoreCase,
+} from "./http";
 import type {
   ListContext,
+  ObjectTransferContext,
   PreparedRequest,
+  PrepareRequestInput,
   RemoteEntry,
+  RemoteHeadResult,
   RemoteListResult,
   RemoteProvider,
 } from "./types";
-import { decodeXmlEntities } from "./webdav";
+import {
+  asXmlArray,
+  asXmlText,
+  isXmlRecord,
+  parseXmlRoot,
+} from "./xml";
+
+const S3_CONFIG_ERROR =
+  "S3 rule requires valid localFolder, endpoint, bucket, Access Key ID, and Secret Access Key";
 
 export const EMPTY_PAYLOAD_SHA256 =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+export async function computePayloadSha256Hex(
+  body?: ArrayBuffer | Uint8Array,
+): Promise<string> {
+  if (!body || body.byteLength === 0) {
+    return EMPTY_PAYLOAD_SHA256;
+  }
+  const bytes =
+    body instanceof Uint8Array
+      ? new Uint8Array(body.buffer, body.byteOffset, body.byteLength)
+      : new Uint8Array(body);
+  // Copy only if backed by a SharedArrayBuffer or slice view if needed for subtle.digest compatibility.
+  const digestInput =
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+      ? bytes.buffer
+      : bytes.slice().buffer;
+  const hashBuf = await globalThis.crypto.subtle.digest("SHA-256", digestInput);
+  const hashBytes = new Uint8Array(hashBuf);
+  let hex = "";
+  for (let i = 0; i < hashBytes.length; i++) {
+    hex += hashBytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
 
 const RESERVED_S3_CUSTOM_HEADERS = new Set([
   "authorization",
@@ -55,7 +100,7 @@ function decodeS3UrlEncoding(value: string): string {
 }
 
 /**
- * Namespace-agnostic parser for S3 ListObjectsV2 XML responses.
+ * Namespace-aware parser for S3 ListObjectsV2 XML responses powered by `saxes`.
  * Throws on non-ListBucketResult, truncated/malformed XML, or S3 <Error> payloads.
  */
 export function parseListObjectsV2Xml(xmlText: string): ListObjectsV2Page {
@@ -63,85 +108,62 @@ export function parseListObjectsV2Xml(xmlText: string): ListObjectsV2Page {
     throw new Error("Empty S3 ListObjectsV2 XML response");
   }
 
-  const errorBlockMatch =
-    /<(?:[a-zA-Z0-9_-]+:)?Error\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?Error>/i.exec(
-      xmlText,
-    );
-  if (errorBlockMatch) {
-    const codeMatch =
-      /<(?:[a-zA-Z0-9_-]+:)?Code\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?Code>/i.exec(
-        errorBlockMatch[1],
-      );
-    const code = codeMatch ? decodeXmlEntities(codeMatch[1].trim()) : "Unknown";
-    throw new Error(`S3 error response: ${code}`);
-  }
-
-  const rootMatch =
-    /<(?:[a-zA-Z0-9_-]+:)?ListBucketResult\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?ListBucketResult>/i.exec(
-      xmlText,
-    );
-  if (!rootMatch) {
+  let parsedRoot;
+  try {
+    parsedRoot = parseXmlRoot(xmlText);
+  } catch {
     throw new Error("Invalid S3 ListObjectsV2 XML response");
   }
 
-  const body = rootMatch[1];
+  if (parsedRoot.rootName === "error") {
+    const code = isXmlRecord(parsedRoot.value)
+      ? asXmlText(parsedRoot.value.code)?.trim() || "Unknown"
+      : "Unknown";
+    throw new Error(`S3 error response: ${code}`);
+  }
 
-  const encodingMatch =
-    /<(?:[a-zA-Z0-9_-]+:)?EncodingType\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?EncodingType>/i.exec(
-      body,
-    );
-  const isUrlEncoded =
-    encodingMatch !== null &&
-    decodeXmlEntities(encodingMatch[1].trim()).toLowerCase() === "url";
+  if (parsedRoot.rootName !== "listbucketresult") {
+    throw new Error("Invalid S3 ListObjectsV2 XML response");
+  }
 
-  const decodeValue = (raw: string): string => {
-    const unescaped = decodeXmlEntities(raw);
-    return isUrlEncoded ? decodeS3UrlEncoding(unescaped) : unescaped;
-  };
+  if (typeof parsedRoot.value === "string") {
+    if (parsedRoot.value.trim() === "") {
+      return { objects: [], isTruncated: false };
+    }
+    throw new Error("Invalid S3 ListObjectsV2 XML response");
+  }
 
-  const truncatedMatch =
-    /<(?:[a-zA-Z0-9_-]+:)?IsTruncated\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?IsTruncated>/i.exec(
-      body,
-    );
+  const root = parsedRoot.value;
+
+  const encodingType = asXmlText(root.encodingtype)?.trim().toLowerCase();
+  const isUrlEncoded = encodingType === "url";
+
+  const decodeValue = (raw: string): string =>
+    isUrlEncoded ? decodeS3UrlEncoding(raw) : raw;
+
   const isTruncated =
-    truncatedMatch !== null &&
-    decodeXmlEntities(truncatedMatch[1].trim()).toLowerCase() === "true";
+    asXmlText(root.istruncated)?.trim().toLowerCase() === "true";
 
-  const tokenMatch =
-    /<(?:[a-zA-Z0-9_-]+:)?NextContinuationToken\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?NextContinuationToken>/i.exec(
-      body,
-    );
-  const nextContinuationToken = tokenMatch
-    ? decodeValue(tokenMatch[1].trim())
-    : undefined;
+  const rawToken = asXmlText(root.nextcontinuationtoken)?.trim();
+  const nextContinuationToken = rawToken ? decodeValue(rawToken) : undefined;
 
   const objects: S3ObjectEntry[] = [];
-  const contentsRe =
-    /<(?:[a-zA-Z0-9_-]+:)?Contents\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?Contents>/gi;
-  const keyRe =
-    /<(?:[a-zA-Z0-9_-]+:)?Key\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?Key>/i;
-  const sizeRe =
-    /<(?:[a-zA-Z0-9_-]+:)?Size\b[^>]*>(\d+)<\/(?:[a-zA-Z0-9_-]+:)?Size>/i;
-  const etagRe =
-    /<(?:[a-zA-Z0-9_-]+:)?ETag\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?ETag>/i;
-
-  let match: RegExpExecArray | null;
-  while ((match = contentsRe.exec(body)) !== null) {
-    const block = match[1];
-    const keyMatch = keyRe.exec(block);
-    if (!keyMatch) continue;
+  for (const item of asXmlArray(root.contents)) {
+    if (!isXmlRecord(item)) continue;
 
     // Do not trim leading/trailing spaces inside S3 keys; they are valid key characters.
-    const key = decodeValue(keyMatch[1]);
+    const rawKey = asXmlText(item.key);
+    if (!rawKey) continue;
+    const key = decodeValue(rawKey);
     if (!key) continue;
 
-    const sizeMatch = sizeRe.exec(block);
-    const size = sizeMatch ? Number(sizeMatch[1]) : undefined;
+    const rawSize = asXmlText(item.size)?.trim();
+    const parsedSize = rawSize && /^\d+$/.test(rawSize) ? Number(rawSize) : undefined;
 
-    const etagMatch = etagRe.exec(block);
-    const etag = etagMatch ? decodeXmlEntities(etagMatch[1].trim()) : undefined;
+    const rawEtag = asXmlText(item.etag)?.trim();
+    const etag = rawEtag || undefined;
 
-    objects.push({ key, size, etag });
+    objects.push({ key, size: parsedSize, etag });
   }
 
   return {
@@ -239,7 +261,7 @@ export interface SignS3RequestOptions {
  */
 export async function signS3Request(
   rule: S3Rule,
-  request: { url: string; method: string; headers: Record<string, string> },
+  request: PrepareRequestInput,
   secrets: SecretResolver,
   options: SignS3RequestOptions = {},
 ): Promise<PreparedRequest> {
@@ -266,10 +288,12 @@ export async function signS3Request(
   }
 
   // Build the exact subset of headers signed by SigV4:
-  // x-amz-content-sha256 (empty payload for GET/HEAD), Range (if present), and any x-amz-* headers.
-  // Transport/proxy headers (e.g. Accept-Encoding, CF-Access-*) remain on the wire without being signed.
+  // x-amz-content-sha256 (empty hash for GET/HEAD, real SHA-256 when body is provided),
+  // Range (if present), and any x-amz-* headers.
+  // Content-Type and transport/proxy headers remain unsigned so requestUrl normalization cannot break SigV4.
+  const payloadSha256 = await computePayloadSha256Hex(request.body);
   const headersToSign: Record<string, string> = {
-    "x-amz-content-sha256": EMPTY_PAYLOAD_SHA256,
+    "x-amz-content-sha256": payloadSha256,
   };
 
   const rangeHeader = getHeaderIgnoreCase(mergedHeaders, "range");
@@ -335,27 +359,61 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     return isRuleConfigured(rule, secrets);
   }
 
+  getConfigError(rule: S3Rule, secrets?: SecretResolver): string | null {
+    return this.isRuleConfigured(rule, secrets) ? null : S3_CONFIG_ERROR;
+  }
+
   buildObjectUrl(rule: S3Rule, relativePath: string): string {
     return buildS3ObjectUrl(rule, relativePath);
   }
 
   async prepareRequest(
     rule: S3Rule,
-    request: { url: string; method: string; headers: Record<string, string> },
+    request: PrepareRequestInput,
     secrets: SecretResolver,
   ): Promise<PreparedRequest> {
     return signS3Request(rule, request, secrets);
   }
 
+  async headObject(
+    rule: S3Rule,
+    relativePath: string,
+    ctx: ObjectTransferContext = {},
+  ): Promise<RemoteHeadResult> {
+    return sendHeadObject(this, rule, relativePath, ctx);
+  }
+
+  async putObject(
+    rule: S3Rule,
+    relativePath: string,
+    body: ArrayBuffer,
+    ctx: ObjectTransferContext = {},
+  ): Promise<void> {
+    const url = this.buildObjectUrl(rule, relativePath);
+    if (!url) {
+      throw new Error(S3_CONFIG_ERROR);
+    }
+    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
+    const res = await sendPutObject(this, rule, url, relativePath, body, ctx);
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(
+        redactRuleSecrets(
+          `HTTP ${res.status} while uploading ${relativePath}`,
+          rule,
+          secrets,
+        ),
+      );
+    }
+  }
+
   async list(rule: S3Rule, ctx: ListContext): Promise<RemoteListResult> {
-    if (!this.isRuleConfigured(rule)) {
+    const configErr = this.getConfigError(rule, ctx.secrets);
+    if (configErr) {
       return {
         entries: [],
         scannedDirs: 0,
         complete: false,
-        errors: [
-          "S3 rule requires valid localFolder, endpoint, bucket, Access Key ID, and Secret Access Key",
-        ],
+        errors: [configErr],
       };
     }
 

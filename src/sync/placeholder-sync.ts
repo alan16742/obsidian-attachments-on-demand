@@ -1,17 +1,21 @@
 import { requestUrl, type TFile, type Vault } from "obsidian";
-import type { LocalDeletePolicy } from "../local-delete";
+import type { LocalDeletePolicy } from "./local-delete";
 import {
   isExtensionAllowed,
   normalizeFolder,
-  redactRuleSecrets,
   resolveRemoteTarget,
-} from "../placeholder";
+} from "../rules";
 import {
   getProviderForRule,
   type RemoteProvider,
   type RequestUrlFn,
 } from "../providers";
-import { EMPTY_SECRET_RESOLVER, type SecretResolver } from "../secrets";
+import {
+  EMPTY_SECRET_RESOLVER,
+  redactRuleSecrets,
+  type SecretResolver,
+} from "../secrets";
+import type { InternalWriteSuppressor } from "../write-suppressor";
 import type { FolderRule, SyncRuleSummary } from "../types";
 
 async function ensureVaultFolderTree(
@@ -46,8 +50,12 @@ export interface SyncRuleOptions {
   log?: (msg: string, ...args: unknown[]) => void;
   /** All configured rules, used to avoid pruning files owned by a more specific nested rule. */
   allRules?: FolderRule[];
-  /** Paths currently hydrating that must not be deleted during sync. */
+  /** Paths currently hydrating/uploading that must not be deleted during sync. */
   protectedPaths?: ReadonlySet<string>;
+  /** Live predicate checked right before deleting each local file (avoids snapshot race while listing remote). */
+  isProtected?: (path: string) => boolean;
+  /** Optional internal write suppressor so placeholder creation never triggers upload listeners. */
+  suppressor?: InternalWriteSuppressor;
   /**
    * Explicit deletion policy for stale 0-byte placeholders and non-empty local-only files.
    * When omitted, stale 0-byte placeholders use `vault.delete`, and non-empty local-only
@@ -77,16 +85,16 @@ export async function syncPlaceholdersForRule(
     skippedExisting: 0,
     removedPlaceholders: 0,
     removedLocalFiles: 0,
+    protectedSkipped: 0,
     errors: [],
   };
 
   const provider = options.provider ?? getProviderForRule(rule);
-  if (!localFolder || !provider.isRuleConfigured(rule)) {
-    summary.errors.push(
-      rule.provider === "s3"
-        ? "S3 rule requires valid localFolder, endpoint, bucket, Access Key ID, and Secret Access Key"
-        : "Rule has empty localFolder or invalid remoteBaseUrl",
-    );
+  const configErr = !localFolder
+    ? (provider.getConfigError(rule, options.secrets) ?? "Rule has empty localFolder")
+    : provider.getConfigError(rule, options.secrets);
+  if (configErr) {
+    summary.errors.push(configErr);
     return summary;
   }
 
@@ -151,7 +159,13 @@ export async function syncPlaceholdersForRule(
     }
 
     try {
-      await vault.createBinary(localPath, emptyBuf);
+      if (options.suppressor) {
+        await options.suppressor.withSuppression(localPath, () =>
+          vault.createBinary(localPath, emptyBuf),
+        );
+      } else {
+        await vault.createBinary(localPath, emptyBuf);
+      }
       summary.created++;
     } catch (err) {
       summary.errors.push(
@@ -177,17 +191,26 @@ export async function syncPlaceholdersForRule(
       : (file: TFile) => vault.delete(file);
 
     const removeLocalFile = options.deletePolicy?.removeLocalFile;
+    const checkProtected = (path: string): boolean =>
+      Boolean(options.protectedPaths?.has(path) || options.isProtected?.(path));
 
     for (const file of vault.getFiles()) {
       if (isCancelled()) break;
       if (!file.path.startsWith(prefix)) continue;
       if (!isExtensionAllowed(file.path, extensions)) continue;
       if (remoteLocalPaths.has(file.path)) continue;
-      if (options.protectedPaths?.has(file.path)) continue;
 
       if (ownershipRules) {
-        const owner = resolveRemoteTarget(file.path, ownershipRules);
+        const owner = resolveRemoteTarget(file.path, ownershipRules, options.secrets);
         if (owner && owner.rule.id !== rule.id) continue;
+      }
+
+      if (checkProtected(file.path)) {
+        if (file.stat.size > 0) {
+          summary.protectedSkipped++;
+          log("Preserved protected local file during sync:", file.path);
+        }
+        continue;
       }
 
       try {

@@ -12,12 +12,14 @@ import type {
   Vault,
 } from "obsidian";
 import { TFile } from "./mocks/obsidian";
-import { dehydrateRuleFolder } from "../src/cache";
-import { downloadAndHydrateFile } from "../src/downloader";
-import { PlaceholderHydrator } from "../src/hydrator";
+import {
+  dehydrateRuleFolder,
+  downloadAndHydrateFile,
+  PlaceholderHydrator,
+} from "../src/download";
 import { s3Provider } from "../src/providers/s3";
 import { createMapSecretResolver } from "../src/secrets";
-import { DEFAULT_SETTINGS } from "../src/settings";
+import { DEFAULT_SETTINGS } from "../src/ui/settings";
 import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
 import type { AttachmentsOnDemandSettings, S3Rule } from "../src/types";
 

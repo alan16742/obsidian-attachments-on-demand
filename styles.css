@@ -114,3 +114,11 @@
   gap: 8px;
   flex-wrap: wrap;
 }
+
+.aod-status-bar {
+  cursor: pointer;
+}
+
+.aod-status-bar:hover {
+  color: var(--text-normal);
+}

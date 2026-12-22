@@ -10,6 +10,7 @@ import {
 import {
   extractRelativePathFromHref,
   parsePropfindXml,
+  webDavProvider,
 } from "../src/providers/webdav";
 import { createMapSecretResolver } from "../src/secrets";
 import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
@@ -707,5 +708,110 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       expect(tfiles.has(stalePlaceholder.path)).toBe(true);
       expect(tfiles.has(localFile.path)).toBe(true);
     }
+  });
+
+  it("queries single object via PROPFIND Depth: 0 and shallow-lists directory via Depth: 1", async () => {
+    const missing = await webDavProvider.statObject(sampleRule, "pics/new.jpg", {
+      secrets: sampleSecrets,
+      retryDelayBaseMs: 0,
+      requestFn: async (req) => {
+        expect(req.method).toBe("PROPFIND");
+        expect(req.headers?.Depth).toBe("0");
+        return {
+          status: 404,
+          headers: {},
+          text: "Not Found",
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(missing).toEqual({ exists: false });
+
+    const existing = await webDavProvider.statObject(sampleRule, "pics/a.jpg", {
+      secrets: sampleSecrets,
+      retryDelayBaseMs: 0,
+      requestFn: async (req) => {
+        expect(req.method).toBe("PROPFIND");
+        expect(req.headers?.Depth).toBe("0");
+        return {
+          status: 207,
+          headers: {},
+          text: `<?xml version="1.0" encoding="UTF-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/dav/assets/pics/a.jpg</D:href>
+                <D:propstat>
+                  <D:prop>
+                    <D:resourcetype/>
+                    <D:getcontentlength>504983</D:getcontentlength>
+                    <D:getetag>"abc-123"</D:getetag>
+                  </D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+            </D:multistatus>`,
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(existing).toEqual({
+      exists: true,
+      contentLength: 504983,
+      etag: '"abc-123"',
+    });
+
+    // listDirectory: 404 -> empty Map
+    const missingDir = await webDavProvider.listDirectory(sampleRule, "pics/new-sub", {
+      secrets: sampleSecrets,
+      retryDelayBaseMs: 0,
+      requestFn: async (req) => {
+        expect(req.method).toBe("PROPFIND");
+        expect(req.headers?.Depth).toBe("1");
+        return {
+          status: 404,
+          headers: {},
+          text: "Not Found",
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(missingDir.size).toBe(0);
+
+    // listDirectory: returns only direct non-collection children
+    const dirMap = await webDavProvider.listDirectory(sampleRule, "pics", {
+      secrets: sampleSecrets,
+      retryDelayBaseMs: 0,
+      requestFn: async () => ({
+        status: 207,
+        headers: {},
+        text: `<?xml version="1.0" encoding="UTF-8"?>
+          <D:multistatus xmlns:D="DAV:">
+            <D:response>
+              <D:href>/dav/assets/pics/</D:href>
+              <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+            </D:response>
+            <D:response>
+              <D:href>/dav/assets/pics/sub/</D:href>
+              <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+            </D:response>
+            <D:response>
+              <D:href>/dav/assets/pics/direct.jpg</D:href>
+              <D:propstat><D:prop><D:resourcetype/><D:getcontentlength>321</D:getcontentlength><D:getetag>"e1"</D:getetag></D:prop></D:propstat>
+            </D:response>
+            <D:response>
+              <D:href>/dav/assets/pics/sub/nested.jpg</D:href>
+              <D:propstat><D:prop><D:resourcetype/><D:getcontentlength>999</D:getcontentlength></D:prop></D:propstat>
+            </D:response>
+          </D:multistatus>`,
+        arrayBuffer: new ArrayBuffer(0),
+        json: null,
+      }),
+    });
+    expect(Array.from(dirMap.entries())).toEqual([
+      ["pics/direct.jpg", { exists: true, contentLength: 321, etag: '"e1"' }],
+    ]);
   });
 });

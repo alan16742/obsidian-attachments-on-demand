@@ -48,12 +48,12 @@ export function buildTimestampCandidatePath(
 export function isCrashRecoveryMatch(
   record: PendingUploadRecord,
   localSize: number,
-  head: { exists: true; contentLength?: number },
+  remoteStat: { exists: true; contentLength?: number },
 ): boolean {
   return (
     record.inFlight &&
-    head.contentLength !== undefined &&
-    head.contentLength === localSize
+    remoteStat.contentLength !== undefined &&
+    remoteStat.contentLength === localSize
   );
 }
 
@@ -65,7 +65,7 @@ export interface CollisionRenameTarget {
 
 /**
  * Builds a single millisecond-timestamp rename target (`stem_YYYYMMDDHHmmssSSS.ext`)
- * with zero extra remote HEAD RTTs and no retry loop.
+ * with zero extra candidate existence probes and no retry loop.
  * Uses a monotonic timestamp when called without an explicit clock override so
  * concurrent collisions on the same device within the same millisecond never clash.
  */

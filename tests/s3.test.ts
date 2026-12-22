@@ -814,4 +814,137 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
     expect(res.errors.length).toBeGreaterThan(0);
     expect(requests).toBe(0);
   });
+
+  it("probes single object via ListObjectsV2(prefix=fullKey, max-keys=1) and shallow-lists directory with maxPages budget", async () => {
+    const seenUrls: string[] = [];
+
+    // 1. Exact key match (ignores neighbor prefix key like photo.jpg.bak)
+    const neighborOnly = await s3Provider.statObject(baseS3Rule, "pics/photo.jpg", {
+      secrets: baseS3Secrets,
+      retryDelayBaseMs: 0,
+      requestFn: async (req) => {
+        seenUrls.push(req.url);
+        expect(req.method).toBe("GET");
+        expect(req.headers?.Authorization).toMatch(/^AWS4-HMAC-SHA256 /);
+        return {
+          status: 200,
+          headers: {},
+          text: `<?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult>
+              <IsTruncated>false</IsTruncated>
+              <Contents>
+                <Key>vault/assets/pics/photo.jpg.bak</Key>
+                <Size>999</Size>
+                <ETag>"other"</ETag>
+              </Contents>
+            </ListBucketResult>`,
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(neighborOnly).toEqual({ exists: false });
+    const parsedUrl = new URL(seenUrls[0]);
+    expect(parsedUrl.searchParams.get("list-type")).toBe("2");
+    expect(parsedUrl.searchParams.get("prefix")).toBe("vault/assets/pics/photo.jpg");
+    expect(parsedUrl.searchParams.get("max-keys")).toBe("1");
+
+    // 2. Exact match including 0-byte object
+    const exactMatch = await s3Provider.statObject(baseS3Rule, "pics/zero.jpg", {
+      secrets: baseS3Secrets,
+      retryDelayBaseMs: 0,
+      requestFn: async () => ({
+        status: 200,
+        headers: {},
+        text: `<?xml version="1.0" encoding="UTF-8"?>
+          <ListBucketResult>
+            <IsTruncated>false</IsTruncated>
+            <Contents>
+              <Key>vault/assets/pics/zero.jpg</Key>
+              <Size>0</Size>
+              <ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag>
+            </Contents>
+          </ListBucketResult>`,
+        arrayBuffer: new ArrayBuffer(0),
+        json: null,
+      }),
+    });
+    expect(exactMatch).toEqual({
+      exists: true,
+      contentLength: 0,
+      etag: '"d41d8cd98f00b204e9800998ecf8427e"',
+    });
+
+    // 3. listDirectory with delimiter=/ across 2 pages within maxPages budget
+    let pageCalls = 0;
+    const dirMap = await s3Provider.listDirectory(baseS3Rule, "pics", {
+      secrets: baseS3Secrets,
+      retryDelayBaseMs: 0,
+      maxPages: 2,
+      requestFn: async (req) => {
+        pageCalls++;
+        const u = new URL(req.url);
+        expect(u.searchParams.get("prefix")).toBe("vault/assets/pics/");
+        expect(u.searchParams.get("delimiter")).toBe("/");
+        if (pageCalls === 1) {
+          return {
+            status: 200,
+            headers: {},
+            text: `<?xml version="1.0" encoding="UTF-8"?>
+              <ListBucketResult>
+                <IsTruncated>true</IsTruncated>
+                <NextContinuationToken>tok-2</NextContinuationToken>
+                <Contents><Key>vault/assets/pics/a.jpg</Key><Size>100</Size><ETag>"e1"</ETag></Contents>
+                <Contents><Key>vault/assets/pics/sub/nested.jpg</Key><Size>50</Size></Contents>
+              </ListBucketResult>`,
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        }
+        expect(u.searchParams.get("continuation-token")).toBe("tok-2");
+        return {
+          status: 200,
+          headers: {},
+          text: `<?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult>
+              <IsTruncated>false</IsTruncated>
+              <Contents><Key>vault/assets/pics/b.jpg</Key><Size>200</Size><ETag>"e2"</ETag></Contents>
+            </ListBucketResult>`,
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(pageCalls).toBe(2);
+    expect(dirMap).not.toBeNull();
+    expect(Array.from(dirMap!.entries())).toEqual([
+      ["pics/a.jpg", { exists: true, contentLength: 100, etag: '"e1"' }],
+      ["pics/b.jpg", { exists: true, contentLength: 200, etag: '"e2"' }],
+    ]);
+
+    // 4. listDirectory exceeding maxPages budget returns null for clean fallback
+    let budgetCalls = 0;
+    const exceeded = await s3Provider.listDirectory(baseS3Rule, "pics", {
+      secrets: baseS3Secrets,
+      retryDelayBaseMs: 0,
+      maxPages: 1,
+      requestFn: async () => {
+        budgetCalls++;
+        return {
+          status: 200,
+          headers: {},
+          text: `<?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult>
+              <IsTruncated>true</IsTruncated>
+              <NextContinuationToken>more</NextContinuationToken>
+              <Contents><Key>vault/assets/pics/a.jpg</Key><Size>100</Size></Contents>
+            </ListBucketResult>`,
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(budgetCalls).toBe(1);
+    expect(exceeded).toBeNull();
+  });
 });

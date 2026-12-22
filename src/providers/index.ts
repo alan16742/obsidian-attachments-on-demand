@@ -10,7 +10,6 @@ export {
   parseContentRange,
   requestWithRetry,
   RETRYABLE_HTTP_STATUSES,
-  sendHeadObject,
   sendPutObject,
   setHeaderIgnoreCase,
   TransferCancelledError,
@@ -18,13 +17,14 @@ export {
   type RequestWithRetryOptions,
 } from "./http";
 export type {
+  DirectoryListContext,
   ListContext,
   ObjectTransferContext,
   PreparedRequest,
   PrepareRequestInput,
   RemoteEntry,
-  RemoteHeadResult,
   RemoteListResult,
+  RemoteObjectStat,
   RemoteProvider,
   RequestUrlFn,
 } from "./types";

@@ -12,7 +12,6 @@ import {
 import type { FolderRule, WebDavRule } from "../types";
 import type {
   ObjectTransferContext,
-  RemoteHeadResult,
   RemoteProvider,
   RequestUrlFn,
 } from "./types";
@@ -186,70 +185,6 @@ export async function requestWithRetry(
     }
   }
   throw lastErr ?? new Error(`Failed after ${maxAttempts} attempts`);
-}
-
-function parseContentLength(
-  headers: Record<string, string> | undefined,
-): number | undefined {
-  const raw = getHeaderIgnoreCase(headers, "content-length");
-  if (!raw) return undefined;
-  const parsed = Number(raw.trim());
-  if (!Number.isSafeInteger(parsed) || parsed < 0) return undefined;
-  return parsed;
-}
-
-export async function sendHeadObject<TRule extends FolderRule>(
-  provider: RemoteProvider<TRule>,
-  rule: TRule,
-  relativePath: string,
-  ctx: ObjectTransferContext = {},
-): Promise<RemoteHeadResult> {
-  const url = provider.buildObjectUrl(rule, relativePath);
-  if (!url) {
-    throw new Error("Rule has invalid remote URL configuration");
-  }
-
-  const doRequest = ctx.requestFn ?? requestUrl;
-  const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
-  const isCancelled = ctx.isCancelled ?? (() => false);
-  const log = ctx.log ?? (() => {});
-
-  const res = await requestWithRetry({
-    doRequest,
-    buildParam: async () => {
-      const prepared = await provider.prepareRequest(
-        rule,
-        { url, method: "HEAD", headers: {} },
-        secrets,
-      );
-      return {
-        url: prepared.url,
-        method: "HEAD",
-        headers: prepared.headers,
-        throw: false,
-      };
-    },
-    rule,
-    secrets,
-    isCancelled,
-    log,
-    label: `HEAD ${relativePath}`,
-    retryDelayBaseMs: ctx.retryDelayBaseMs,
-  });
-
-  if (res.status === 404) {
-    return { exists: false };
-  }
-  if (res.status >= 200 && res.status < 300) {
-    return {
-      exists: true,
-      contentLength: parseContentLength(res.headers),
-      etag: getHeaderIgnoreCase(res.headers, "etag"),
-    };
-  }
-  throw new Error(
-    redactRuleSecrets(`HEAD failed with HTTP ${res.status}`, rule, secrets),
-  );
 }
 
 export async function sendPutObject<TRule extends FolderRule>(

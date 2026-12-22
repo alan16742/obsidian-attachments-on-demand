@@ -1,4 +1,5 @@
 import { AwsV4Signer } from "aws4fetch";
+import { requestUrl } from "obsidian";
 import {
   buildS3BucketBaseUrl,
   buildS3ObjectUrl,
@@ -15,18 +16,19 @@ import {
 import type { S3Rule } from "../types";
 import {
   getHeaderIgnoreCase,
-  sendHeadObject,
+  requestWithRetry,
   sendPutObject,
   setHeaderIgnoreCase,
 } from "./http";
 import type {
+  DirectoryListContext,
   ListContext,
   ObjectTransferContext,
   PreparedRequest,
   PrepareRequestInput,
   RemoteEntry,
-  RemoteHeadResult,
   RemoteListResult,
+  RemoteObjectStat,
   RemoteProvider,
 } from "./types";
 import {
@@ -217,9 +219,28 @@ export function extractRelativePathFromS3Key(
   return relative;
 }
 
+function getParentRelativeDir(relativePath: string): string {
+  const clean = relativePath.replace(/^\/+|\/+$/g, "");
+  const slash = clean.lastIndexOf("/");
+  return slash > 0 ? clean.slice(0, slash) : "";
+}
+
+function buildS3FullKey(rule: S3Rule, relativePath: string): string {
+  const cleanRel = relativePath.replace(/^\/+|\/+$/g, "");
+  const prefix = normalizeS3Prefix(rule.prefix);
+  return prefix ? `${prefix}/${cleanRel}` : cleanRel;
+}
+
 export function buildS3ListUrl(
   rule: S3Rule,
-  options: { continuationToken?: string; maxKeys?: number } = {},
+  options: {
+    continuationToken?: string;
+    maxKeys?: number;
+    /** Exact S3 prefix override (used verbatim without appending a trailing slash). */
+    rawPrefix?: string;
+    /** Optional hierarchy delimiter (e.g. "/" for shallow single-directory listing). */
+    delimiter?: string;
+  } = {},
 ): string {
   const bucketBase = buildS3BucketBaseUrl(rule);
   if (!bucketBase) return "";
@@ -232,9 +253,18 @@ export function buildS3ListUrl(
   const url = new URL(baseForQuery);
   url.searchParams.set("list-type", "2");
 
-  const prefix = normalizeS3Prefix(rule.prefix);
-  if (prefix) {
-    url.searchParams.set("prefix", `${prefix}/`);
+  if (options.rawPrefix !== undefined) {
+    if (options.rawPrefix) {
+      url.searchParams.set("prefix", options.rawPrefix);
+    }
+  } else {
+    const prefix = normalizeS3Prefix(rule.prefix);
+    if (prefix) {
+      url.searchParams.set("prefix", `${prefix}/`);
+    }
+  }
+  if (options.delimiter) {
+    url.searchParams.set("delimiter", options.delimiter);
   }
   if (
     options.maxKeys !== undefined &&
@@ -375,12 +405,185 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     return signS3Request(rule, request, secrets);
   }
 
-  async headObject(
+  /**
+   * Queries single-object existence and metadata via `ListObjectsV2(prefix=fullKey, max-keys=1)`.
+   * Pure metadata query (0 bytes body, uniform across Desktop & Android, never hits HEAD 4xx bugs).
+   * Lexicographical key ordering guarantees that if `fullKey` exists it is the first returned entry.
+   */
+  async statObject(
     rule: S3Rule,
     relativePath: string,
     ctx: ObjectTransferContext = {},
-  ): Promise<RemoteHeadResult> {
-    return sendHeadObject(this, rule, relativePath, ctx);
+  ): Promise<RemoteObjectStat> {
+    const fullKey = buildS3FullKey(rule, relativePath);
+    const listUrl = buildS3ListUrl(rule, {
+      rawPrefix: fullKey,
+      maxKeys: 1,
+    });
+    if (!fullKey || !listUrl) {
+      throw new Error(S3_CONFIG_ERROR);
+    }
+
+    const doRequest = ctx.requestFn ?? requestUrl;
+    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
+    const isCancelled = ctx.isCancelled ?? (() => false);
+    const log = ctx.log ?? (() => {});
+
+    const res = await requestWithRetry({
+      doRequest,
+      buildParam: async () => {
+        const prepared = await this.prepareRequest(
+          rule,
+          { url: listUrl, method: "GET", headers: {} },
+          secrets,
+        );
+        return {
+          url: prepared.url,
+          method: "GET",
+          headers: prepared.headers,
+          throw: false,
+        };
+      },
+      rule,
+      secrets,
+      isCancelled,
+      log,
+      label: `S3 STAT ${relativePath}`,
+      retryDelayBaseMs: ctx.retryDelayBaseMs,
+    });
+
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(
+        redactRuleSecrets(
+          `S3 metadata probe failed with HTTP ${res.status}`,
+          rule,
+          secrets,
+        ),
+      );
+    }
+
+    const page = parseListObjectsV2Xml(res.text);
+    const matched = page.objects.find((obj) => obj.key === fullKey);
+    if (!matched) {
+      return { exists: false };
+    }
+    return {
+      exists: true,
+      contentLength: matched.size,
+      etag: matched.etag,
+    };
+  }
+
+  /**
+   * Shallowly lists direct objects inside `relativeDir` via `ListObjectsV2(prefix=<dir/>, delimiter=/)`.
+   * Returns null if pagination exceeds `ctx.maxPages` (or pagination metadata is invalid) so the caller
+   * can fall back cleanly to per-file `statObject`.
+   */
+  async listDirectory(
+    rule: S3Rule,
+    relativeDir: string,
+    ctx: DirectoryListContext = {},
+  ): Promise<Map<string, RemoteObjectStat> | null> {
+    const cleanDir = relativeDir.replace(/^\/+|\/+$/g, "");
+    const rulePrefix = normalizeS3Prefix(rule.prefix);
+    const dirPrefix = [rulePrefix, cleanDir].filter(Boolean).join("/");
+    const rawPrefix = dirPrefix ? `${dirPrefix}/` : "";
+
+    const doRequest = ctx.requestFn ?? requestUrl;
+    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
+    const isCancelled = ctx.isCancelled ?? (() => false);
+    const log = ctx.log ?? (() => {});
+    const maxPages = Math.max(
+      1,
+      Math.floor(ctx.maxPages ?? DEFAULT_MAX_PAGES),
+    );
+
+    const entries = new Map<string, RemoteObjectStat>();
+    const seenTokens = new Set<string>();
+    let continuationToken: string | undefined;
+    let scannedPages = 0;
+
+    while (!isCancelled()) {
+      const listUrl = buildS3ListUrl(rule, {
+        rawPrefix,
+        delimiter: "/",
+        continuationToken,
+        maxKeys: ctx.maxKeysPerPage,
+      });
+      if (!listUrl) {
+        throw new Error(S3_CONFIG_ERROR);
+      }
+
+      log(
+        `S3 ListObjectsV2 (batch dir "${cleanDir || "/"}" page ${scannedPages + 1}/${maxPages})`,
+        listUrl,
+      );
+      const res = await requestWithRetry({
+        doRequest,
+        buildParam: async () => {
+          const prepared = await this.prepareRequest(
+            rule,
+            { url: listUrl, method: "GET", headers: {} },
+            secrets,
+          );
+          return {
+            url: prepared.url,
+            method: "GET",
+            headers: prepared.headers,
+            throw: false,
+          };
+        },
+        rule,
+        secrets,
+        isCancelled,
+        log,
+        label: `S3 LIST-DIR ${cleanDir || "/"} page ${scannedPages + 1}`,
+        retryDelayBaseMs: ctx.retryDelayBaseMs,
+      });
+
+      if (res.status < 200 || res.status >= 300) {
+        throw new Error(
+          redactRuleSecrets(
+            `S3 directory list failed with HTTP ${res.status}`,
+            rule,
+            secrets,
+          ),
+        );
+      }
+
+      const page = parseListObjectsV2Xml(res.text);
+      scannedPages++;
+
+      for (const obj of page.objects) {
+        const rel = extractRelativePathFromS3Key(obj.key, rule.prefix);
+        if (!rel) continue;
+        if (getParentRelativeDir(rel) !== cleanDir) continue;
+        entries.set(rel, {
+          exists: true,
+          contentLength: obj.size,
+          etag: obj.etag,
+        });
+      }
+
+      if (!page.isTruncated) {
+        return entries;
+      }
+
+      if (scannedPages >= maxPages) {
+        log(
+          `S3 batch dir "${cleanDir || "/"}" exceeded maxPages budget (${maxPages}); falling back to per-file probe`,
+        );
+        return null;
+      }
+
+      if (!page.nextContinuationToken || seenTokens.has(page.nextContinuationToken)) {
+        return null;
+      }
+      seenTokens.add(page.nextContinuationToken);
+      continuationToken = page.nextContinuationToken;
+    }
+
+    return null;
   }
 
   async putObject(

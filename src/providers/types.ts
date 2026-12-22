@@ -47,7 +47,7 @@ export interface RemoteListResult {
   errors: string[];
 }
 
-export type RemoteHeadResult =
+export type RemoteObjectStat =
   | { exists: true; contentLength?: number; etag?: string }
   | { exists: false };
 
@@ -60,6 +60,13 @@ export interface ObjectTransferContext {
   cacheScope?: object;
   /** Base retry delay in ms (default 400). */
   retryDelayBaseMs?: number;
+}
+
+export interface DirectoryListContext extends ObjectTransferContext {
+  /** Safety limit on maximum pages fetched in paginated directory listings; returns null if exceeded. */
+  maxPages?: number;
+  /** Optional max-keys per page (primarily for S3 pagination testing). */
+  maxKeysPerPage?: number;
 }
 
 export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
@@ -77,12 +84,23 @@ export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
   /** Lists all matching remote files under the rule; failure/incomplete MUST throw or return complete: false. */
   list(rule: TRule, ctx: ListContext): Promise<RemoteListResult>;
 
-  /** Checks whether a remote object exists at relativePath (and returns size/etag if available). */
-  headObject(
+  /** Queries whether a single remote object exists at relativePath (and returns size/etag if available). */
+  statObject(
     rule: TRule,
     relativePath: string,
     ctx?: ObjectTransferContext,
-  ): Promise<RemoteHeadResult>;
+  ): Promise<RemoteObjectStat>;
+
+  /**
+   * Shallowly lists direct remote files inside `relativeDir` ("" for rule root) for batch collision checks.
+   * Returns a Map keyed by rule-relative file path (empty Map if directory does not exist),
+   * or null when a paginated listing exceeds `ctx.maxPages` (caller should fall back to per-file statObject).
+   */
+  listDirectory?(
+    rule: TRule,
+    relativeDir: string,
+    ctx?: DirectoryListContext,
+  ): Promise<Map<string, RemoteObjectStat> | null>;
 
   /** Uploads raw binary bytes to relativePath, handling any provider-specific prerequisites (e.g. WebDAV MKCOL). */
   putObject(

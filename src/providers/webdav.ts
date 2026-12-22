@@ -14,19 +14,19 @@ import type { WebDavRule } from "../types";
 import {
   buildRuleAuthHeaders,
   requestWithRetry,
-  sendHeadObject,
   sendPutObject,
   setHeaderIgnoreCase,
   TransferCancelledError,
 } from "./http";
 import type {
+  DirectoryListContext,
   ListContext,
   ObjectTransferContext,
   PreparedRequest,
   PrepareRequestInput,
   RemoteEntry,
-  RemoteHeadResult,
   RemoteListResult,
+  RemoteObjectStat,
   RemoteProvider,
 } from "./types";
 import {
@@ -49,6 +49,13 @@ export interface PropfindEntry {
   href: string;
   isCollection: boolean;
   contentLength?: number;
+  etag?: string;
+}
+
+function getParentRelativeDir(relativePath: string): string {
+  const clean = relativePath.replace(/^\/+|\/+$/g, "");
+  const slash = clean.lastIndexOf("/");
+  return slash > 0 ? clean.slice(0, slash) : "";
 }
 
 export function getWebDavParentDirs(relativePath: string): string[] {
@@ -124,6 +131,7 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
     let hasResourceType = false;
     let isCollection = false;
     let contentLength: number | undefined;
+    let etag: string | undefined;
 
     for (const ps of activePropstats) {
       const prop = ps.prop;
@@ -143,13 +151,24 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
           contentLength = Number(rawLen);
         }
       }
+
+      if (etag === undefined && "getetag" in prop) {
+        const rawEtag = asXmlText(prop.getetag)?.trim();
+        if (rawEtag) {
+          etag = rawEtag;
+        }
+      }
     }
 
     if (!hasResourceType) {
       isCollection = href.endsWith("/");
     }
 
-    entries.push({ href, isCollection, contentLength });
+    const entry: PropfindEntry = { href, isCollection, contentLength };
+    if (etag !== undefined) {
+      entry.etag = etag;
+    }
+    entries.push(entry);
   }
 
   return entries;
@@ -253,12 +272,154 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     return { url: request.url, headers };
   }
 
-  async headObject(
+  /**
+   * Queries single-object existence and metadata via `PROPFIND Depth: 0` (mandatory per RFC 4918,
+   * uniform across Desktop and Android; avoids Android Obsidian's HttpURLConnection `HEAD` 4xx bug).
+   */
+  async statObject(
     rule: WebDavRule,
     relativePath: string,
     ctx: ObjectTransferContext = {},
-  ): Promise<RemoteHeadResult> {
-    return sendHeadObject(this, rule, relativePath, ctx);
+  ): Promise<RemoteObjectStat> {
+    const url = this.buildObjectUrl(rule, relativePath);
+    const remoteBaseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
+    if (!url || !remoteBaseUrl) {
+      throw new Error(WEBDAV_CONFIG_ERROR);
+    }
+
+    const doRequest = ctx.requestFn ?? requestUrl;
+    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
+    const isCancelled = ctx.isCancelled ?? (() => false);
+    const log = ctx.log ?? (() => {});
+
+    const res = await requestWithRetry({
+      doRequest,
+      buildParam: async () => {
+        const prepared = await this.prepareRequest(
+          rule,
+          { url, method: "PROPFIND", headers: { Depth: "0" } },
+          secrets,
+        );
+        return {
+          url: prepared.url,
+          method: "PROPFIND",
+          headers: prepared.headers,
+          throw: false,
+        };
+      },
+      rule,
+      secrets,
+      isCancelled,
+      log,
+      label: `PROPFIND Depth: 0 ${relativePath}`,
+      retryDelayBaseMs: ctx.retryDelayBaseMs,
+    });
+
+    if (res.status === 404) {
+      return { exists: false };
+    }
+    if (res.status === 207 || (res.status >= 200 && res.status < 300)) {
+      const parsed = parsePropfindXml(res.text);
+      if (parsed.length === 0) {
+        return { exists: false };
+      }
+      const normalizedTarget = relativePath.replace(/^\/+|\/+$/g, "");
+      const matched =
+        parsed.find(
+          (entry) =>
+            extractRelativePathFromHref(entry.href, remoteBaseUrl) ===
+            normalizedTarget,
+        ) ?? (parsed.length === 1 ? parsed[0] : undefined);
+      if (!matched) {
+        return { exists: false };
+      }
+      return {
+        exists: true,
+        contentLength: matched.contentLength,
+        etag: matched.etag,
+      };
+    }
+    throw new Error(
+      redactRuleSecrets(
+        `PROPFIND Depth: 0 failed with HTTP ${res.status}`,
+        rule,
+        secrets,
+      ),
+    );
+  }
+
+  /**
+   * Shallowly lists direct non-collection children inside `relativeDir` via `PROPFIND Depth: 1`.
+   * Returns an empty Map when the directory does not exist (404).
+   */
+  async listDirectory(
+    rule: WebDavRule,
+    relativeDir: string,
+    ctx: DirectoryListContext = {},
+  ): Promise<Map<string, RemoteObjectStat>> {
+    const remoteBaseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
+    const cleanDir = relativeDir.replace(/^\/+|\/+$/g, "");
+    const dirUrl = this.buildCollectionUrl(rule, cleanDir);
+    if (!remoteBaseUrl || !dirUrl) {
+      throw new Error(WEBDAV_CONFIG_ERROR);
+    }
+
+    const doRequest = ctx.requestFn ?? requestUrl;
+    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
+    const isCancelled = ctx.isCancelled ?? (() => false);
+    const log = ctx.log ?? (() => {});
+
+    log("PROPFIND Depth: 1 (batch dir)", dirUrl);
+    const res = await requestWithRetry({
+      doRequest,
+      buildParam: async () => {
+        const prepared = await this.prepareRequest(
+          rule,
+          { url: dirUrl, method: "PROPFIND", headers: { Depth: "1" } },
+          secrets,
+        );
+        return {
+          url: prepared.url,
+          method: "PROPFIND",
+          headers: prepared.headers,
+          throw: false,
+        };
+      },
+      rule,
+      secrets,
+      isCancelled,
+      log,
+      label: `PROPFIND Depth: 1 ${cleanDir || "/"}`,
+      retryDelayBaseMs: ctx.retryDelayBaseMs,
+    });
+
+    if (res.status === 404) {
+      return new Map();
+    }
+    if (res.status !== 207 && (res.status < 200 || res.status >= 300)) {
+      throw new Error(
+        redactRuleSecrets(
+          `PROPFIND Depth: 1 ${cleanDir || "/"} failed with HTTP ${res.status}`,
+          rule,
+          secrets,
+        ),
+      );
+    }
+
+    const parsed = parsePropfindXml(res.text);
+    const entries = new Map<string, RemoteObjectStat>();
+    for (const entry of parsed) {
+      if (entry.isCollection) continue;
+      const rel = extractRelativePathFromHref(entry.href, remoteBaseUrl);
+      if (!rel || rel === cleanDir) continue;
+      if (getParentRelativeDir(rel) !== cleanDir) continue;
+      entries.set(rel, {
+        exists: true,
+        contentLength: entry.contentLength,
+        etag: entry.etag,
+      });
+    }
+    return entries;
   }
 
   private getVerifiedDirSet(cacheScope?: object): Set<string> | undefined {

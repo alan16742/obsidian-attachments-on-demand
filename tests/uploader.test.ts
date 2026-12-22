@@ -27,6 +27,7 @@ import {
   buildTimestampCandidatePath,
   formatCollisionTimestamp,
 } from "../src/upload";
+import { computeBatchListThreshold } from "../src/upload/uploader";
 import { InternalWriteSuppressor } from "../src/write-suppressor";
 
 function makeBytes(size: number, seed = 42): Uint8Array {
@@ -247,7 +248,7 @@ describe("AttachmentUploader", () => {
         contentType: req.contentType,
         bodyLen,
       });
-      if (req.method === "HEAD") {
+      if (req.method === "PROPFIND") {
         return { status: 404, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
       }
       if (req.method === "MKCOL") {
@@ -286,7 +287,7 @@ describe("AttachmentUploader", () => {
 
     expect(calls).toEqual([
       {
-        method: "HEAD",
+        method: "PROPFIND",
         url: "https://dav.example.com/root/2026/04/photo.png",
         contentType: undefined,
         bodyLen: undefined,
@@ -318,7 +319,7 @@ describe("AttachmentUploader", () => {
     await waitUntil(() => !uploader.isPathPending("_ignore/assets/2026/05/second.png"));
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
-      "HEAD https://dav.example.com/root/2026/05/second.png",
+      "PROPFIND https://dav.example.com/root/2026/05/second.png",
       "PUT https://dav.example.com/root/2026/05/second.png",
     ]);
 
@@ -347,13 +348,13 @@ describe("AttachmentUploader", () => {
       req: RequestUrlParam,
     ): Promise<RequestUrlResponse> => {
       calls.push(`${req.method ?? "GET"} ${req.url}`);
-      if (req.method === "HEAD") {
+      if (req.method === "PROPFIND") {
         const existing = remoteFiles.get(req.url);
         return existing
           ? {
-              status: 200,
-              headers: { "content-length": String(existing.byteLength) },
-              text: "",
+              status: 207,
+              headers: {},
+              text: `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>${new URL(req.url).pathname}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>${existing.byteLength}</D:getcontentlength></D:prop></D:propstat></D:response></D:multistatus>`,
               json: null,
               arrayBuffer: new ArrayBuffer(0),
             }
@@ -377,9 +378,9 @@ describe("AttachmentUploader", () => {
 
     await waitUntil(() => queueStore.size() === 0 && uploader.getStats().active === 0);
 
-    // Only 1 HEAD (on original path) + 1 PUT (on timestamped path) — zero extra candidate HEADs!
+    // Only 1 PROPFIND Depth: 0 (on original path) + 1 PUT (on timestamped path) — zero extra candidate probes!
     expect(calls).toEqual([
-      "HEAD https://dav.example.com/root/photo.png",
+      "PROPFIND https://dav.example.com/root/photo.png",
       `PUT https://dav.example.com/root/photo_${ts0}.png`,
     ]);
     // Local file was renamed to timestamped name via fileManager (so Obsidian updates note links).
@@ -425,11 +426,11 @@ describe("AttachmentUploader", () => {
       req: RequestUrlParam,
     ): Promise<RequestUrlResponse> => {
       methods.push(req.method ?? "GET");
-      if (req.method === "HEAD") {
+      if (req.method === "PROPFIND") {
         return {
-          status: 200,
-          headers: { "content-length": "412" },
-          text: "",
+          status: 207,
+          headers: {},
+          text: `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/root/crashed.png</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>412</D:getcontentlength></D:prop></D:propstat></D:response></D:multistatus>`,
           json: null,
           arrayBuffer: new ArrayBuffer(0),
         };
@@ -446,7 +447,7 @@ describe("AttachmentUploader", () => {
 
     const res = await uploader.retryAllPending();
     expect(res).toEqual({ attempted: 1, uploaded: 1, failed: 0 });
-    expect(methods).toEqual(["HEAD"]);
+    expect(methods).toEqual(["PROPFIND"]);
     expect(env.renamedViaFileManager).toHaveLength(0);
     expect(queueStore.size()).toBe(0);
     expect(env.storage.get("_ignore/assets/crashed.png")?.byteLength).toBe(412);
@@ -535,7 +536,7 @@ describe("AttachmentUploader", () => {
     const requestFn = async (
       req: RequestUrlParam,
     ): Promise<RequestUrlResponse> => {
-      if (req.method === "HEAD") {
+      if (req.method === "PROPFIND") {
         return { status: 404, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
       }
       if (req.method === "PUT") {
@@ -813,13 +814,13 @@ describe("Protection & persistent LRU integration", () => {
     const requestFn = async (
       req: RequestUrlParam,
     ): Promise<RequestUrlResponse> => {
-      if (req.method === "HEAD") {
+      if (req.method === "PROPFIND") {
         const existing = remoteObjects.get(req.url);
         if (existing) {
           return {
-            status: 200,
-            headers: { "content-length": String(existing.byteLength) },
-            text: "",
+            status: 207,
+            headers: {},
+            text: `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>${new URL(req.url).pathname}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>${existing.byteLength}</D:getcontentlength></D:prop></D:propstat></D:response></D:multistatus>`,
             json: null,
             arrayBuffer: new ArrayBuffer(0),
           };
@@ -983,7 +984,7 @@ describe("Protection & persistent LRU integration", () => {
     const requestFn = async (
       req: RequestUrlParam,
     ): Promise<RequestUrlResponse> => {
-      if (req.method === "HEAD") {
+      if (req.method === "PROPFIND") {
         return { status: 404, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
       }
       if (req.method === "PUT") {
@@ -1021,5 +1022,250 @@ describe("Protection & persistent LRU integration", () => {
       size: 180,
       inFlight: false,
     });
+  });
+
+  it("computes conservative batch directory list thresholds and coalesces WebDAV batch uploads into a single PROPFIND Depth: 1", async () => {
+    expect(computeBatchListThreshold(0)).toBe(3);
+    expect(computeBatchListThreshold(70)).toBe(3);
+    expect(computeBatchListThreshold(500)).toBe(6);
+    expect(computeBatchListThreshold(2000)).toBe(20);
+    expect(computeBatchListThreshold(5000)).toBe(50);
+
+    const env = createMockEnv({
+      "_ignore/assets/pics/a.png": makeBytes(100, 1),
+      "_ignore/assets/pics/b.png": makeBytes(110, 2),
+      "_ignore/assets/pics/c.png": makeBytes(120, 3),
+      "_ignore/assets/pics/d.png": makeBytes(130, 4),
+      "_ignore/assets/pics/dup.png": makeBytes(140, 5),
+    });
+    const kv = createMemoryTable<PendingUploadRecord>();
+    const queueStore = new UploadQueueStore(kv);
+
+    const propfindCalls: Array<{ depth?: string; url: string }> = [];
+    const putUrls: string[] = [];
+    const fixedNow = new Date(2026, 11, 22, 22, 45, 0, 100).getTime();
+    const ts0 = formatCollisionTimestamp(fixedNow);
+
+    const requestFn = async (
+      req: RequestUrlParam,
+    ): Promise<RequestUrlResponse> => {
+      if (req.method === "PROPFIND") {
+        propfindCalls.push({ depth: req.headers?.Depth, url: req.url });
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          status: 207,
+          headers: {},
+          text: `<?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response><D:href>/root/pics/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+              <D:response><D:href>/root/pics/dup.png</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>999</D:getcontentlength></D:prop></D:propstat></D:response>
+            </D:multistatus>`,
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
+      }
+      if (req.method === "PUT") {
+        putUrls.push(req.url);
+        return { status: 201, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+      }
+      return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+    };
+
+    const uploader = new AttachmentUploader(
+      env.app,
+      { ...DEFAULT_SETTINGS, rules: [webDavRule], maxConcurrentFiles: 4 },
+      queueStore,
+      { requestFn, settleDelayMs: 20, retryDelayBaseMs: 0, now: () => fixedNow },
+    );
+
+    for (const name of ["a.png", "b.png", "c.png", "d.png", "dup.png"]) {
+      uploader.onFileCreated(env.tfiles.get(`_ignore/assets/pics/${name}`)!);
+    }
+
+    await waitUntil(() => queueStore.size() === 0 && uploader.getStats().active === 0);
+
+    // Exactly ONE PROPFIND Depth: 1 for all 5 files, ZERO Depth: 0 probes!
+    expect(propfindCalls).toEqual([
+      { depth: "1", url: "https://dav.example.com/root/pics/" },
+    ]);
+    expect(putUrls.sort()).toEqual([
+      "https://dav.example.com/root/pics/a.png",
+      "https://dav.example.com/root/pics/b.png",
+      "https://dav.example.com/root/pics/c.png",
+      "https://dav.example.com/root/pics/d.png",
+      `https://dav.example.com/root/pics/dup_${ts0}.png`,
+    ]);
+    expect(env.storage.get("_ignore/assets/pics/dup.png")?.byteLength).toBe(0);
+
+    // Even if an unrelated blocked record remains in queueStore, a subsequent single-file upload
+    // must NOT reuse the previous batch's snapshot once active uploads & settle timers are idle.
+    queueStore.upsert({
+      path: "_ignore/assets/other/oversized.mp4",
+      ruleId: webDavRule.id,
+      createdAt: 1,
+      size: 999_999_999,
+      mtime: 1,
+      inFlight: false,
+      attempts: 1,
+      lastError: "too large",
+      blocked: true,
+    });
+    propfindCalls.length = 0;
+    env.setFile("_ignore/assets/pics/b1.png", makeBytes(10, 1));
+    env.setFile("_ignore/assets/pics/b2.png", makeBytes(10, 2));
+    env.setFile("_ignore/assets/pics/b3.png", makeBytes(10, 3));
+    for (const n of ["b1.png", "b2.png", "b3.png"]) {
+      uploader.onFileCreated(env.tfiles.get(`_ignore/assets/pics/${n}`)!);
+    }
+    await waitUntil(() => queueStore.size() === 1 && uploader.getStats().active === 0);
+    expect(propfindCalls).toEqual([
+      { depth: "1", url: "https://dav.example.com/root/pics/" },
+    ]);
+
+    // Now drop 1 single file -> must issue a fresh Depth: 0 probe instead of reusing the batch snapshot!
+    propfindCalls.length = 0;
+    env.setFile("_ignore/assets/pics/solo-after.png", makeBytes(20, 7));
+    uploader.onFileCreated(env.tfiles.get("_ignore/assets/pics/solo-after.png")!);
+    await waitUntil(() => queueStore.size() === 1 && uploader.getStats().active === 0);
+    expect(propfindCalls).toEqual([
+      { depth: "0", url: "https://dav.example.com/root/pics/solo-after.png" },
+    ]);
+  });
+
+  it("coalesces S3 batch uploads via shallow ListObjectsV2(delimiter=/) and falls back cleanly when maxPages budget is exceeded", async () => {
+    const s3Rule: S3Rule = {
+      id: "s3-batch",
+      provider: "s3",
+      localFolder: "_ignore/s3",
+      enabled: true,
+      endpoint: "http://127.0.0.1:9000",
+      region: "us-east-1",
+      bucket: "bucket",
+      prefix: "vault",
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+      secretAccessKeySecretId: "s3-secret",
+      pathStyle: true,
+      customHeaders: {},
+    };
+    const secrets = createMapSecretResolver({
+      "s3-secret": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    });
+
+    // Case A: Fits within maxPages budget -> 1 shallow directory list for 4 files
+    const envA = createMockEnv({
+      "_ignore/s3/pics/1.jpg": makeBytes(50, 1),
+      "_ignore/s3/pics/2.jpg": makeBytes(60, 2),
+      "_ignore/s3/pics/3.jpg": makeBytes(70, 3),
+      "_ignore/s3/pics/4.jpg": makeBytes(80, 4),
+    });
+    const queueA = new UploadQueueStore(createMemoryTable<PendingUploadRecord>());
+    const dirListCallsA: string[] = [];
+    const singleProbeCallsA: string[] = [];
+    const putCountA: string[] = [];
+
+    const uploaderA = new AttachmentUploader(
+      envA.app,
+      { ...DEFAULT_SETTINGS, rules: [s3Rule], maxConcurrentFiles: 4 },
+      queueA,
+      {
+        secrets,
+        settleDelayMs: 20,
+        retryDelayBaseMs: 0,
+        requestFn: async (req) => {
+          if (req.method === "GET") {
+            const u = new URL(req.url);
+            if (u.searchParams.get("delimiter") === "/") {
+              dirListCallsA.push(u.searchParams.get("prefix") ?? "");
+              await new Promise((r) => setTimeout(r, 15));
+            } else {
+              singleProbeCallsA.push(u.searchParams.get("prefix") ?? "");
+            }
+            return {
+              status: 200,
+              headers: {},
+              text: "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
+          }
+          if (req.method === "PUT") {
+            putCountA.push(req.url);
+            return { status: 200, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+          }
+          return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        },
+      },
+    );
+
+    for (const n of ["1.jpg", "2.jpg", "3.jpg", "4.jpg"]) {
+      uploaderA.onFileCreated(envA.tfiles.get(`_ignore/s3/pics/${n}`)!);
+    }
+    await waitUntil(() => queueA.size() === 0 && uploaderA.getStats().active === 0);
+    expect(dirListCallsA).toEqual(["vault/pics/"]);
+    expect(singleProbeCallsA).toEqual([]);
+    expect(putCountA).toHaveLength(4);
+
+    // Case B: Truncated beyond maxPages budget -> aborts after 1 dir list, negative-caches for batch, falls back to per-file probes!
+    const envB = createMockEnv({
+      "_ignore/s3/huge/1.jpg": makeBytes(50, 1),
+      "_ignore/s3/huge/2.jpg": makeBytes(60, 2),
+      "_ignore/s3/huge/3.jpg": makeBytes(70, 3),
+    });
+    const queueB = new UploadQueueStore(createMemoryTable<PendingUploadRecord>());
+    let dirListCallsB = 0;
+    const singleProbeCallsB: string[] = [];
+    let putCountB = 0;
+
+    const uploaderB = new AttachmentUploader(
+      envB.app,
+      { ...DEFAULT_SETTINGS, rules: [s3Rule], maxConcurrentFiles: 3 },
+      queueB,
+      {
+        secrets,
+        settleDelayMs: 20,
+        retryDelayBaseMs: 0,
+        requestFn: async (req) => {
+          if (req.method === "GET") {
+            const u = new URL(req.url);
+            if (u.searchParams.get("delimiter") === "/") {
+              dirListCallsB++;
+              return {
+                status: 200,
+                headers: {},
+                text: "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>t2</NextContinuationToken></ListBucketResult>",
+                json: null,
+                arrayBuffer: new ArrayBuffer(0),
+              };
+            }
+            singleProbeCallsB.push(u.searchParams.get("prefix") ?? "");
+            return {
+              status: 200,
+              headers: {},
+              text: "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
+          }
+          if (req.method === "PUT") {
+            putCountB++;
+            return { status: 200, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+          }
+          return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        },
+      },
+    );
+
+    for (const n of ["1.jpg", "2.jpg", "3.jpg"]) {
+      uploaderB.onFileCreated(envB.tfiles.get(`_ignore/s3/huge/${n}`)!);
+    }
+    await waitUntil(() => queueB.size() === 0 && uploaderB.getStats().active === 0);
+    // Only 1 aborted dir list (maxPages = floor(3/3) = 1), NOT 3 repeated dir lists!
+    expect(dirListCallsB).toBe(1);
+    expect(singleProbeCallsB.sort()).toEqual([
+      "vault/huge/1.jpg",
+      "vault/huge/2.jpg",
+      "vault/huge/3.jpg",
+    ]);
+    expect(putCountB).toBe(3);
   });
 });

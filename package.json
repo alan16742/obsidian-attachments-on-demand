@@ -1,7 +1,7 @@
 {
   "name": "attachments-on-demand",
-  "version": "0.4.0",
-  "description": "On-demand hydration for 0-byte placeholder attachment files in Obsidian.",
+  "version": "0.5.0",
+  "description": "Load placeholder attachments on demand from remote storage, auto-upload new files, and reclaim local space.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",

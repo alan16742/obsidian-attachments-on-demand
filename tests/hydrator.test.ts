@@ -333,6 +333,17 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     const fileB = tfiles.get("_ignore/assets/b.jpg")!;
     const oldFile = tfiles.get("_ignore/assets/old.jpg")!;
 
+    // Mark pre-existing old.jpg as previously managed so it participates in LRU eviction.
+    hydrator.markFileManaged(
+      oldFile.path,
+      {
+        size: oldFile.stat.size,
+        mtime: oldFile.stat.mtime,
+        remoteUrl: "https://example.com/dav/assets/old.jpg",
+      },
+      100,
+    );
+
     hydrator.interceptGetResourcePath(fileA, orig);
     hydrator.interceptGetResourcePath(fileB, orig);
 
@@ -423,6 +434,25 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
 
     const orig = (f: TFile) => `app://local/${f.path}?${f.stat.mtime}`;
 
+    hydrator.markFileManaged(
+      lockedFile.path,
+      {
+        size: lockedFile.stat.size,
+        mtime: lockedFile.stat.mtime,
+        remoteUrl: "https://example.com/dav/assets/locked.jpg",
+      },
+      100,
+    );
+    hydrator.markFileManaged(
+      evictableFile.path,
+      {
+        size: evictableFile.stat.size,
+        mtime: evictableFile.stat.mtime,
+        remoteUrl: "https://example.com/dav/assets/evictable.jpg",
+      },
+      200,
+    );
+
     // 1) eviction1 starts: locked.jpg throws (logged, loop continues), evictable.jpg pauses
     const eviction1 = hydrator.enforceCacheLimit();
     await evictablePaused;
@@ -479,6 +509,163 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     await hydrator.cleanupStaleTempFiles();
     expect(storage.has(staleA)).toBe(false);
     expect(storage.has(staleB)).toBe(false);
+
+    await hydrator.destroy();
+  });
+
+  it("never marks offline local-only files as managed on open/render and never evicts them even when exceeding cache cap", async () => {
+    const size800K = 800 * 1024;
+    const size600K = 600 * 1024;
+    const { app, tfiles } = createTestEnv({
+      "_ignore/assets/offline-added.jpg": size800K,
+      "_ignore/assets/old-managed.jpg": size600K,
+      "_ignore/assets/fresh.jpg": 0,
+    });
+
+    const requestFn = async (): Promise<RequestUrlResponse> => {
+      const bytes = new Uint8Array(size600K);
+      bytes[0] = 0xff;
+      bytes[1] = 0xd8;
+      return {
+        status: 206,
+        headers: {
+          "content-type": "image/jpeg",
+          "content-range": `bytes 0-${size600K - 1}/${size600K}`,
+        },
+        arrayBuffer: bytes.buffer,
+        json: null,
+        text: "",
+      };
+    };
+
+    const hydrator = new PlaceholderHydrator(
+      app,
+      {
+        ...DEFAULT_SETTINGS,
+        rules: [sampleRule],
+        maxLocalCacheMB: 1, // 1 MiB cap; offline-added (800K) + old-managed (600K) + fresh (600K)
+        showErrorNotices: false,
+      },
+      requestFn,
+    );
+
+    const orig = (f: TFile) => `app://local/${f.path}?${f.stat.mtime}`;
+    const offlineFile = tfiles.get("_ignore/assets/offline-added.jpg")!;
+    const oldManaged = tfiles.get("_ignore/assets/old-managed.jpg")!;
+    const freshFile = tfiles.get("_ignore/assets/fresh.jpg")!;
+
+    hydrator.markFileManaged(
+      oldManaged.path,
+      {
+        size: oldManaged.stat.size,
+        mtime: oldManaged.stat.mtime,
+        remoteUrl: "https://example.com/dav/assets/old-managed.jpg",
+      },
+      100,
+    );
+
+    // Viewing/opening offline-added file must NOT mark it managed.
+    hydrator.interceptGetResourcePath(offlineFile, orig);
+    hydrator.onFileOpened(offlineFile);
+    expect(hydrator.getManagedEntries().has(offlineFile.path)).toBe(false);
+
+    // Hydrating fresh.jpg triggers async eviction (old-managed 600K + fresh 600K = 1.2 MiB > 1 MiB).
+    hydrator.interceptGetResourcePath(freshFile, orig);
+    await waitUntil(
+      () => hydrator.getStats().pending === 0 && freshFile.stat.size === size600K,
+    );
+    await hydrator.enforceCacheLimit(undefined, { respectGracePeriod: true });
+
+    // old-managed was evicted; fresh survived; offline-added was NEVER evicted and did NOT crowd out fresh!
+    expect(oldManaged.stat.size).toBe(0);
+    expect(freshFile.stat.size).toBe(size600K);
+    expect(offlineFile.stat.size).toBe(size800K);
+
+    // Even manual trim never evicts unmanaged local-only file.
+    const manualTrim = await hydrator.enforceCacheLimit();
+    expect(manualTrim.dehydratedFiles).toBe(0);
+    expect(offlineFile.stat.size).toBe(size800K);
+    expect(freshFile.stat.size).toBe(size600K);
+
+    await hydrator.destroy();
+  });
+
+  it("invalidates managed records on local rename, external modification, offline replacement, and rule remapping", async () => {
+    const size700K = 700 * 1024;
+    const { app, tfiles } = createTestEnv({
+      "_ignore/assets/renamed-target.jpg": size700K,
+      "_ignore/assets/edited.jpg": size700K,
+      "_ignore/assets/replaced-offline.jpg": size700K,
+      "_ignore/assets/deleted-offline.jpg": size700K,
+      "_ignore/assets/remapped.jpg": size700K,
+    });
+
+    const hydrator = new PlaceholderHydrator(app, {
+      ...DEFAULT_SETTINGS,
+      rules: [sampleRule],
+      maxLocalCacheMB: 1,
+      showErrorNotices: false,
+    });
+
+    for (const file of tfiles.values()) {
+      hydrator.markFileManaged(
+        file.path,
+        {
+          size: file.stat.size,
+          mtime: file.stat.mtime,
+          remoteUrl: `https://example.com/dav/assets/${file.name}`,
+        },
+        100,
+      );
+    }
+
+    // 1. Local rename must invalidate BOTH old and new paths (never migrate managed status).
+    hydrator.onFileRenamed(
+      "_ignore/assets/old-name.jpg",
+      "_ignore/assets/renamed-target.jpg",
+    );
+    expect(
+      hydrator.getManagedEntries().has("_ignore/assets/renamed-target.jpg"),
+    ).toBe(false);
+
+    // 2. External modification in place drops managed record immediately.
+    const edited = tfiles.get("_ignore/assets/edited.jpg")!;
+    edited.stat.mtime += 500;
+    hydrator.onFileModified(edited);
+    expect(hydrator.getManagedEntries().has(edited.path)).toBe(false);
+
+    // 3. Offline deletion and same-path replacement are pruned by startup reconcileManagedCache().
+    tfiles.delete("_ignore/assets/deleted-offline.jpg");
+    const replaced = tfiles.get("_ignore/assets/replaced-offline.jpg")!;
+    replaced.stat.size = size700K + 123;
+    replaced.stat.mtime += 999;
+
+    const pruned = hydrator.reconcileManagedCache();
+    expect(pruned).toBe(2);
+    expect(
+      hydrator.getManagedEntries().has("_ignore/assets/deleted-offline.jpg"),
+    ).toBe(false);
+    expect(hydrator.getManagedEntries().has(replaced.path)).toBe(false);
+    expect(hydrator.getManagedEntries().has("_ignore/assets/remapped.jpg")).toBe(
+      true,
+    );
+
+    // 4. Changing the rule's remoteBaseUrl invalidates old managed entries on reconcile/eviction.
+    hydrator.updateSettings({
+      ...DEFAULT_SETTINGS,
+      rules: [
+        {
+          ...sampleRule,
+          remoteBaseUrl: "https://other-server.example.com/dav/assets",
+        },
+      ],
+      maxLocalCacheMB: 1,
+      showErrorNotices: false,
+    });
+    const evictAfterRemap = await hydrator.enforceCacheLimit();
+    expect(evictAfterRemap.dehydratedFiles).toBe(0);
+    expect(tfiles.get("_ignore/assets/remapped.jpg")!.stat.size).toBe(size700K);
+    expect(hydrator.getManagedEntries().size).toBe(0);
 
     await hydrator.destroy();
   });

@@ -66,6 +66,13 @@ export function computeBatchListThreshold(existingLocalFilesInDir: number): numb
   );
 }
 
+export interface UploadedFileMetadata {
+  path: string;
+  size: number;
+  mtime: number;
+  remoteUrl: string;
+}
+
 export interface AttachmentUploaderOptions {
   requestFn?: RequestUrlFn;
   secrets?: SecretResolver;
@@ -77,6 +84,7 @@ export interface AttachmentUploaderOptions {
   log?: (msg: string, ...args: unknown[]) => void;
   onQueueChange?: (stats: UploadStats) => void;
   onFileRenamed?: (oldPath: string, newPath: string) => void;
+  onFileUploaded?: (info: UploadedFileMetadata) => void;
 }
 
 export function isRuleAutoUploadEnabled(rule: FolderRule): boolean {
@@ -96,6 +104,7 @@ export class AttachmentUploader {
   private readonly logFn: (msg: string, ...args: unknown[]) => void;
   private readonly onQueueChange?: (stats: UploadStats) => void;
   private readonly onFileRenamedCb?: (oldPath: string, newPath: string) => void;
+  private readonly onFileUploadedCb?: (info: UploadedFileMetadata) => void;
 
   private readonly activeUploads = new Map<string, Promise<UploadOutcome>>();
   private readonly settleTimers = new Map<
@@ -139,6 +148,7 @@ export class AttachmentUploader {
     this.logFn = options.log ?? (() => {});
     this.onQueueChange = options.onQueueChange;
     this.onFileRenamedCb = options.onFileRenamed;
+    this.onFileUploadedCb = options.onFileUploaded;
   }
 
   getSuppressor(): InternalWriteSuppressor {
@@ -872,6 +882,12 @@ export class AttachmentUploader {
         if (remoteStat.exists) {
           if (isCrashRecoveryMatch(record, currentFile.stat.size, remoteStat)) {
             this.queueStore.delete(currentPath);
+            this.onFileUploadedCb?.({
+              path: currentPath,
+              size: currentFile.stat.size,
+              mtime: currentFile.stat.mtime,
+              remoteUrl: resolved.remoteUrl,
+            });
             this.logFn(
               "Crash recovery: remote object already matches uploaded size, clearing pending mark:",
               currentPath,
@@ -1036,6 +1052,26 @@ export class AttachmentUploader {
       // Snapshot matches both local file and queue record; safe to clear pending mark.
       if (latestRecord) {
         this.queueStore.delete(currentPath);
+      }
+      if (
+        latestFile !== null &&
+        latestFile.stat.size > 0 &&
+        latestFile.stat.size === bytes.byteLength &&
+        latestFile.stat.mtime === snapshotMtime
+      ) {
+        const finalResolved = resolveRemoteTarget(
+          currentPath,
+          this.settings.rules,
+          this.secrets,
+        );
+        if (finalResolved) {
+          this.onFileUploadedCb?.({
+            path: currentPath,
+            size: latestFile.stat.size,
+            mtime: latestFile.stat.mtime,
+            remoteUrl: finalResolved.remoteUrl,
+          });
+        }
       }
       this.logFn(
         `Uploaded ${currentPath} (${bytes.byteLength} bytes${renamedFrom ? `, renamed from ${renamedFrom}` : ""})`,

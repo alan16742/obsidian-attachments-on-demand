@@ -18,6 +18,7 @@ import {
   createMemoryTable,
   LruAccessStore,
   UploadQueueStore,
+  type LruManagedEntry,
 } from "../src/storage";
 import type { PendingUploadRecord } from "../src/upload/types";
 import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
@@ -704,15 +705,35 @@ describe("Protection & persistent LRU integration", () => {
 
     // 2. Restore cached files and test LRU cap = 800 bytes:
     // pending-upload (900 B) is excluded from usage accounting, so cached-old (400) + cached-new (400) = 800 <= 800 -> zero evictions!
-    env.setFile("_ignore/assets/cached-old.png", makeBytes(400, 2));
-    env.setFile("_ignore/assets/cached-new.png", makeBytes(400, 3));
+    const cachedOld = env.setFile("_ignore/assets/cached-old.png", makeBytes(400, 2));
+    const cachedNew = env.setFile("_ignore/assets/cached-new.png", makeBytes(400, 3));
+    const managedMap = new Map<string, LruManagedEntry>([
+      [
+        cachedOld.path,
+        {
+          accessedAt: 100,
+          size: cachedOld.stat.size,
+          mtime: cachedOld.stat.mtime,
+          remoteUrl: "https://dav.example.com/root/cached-old.png",
+        },
+      ],
+      [
+        cachedNew.path,
+        {
+          accessedAt: 200,
+          size: cachedNew.stat.size,
+          mtime: cachedNew.stat.mtime,
+          remoteUrl: "https://dav.example.com/root/cached-new.png",
+        },
+      ],
+    ]);
 
     const noEvict = await enforceLocalCacheLimit(
       env.vault,
       [webDavRule],
       DEFAULT_SETTINGS.extensions,
       800,
-      new Map(),
+      managedMap,
       (p) => pending.has(p),
       undefined,
       undefined,
@@ -726,10 +747,7 @@ describe("Protection & persistent LRU integration", () => {
       [webDavRule],
       DEFAULT_SETTINGS.extensions,
       500,
-      new Map([
-        ["_ignore/assets/cached-old.png", 100],
-        ["_ignore/assets/cached-new.png", 200],
-      ]),
+      managedMap,
       (p) => pending.has(p),
       undefined,
       undefined,
@@ -747,13 +765,15 @@ describe("Protection & persistent LRU integration", () => {
       "_ignore/assets/new-mtime-rare.png": makeBytes(600 * 1024, 2),
     });
     // old-mtime-frequent has MUCH older mtime than new-mtime-rare.
-    env.tfiles.get("_ignore/assets/old-mtime-frequent.png")!.stat.mtime = 100;
-    env.tfiles.get("_ignore/assets/new-mtime-rare.png")!.stat.mtime = 999_999;
+    const oldFreq = env.tfiles.get("_ignore/assets/old-mtime-frequent.png")!;
+    const newRare = env.tfiles.get("_ignore/assets/new-mtime-rare.png")!;
+    oldFreq.stat.mtime = 100;
+    newRare.stat.mtime = 999_999;
 
-    const lruTable = createMemoryTable<number>();
+    const lruTable = createMemoryTable<LruManagedEntry>();
     const rules: FolderRule[] = [webDavRule];
 
-    // Session 1: user opens old-mtime-frequent recently, then Obsidian closes.
+    // Session 1: both files are managed; user opens old-mtime-frequent more recently, then Obsidian closes.
     const lruStore1 = new LruAccessStore(lruTable, { debounceMs: 5000 });
     await lruStore1.load();
     const hydrator1 = new PlaceholderHydrator(
@@ -763,9 +783,25 @@ describe("Protection & persistent LRU integration", () => {
       undefined,
       { lruStore: lruStore1 },
     );
-    hydrator1.onFileOpened(
-      env.tfiles.get("_ignore/assets/old-mtime-frequent.png")!,
+    hydrator1.markFileManaged(
+      oldFreq.path,
+      {
+        size: oldFreq.stat.size,
+        mtime: oldFreq.stat.mtime,
+        remoteUrl: "https://dav.example.com/root/old-mtime-frequent.png",
+      },
+      100,
     );
+    hydrator1.markFileManaged(
+      newRare.path,
+      {
+        size: newRare.stat.size,
+        mtime: newRare.stat.mtime,
+        remoteUrl: "https://dav.example.com/root/new-mtime-rare.png",
+      },
+      200,
+    );
+    hydrator1.onFileOpened(oldFreq);
     await hydrator1.destroy(); // flushes dirty LRU keys to IndexedDB table
 
     // Session 2 (after restart): new PlaceholderHydrator loads persisted LRU timestamps.
@@ -781,7 +817,7 @@ describe("Protection & persistent LRU integration", () => {
 
     const res = await hydrator2.enforceCacheLimit();
     expect(res.dehydratedFiles).toBe(1);
-    // True LRU: evicted new-mtime-rare (never accessed), KEPT old-mtime-frequent (accessed in previous session)!
+    // True LRU: evicted new-mtime-rare (older access), KEPT old-mtime-frequent (accessed in previous session)!
     expect(
       env.storage.get("_ignore/assets/old-mtime-frequent.png")?.byteLength,
     ).toBe(600 * 1024);
@@ -1267,5 +1303,153 @@ describe("Protection & persistent LRU integration", () => {
       "vault/huge/3.jpg",
     ]);
     expect(putCountB).toBe(3);
+  });
+
+  it("marks uploaded and crash-recovered files as managed so cache eviction can reclaim them, while skipping mid-flight modified versions until re-upload completes", async () => {
+    const size600K = 600 * 1024;
+    const env = createMockEnv({
+      "_ignore/assets/uploaded-1.png": makeBytes(size600K, 1),
+      "_ignore/assets/uploaded-2.png": makeBytes(size600K, 2),
+      "_ignore/assets/crash-recovered.png": makeBytes(size600K, 3),
+      "_ignore/assets/offline-local.png": makeBytes(size600K, 4),
+    });
+
+    const lruTable = createMemoryTable<LruManagedEntry>();
+    const lruStore = new LruAccessStore(lruTable, { debounceMs: 0 });
+    const hydrator = new PlaceholderHydrator(
+      env.app,
+      { ...DEFAULT_SETTINGS, rules: [webDavRule], maxLocalCacheMB: 1 },
+      undefined,
+      undefined,
+      { lruStore },
+    );
+
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+    const crashFile = env.tfiles.get("_ignore/assets/crash-recovered.png")!;
+    queueStore.upsert({
+      path: crashFile.path,
+      ruleId: webDavRule.id,
+      createdAt: 100,
+      size: crashFile.stat.size,
+      mtime: crashFile.stat.mtime,
+      inFlight: true,
+      attempts: 0,
+      lastError: null,
+    });
+
+    const uploadedEvents: string[] = [];
+    let holdSecondPut = true;
+    let markSecondPutStarted!: () => void;
+    const secondPutStarted = new Promise<void>((r) => {
+      markSecondPutStarted = r;
+    });
+    let releaseSecondPut!: () => void;
+    const secondPutGate = new Promise<void>((r) => {
+      releaseSecondPut = r;
+    });
+
+    const uploader = new AttachmentUploader(
+      env.app,
+      { ...DEFAULT_SETTINGS, overwriteExisting: false, rules: [webDavRule] },
+      queueStore,
+      {
+        settleDelayMs: 0,
+        retryDelayBaseMs: 0,
+        onFileUploaded: (info) => {
+          uploadedEvents.push(`${info.path}:${info.size}`);
+          hydrator.markFileManaged(info.path, {
+            size: info.size,
+            mtime: info.mtime,
+            remoteUrl: info.remoteUrl,
+          });
+        },
+        requestFn: async (req) => {
+          if (req.method === "PROPFIND") {
+            if (req.url.endsWith("/crash-recovered.png")) {
+              return {
+                status: 207,
+                headers: {},
+                text: `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/root/crash-recovered.png</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>${size600K}</D:getcontentlength></D:prop></D:propstat></D:response></D:multistatus>`,
+                json: null,
+                arrayBuffer: new ArrayBuffer(0),
+              };
+            }
+            return {
+              status: 404,
+              headers: {},
+              text: "",
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
+          }
+          if (req.method === "PUT") {
+            if (req.url.endsWith("/uploaded-2.png") && holdSecondPut) {
+              holdSecondPut = false;
+              markSecondPutStarted();
+              await secondPutGate;
+            }
+            return {
+              status: 201,
+              headers: {},
+              text: "",
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
+          }
+          return {
+            status: 500,
+            headers: {},
+            text: "",
+            json: null,
+            arrayBuffer: new ArrayBuffer(0),
+          };
+        },
+      },
+    );
+
+    // 1. Crash recovery marks crash-recovered.png as managed.
+    await uploader.retryAllPending();
+    expect(hydrator.getManagedEntries().has(crashFile.path)).toBe(true);
+
+    // 2. Normal upload marks uploaded-1.png as managed.
+    uploader.onFileCreated(env.tfiles.get("_ignore/assets/uploaded-1.png")!);
+    await waitUntil(() => !uploader.isPathPending("_ignore/assets/uploaded-1.png"));
+    expect(
+      hydrator.getManagedEntries().has("_ignore/assets/uploaded-1.png"),
+    ).toBe(true);
+
+    // 3. Mid-flight modified file must NOT be marked managed on the stale first PUT,
+    //    and MUST be marked managed only after the second PUT of the newer version succeeds.
+    uploader.onFileCreated(env.tfiles.get("_ignore/assets/uploaded-2.png")!);
+    await secondPutStarted;
+    const newSize = size600K + 50;
+    env.setFile("_ignore/assets/uploaded-2.png", makeBytes(newSize, 9));
+    uploader.onFileModified(env.tfiles.get("_ignore/assets/uploaded-2.png")!);
+    releaseSecondPut();
+    await waitUntil(() => !uploader.isPathPending("_ignore/assets/uploaded-2.png"));
+
+    expect(uploadedEvents).toEqual([
+      `_ignore/assets/crash-recovered.png:${size600K}`,
+      `_ignore/assets/uploaded-1.png:${size600K}`,
+      `_ignore/assets/uploaded-2.png:${newSize}`,
+    ]);
+    expect(
+      hydrator.getManagedEntries().get("_ignore/assets/uploaded-2.png")?.size,
+    ).toBe(newSize);
+
+    // 4. Cache cap (1 MiB) can now evict older uploaded/crash-recovered files down to <= 1 MiB,
+    //    while offline-local.png stays untouched!
+    const trim = await hydrator.enforceCacheLimit();
+    expect(trim.dehydratedFiles).toBe(2);
+    expect(env.storage.get("_ignore/assets/offline-local.png")?.byteLength).toBe(
+      size600K,
+    );
+    expect(env.storage.get("_ignore/assets/uploaded-2.png")?.byteLength).toBe(
+      newSize,
+    );
+
+    await hydrator.destroy();
   });
 });

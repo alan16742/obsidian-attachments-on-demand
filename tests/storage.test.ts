@@ -5,9 +5,11 @@ import {
   createMemoryTable,
   getObsidianAppId,
   getObsidianDbName,
+  isLruManagedMatch,
   LruAccessStore,
   UploadQueueStore,
   type KeyValueTable,
+  type LruManagedEntry,
   type TableBatchOps,
 } from "../src/storage";
 import type { PendingUploadRecord } from "../src/upload/types";
@@ -30,15 +32,20 @@ describe("getObsidianAppId / getObsidianDbName", () => {
 });
 
 describe("LruAccessStore", () => {
-  it("flushes only dirty delta keys per transaction (O(delta), not O(N)) and restores across restarts", async () => {
-    const initial: Record<string, number> = {};
+  it("flushes only dirty delta keys per transaction (O(delta), not O(N)), ignores unmanaged touches, and restores across restarts", async () => {
+    const initial: Record<string, LruManagedEntry> = {};
     for (let i = 0; i < 100; i++) {
-      initial[`_ignore/assets/existing-${i}.png`] = 1000 + i;
+      initial[`_ignore/assets/existing-${i}.png`] = {
+        accessedAt: 1000 + i,
+        size: 100 + i,
+        mtime: 2000 + i,
+        remoteUrl: `https://example.com/dav/assets/existing-${i}.png`,
+      };
     }
 
-    const base = createMemoryTable<number>(initial);
-    const batches: Array<TableBatchOps<number>> = [];
-    const tracked: KeyValueTable<number> = {
+    const base = createMemoryTable<LruManagedEntry>(initial);
+    const batches: Array<TableBatchOps<LruManagedEntry>> = [];
+    const tracked: KeyValueTable<LruManagedEntry> = {
       getAll: () => base.getAll(),
       applyBatch: async (ops) => {
         batches.push(ops);
@@ -50,9 +57,29 @@ describe("LruAccessStore", () => {
     await store1.load();
     expect(store1.size()).toBe(100);
 
-    store1.touch("_ignore/assets/a.png", 5000);
-    store1.touch("_ignore/assets/b.png", 6000);
-    store1.touch("_ignore/assets/a.png", 7000);
+    // Touching an unmanaged path must be a no-op and never create a record.
+    expect(store1.touch("_ignore/assets/local-only.png", 4000)).toBe(false);
+    expect(store1.get("_ignore/assets/local-only.png")).toBeUndefined();
+
+    store1.markManaged(
+      "_ignore/assets/a.png",
+      {
+        size: 512,
+        mtime: 100,
+        remoteUrl: "https://example.com/dav/assets/a.png",
+      },
+      5000,
+    );
+    store1.markManaged(
+      "_ignore/assets/b.png",
+      {
+        size: 1024,
+        mtime: 200,
+        remoteUrl: "https://example.com/dav/assets/b.png",
+      },
+      6000,
+    );
+    expect(store1.touch("_ignore/assets/a.png", 7000)).toBe(true);
 
     // Hot-path touches are debounced rather than hitting storage every call.
     expect(batches).toHaveLength(0);
@@ -61,8 +88,24 @@ describe("LruAccessStore", () => {
     await store1.destroy();
     expect(batches).toHaveLength(1);
     expect(batches[0].puts?.sort(([a], [b]) => a.localeCompare(b))).toEqual([
-      ["_ignore/assets/a.png", 7000],
-      ["_ignore/assets/b.png", 6000],
+      [
+        "_ignore/assets/a.png",
+        {
+          accessedAt: 7000,
+          size: 512,
+          mtime: 100,
+          remoteUrl: "https://example.com/dav/assets/a.png",
+        },
+      ],
+      [
+        "_ignore/assets/b.png",
+        {
+          accessedAt: 6000,
+          size: 1024,
+          mtime: 200,
+          remoteUrl: "https://example.com/dav/assets/b.png",
+        },
+      ],
     ]);
     expect(batches[0].deletes).toBeUndefined();
 
@@ -70,37 +113,95 @@ describe("LruAccessStore", () => {
     const store2 = new LruAccessStore(tracked, { debounceMs: 0 });
     await store2.load();
     expect(store2.size()).toBe(102);
-    expect(store2.get("_ignore/assets/a.png")).toBe(7000);
-    expect(store2.get("_ignore/assets/b.png")).toBe(6000);
-
-    // Rename writes only 1 delete + 1 put.
-    store2.rename("_ignore/assets/b.png", "_ignore/assets/b-renamed.png");
-    await store2.flush();
-    expect(store2.get("_ignore/assets/b.png")).toBeUndefined();
-    expect(store2.get("_ignore/assets/b-renamed.png")).toBe(6000);
-    expect(batches[1]).toEqual({
-      puts: [["_ignore/assets/b-renamed.png", 6000]],
-      deletes: ["_ignore/assets/b.png"],
+    expect(store2.get("_ignore/assets/a.png")).toEqual({
+      accessedAt: 7000,
+      size: 512,
+      mtime: 100,
+      remoteUrl: "https://example.com/dav/assets/a.png",
     });
+    expect(store2.get("_ignore/assets/b.png")?.accessedAt).toBe(6000);
 
     // Prune emits only the deleted keys.
-    const pruned = store2.prune(new Set(["_ignore/assets/b-renamed.png"]));
+    const pruned = store2.prune((path) => path === "_ignore/assets/b.png");
     await store2.flush();
     expect(pruned).toBe(101);
     expect(store2.size()).toBe(1);
-    expect(batches[2].puts).toBeUndefined();
-    expect(batches[2].deletes?.length).toBe(101);
+    expect(batches[1].puts).toBeUndefined();
+    expect(batches[1].deletes?.length).toBe(101);
+  });
+
+  it("drops invalid/legacy entries on load and matches fingerprints strictly on size, rounded mtime, and remoteUrl", async () => {
+    const rawTable = createMemoryTable<unknown>({
+      "_ignore/assets/legacy.png": 12345,
+      "_ignore/assets/valid.png": {
+        accessedAt: 5000,
+        size: 256,
+        mtime: 1700000000123.2,
+        remoteUrl: "https://example.com/dav/assets/valid.png",
+      },
+    }) as KeyValueTable<LruManagedEntry>;
+
+    const store = new LruAccessStore(rawTable, { debounceMs: 0 });
+    await store.load();
+    await store.flush();
+
+    expect(store.size()).toBe(1);
+    expect(store.get("_ignore/assets/legacy.png")).toBeUndefined();
+    const entry = store.get("_ignore/assets/valid.png");
+    expect(
+      isLruManagedMatch(
+        entry,
+        { size: 256, mtime: 1700000000123 },
+        "https://example.com/dav/assets/valid.png",
+      ),
+    ).toBe(true);
+    expect(
+      isLruManagedMatch(
+        entry,
+        { size: 257, mtime: 1700000000123 },
+        "https://example.com/dav/assets/valid.png",
+      ),
+    ).toBe(false);
+    expect(
+      isLruManagedMatch(
+        entry,
+        { size: 256, mtime: 1700000000124 },
+        "https://example.com/dav/assets/valid.png",
+      ),
+    ).toBe(false);
+    expect(
+      isLruManagedMatch(
+        entry,
+        { size: 256, mtime: 1700000000123 },
+        "https://other.example.com/dav/assets/valid.png",
+      ),
+    ).toBe(false);
+
+    // Invalid legacy key was cleaned from backing table.
+    const persisted = await rawTable.getAll();
+    expect(persisted.map(([k]) => k)).toEqual(["_ignore/assets/valid.png"]);
   });
 
   it("logs and absorbs persistence errors without throwing (best-effort cache)", async () => {
     const lruLogs: string[] = [];
-    const lru = new LruAccessStore(createFailingTable<number>("IDB quota"), {
-      debounceMs: 0,
-      log: (m, ...a) => lruLogs.push([m, ...a].join(" ")),
-    });
-    lru.touch("_ignore/assets/a.png", 1234);
+    const lru = new LruAccessStore(
+      createFailingTable<LruManagedEntry>("IDB quota"),
+      {
+        debounceMs: 0,
+        log: (m, ...a) => lruLogs.push([m, ...a].join(" ")),
+      },
+    );
+    lru.markManaged(
+      "_ignore/assets/a.png",
+      {
+        size: 128,
+        mtime: 1000,
+        remoteUrl: "https://example.com/dav/assets/a.png",
+      },
+      1234,
+    );
     await lru.flush();
-    expect(lru.get("_ignore/assets/a.png")).toBe(1234);
+    expect(lru.get("_ignore/assets/a.png")?.accessedAt).toBe(1234);
     expect(lruLogs.some((m) => m.includes("IDB quota"))).toBe(true);
   });
 });

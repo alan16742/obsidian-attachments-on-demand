@@ -21,7 +21,7 @@ Configure one or more **Folder Mapping Rules** linking a vault folder (e.g. `_ig
   - Files waiting to be uploaded are always protected.
 - **Auto-upload**: When enabled on a rule (default), newly added or moved non-empty attachments upload automatically and stay cached locally after upload. Pending uploads survive restarts and are protected from cleanup, dehydration, and cache eviction.
   - On remote name collisions, the default mode renames the local file with a millisecond timestamp (`name_YYYYMMDDHHmmssSSS.ext`), updates note links automatically, restores a 0-byte placeholder at the original path for the existing remote file, and uploads the renamed file. Enable **Overwrite existing remote files** to overwrite instead.
-- **Space reclamation**: Dehydrate a single rule, run **Dehydrate all folders**, or set **Max local cache size (MiB)** to automatically truncate least-recently-used local files back to 0-byte placeholders.
+- **Space reclamation**: Dehydrate a single rule, run **Dehydrate all folders**, or set **Max local cache size (MiB)** to automatically truncate least-recently-used managed cache files (files downloaded or uploaded by the plugin whose local copy has not been modified) back to 0-byte placeholders. Unmanaged local-only files are excluded from automatic cache eviction.
 
 ## Commands
 

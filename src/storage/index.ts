@@ -12,8 +12,11 @@ export {
   type TableBatchOps,
 } from "./indexed-db";
 export {
+  isLruManagedMatch,
   LruAccessStore,
   type LruAccessStoreOptions,
+  type LruManagedEntry,
+  type ManagedFileFingerprint,
 } from "./lru-store";
 export {
   UploadQueueStore,

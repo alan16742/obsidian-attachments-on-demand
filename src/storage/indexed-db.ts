@@ -1,5 +1,6 @@
 import type { App } from "obsidian";
 import type { PendingUploadRecord } from "../upload/types";
+import type { LruManagedEntry } from "./lru-store";
 
 export const UPLOAD_QUEUE_STORE_NAME = "upload_queue";
 export const LRU_ACCESS_STORE_NAME = "lru_access";
@@ -25,7 +26,7 @@ export interface KeyValueTable<T> {
 
 export interface LocalDatabase {
   readonly uploadQueueTable: KeyValueTable<PendingUploadRecord>;
-  readonly lruTable: KeyValueTable<number>;
+  readonly lruTable: KeyValueTable<LruManagedEntry>;
   close(): void;
 }
 
@@ -236,7 +237,7 @@ export async function openObsidianLocalDb(
   if (typeof globalThis.indexedDB === "undefined") {
     return {
       uploadQueueTable: createMemoryTable<PendingUploadRecord>(),
-      lruTable: createMemoryTable<number>(),
+      lruTable: createMemoryTable<LruManagedEntry>(),
       close: () => {},
     };
   }
@@ -249,7 +250,10 @@ export async function openObsidianLocalDb(
         db,
         UPLOAD_QUEUE_STORE_NAME,
       ),
-      lruTable: createIndexedDbTable<number>(db, LRU_ACCESS_STORE_NAME),
+      lruTable: createIndexedDbTable<LruManagedEntry>(
+        db,
+        LRU_ACCESS_STORE_NAME,
+      ),
       close: () => {
         try {
           db.close();
@@ -265,7 +269,7 @@ export async function openObsidianLocalDb(
       uploadQueueTable: createFailingTable<PendingUploadRecord>(
         `IndexedDB unavailable: ${error.message}`,
       ),
-      lruTable: createMemoryTable<number>(),
+      lruTable: createMemoryTable<LruManagedEntry>(),
       close: () => {},
     };
   }

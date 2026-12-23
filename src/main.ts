@@ -111,6 +111,12 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         onQueueChange: () => this.updateStatusBar(),
         onFileRenamed: (oldPath, newPath) =>
           this.hydrator.onFileRenamed(oldPath, newPath),
+        onFileUploaded: (info) =>
+          this.hydrator.markFileManaged(info.path, {
+            size: info.size,
+            mtime: info.mtime,
+            remoteUrl: info.remoteUrl,
+          }),
       },
     );
 
@@ -248,6 +254,10 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     this.app.workspace.onLayoutReady(() => {
       if (this.unloading) return;
 
+      // Reconcile persisted managed-cache records against the indexed vault
+      // so files deleted, dehydrated, or overwritten offline drop stale marks.
+      this.hydrator.reconcileManagedCache();
+
       // Register create/modify listeners ONLY after layout ready so initial vault indexing never triggers uploads.
       this.registerEvent(
         this.app.vault.on("create", (file) => {
@@ -256,6 +266,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       );
       this.registerEvent(
         this.app.vault.on("modify", (file) => {
+          this.hydrator.onFileModified(file);
           this.uploader.onFileModified(file);
         }),
       );

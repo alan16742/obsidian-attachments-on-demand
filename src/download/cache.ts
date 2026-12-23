@@ -6,6 +6,7 @@ import {
   resolveRemoteTarget,
 } from "../rules";
 import type { SecretResolver } from "../secrets";
+import { isLruManagedMatch, type LruManagedEntry } from "../storage";
 import type { DehydrateSummary, FolderRule } from "../types";
 import type { InternalWriteSuppressor } from "../write-suppressor";
 
@@ -121,12 +122,27 @@ export function getCacheUsage(
   extensions: string[],
   secrets?: SecretResolver,
   isExcluded?: (path: string) => boolean,
+  managedEntries?: ReadonlyMap<string, LruManagedEntry>,
 ): CacheUsageStats {
-  const files = getHydratedFilesForRules(vault, rules, extensions, secrets);
+  const hasValidRule = rules.some(
+    (r) => r.enabled && isRuleConfigured(r, secrets),
+  );
+  if (!hasValidRule) return { hydratedFiles: 0, totalBytes: 0 };
+
   let hydratedFiles = 0;
   let totalBytes = 0;
-  for (const f of files) {
+  for (const f of vault.getFiles()) {
+    if (f.stat.size <= 0) continue;
+    if (!isExtensionAllowed(f.path, extensions)) continue;
     if (isExcluded?.(f.path)) continue;
+    const target = resolveRemoteTarget(f.path, rules, secrets);
+    if (!target) continue;
+    if (
+      managedEntries &&
+      !isLruManagedMatch(managedEntries.get(f.path), f.stat, target.remoteUrl)
+    ) {
+      continue;
+    }
     hydratedFiles++;
     totalBytes += f.stat.size;
   }
@@ -143,16 +159,19 @@ export interface EnforceCacheLimitOptions {
 }
 
 /**
- * Enforces the global local cache cap by dehydrating least-recently-used files
- * back to 0-byte placeholders until total hydrated size is within maxBytes.
- * Never evicts paths in protectedPaths (e.g. just-hydrated, currently hydrating, or pending upload files).
+ * Enforces the global local cache cap by dehydrating least-recently-used managed
+ * cache files back to 0-byte placeholders until total managed cache size is within
+ * maxBytes. Unmanaged local-only files and locally modified files whose fingerprint
+ * no longer matches `managedEntries` are excluded from both byte accounting and
+ * eviction. Never evicts paths in protectedPaths (e.g. just-hydrated, currently
+ * hydrating, or pending upload files).
  */
 export async function enforceLocalCacheLimit(
   vault: Vault,
   rules: FolderRule[],
   extensions: string[],
   maxBytes: number,
-  lastAccessedAt: ReadonlyMap<string, number>,
+  managedEntries: ReadonlyMap<string, LruManagedEntry>,
   protectedPaths: ReadonlySet<string> | ((path: string) => boolean),
   log?: (msg: string, ...args: unknown[]) => void,
   secrets?: SecretResolver,
@@ -162,44 +181,64 @@ export async function enforceLocalCacheLimit(
     return { dehydratedFiles: 0, reclaimedBytes: 0 };
   }
 
+  const hasValidRule = rules.some(
+    (r) => r.enabled && isRuleConfigured(r, secrets),
+  );
+  if (!hasValidRule) {
+    return { dehydratedFiles: 0, reclaimedBytes: 0 };
+  }
+
   const isProtected =
     typeof protectedPaths === "function"
       ? protectedPaths
       : (path: string) => protectedPaths.has(path);
 
-  const hydratedFiles = getHydratedFilesForRules(
-    vault,
-    rules,
-    extensions,
-    secrets,
-  ).filter((f) => !options.isExcludedFromUsage?.(f.path));
+  const managedFiles: Array<{
+    file: TFile;
+    remoteUrl: string;
+    entry: LruManagedEntry;
+  }> = [];
+
+  for (const file of vault.getFiles()) {
+    if (file.stat.size <= 0) continue;
+    if (!isExtensionAllowed(file.path, extensions)) continue;
+    if (options.isExcludedFromUsage?.(file.path)) continue;
+    const target = resolveRemoteTarget(file.path, rules, secrets);
+    if (!target) continue;
+    const entry = managedEntries.get(file.path);
+    if (!isLruManagedMatch(entry, file.stat, target.remoteUrl)) continue;
+    managedFiles.push({ file, remoteUrl: target.remoteUrl, entry: entry! });
+  }
 
   let totalBytes = 0;
-  for (const f of hydratedFiles) {
-    totalBytes += f.stat.size;
+  for (const item of managedFiles) {
+    totalBytes += item.file.stat.size;
   }
 
   if (totalBytes <= maxBytes) {
     return { dehydratedFiles: 0, reclaimedBytes: 0 };
   }
 
-  const candidates = hydratedFiles
-    .filter((f) => !isProtected(f.path))
+  const candidates = managedFiles
+    .filter((item) => !isProtected(item.file.path))
     .sort((a, b) => {
-      const aTime = lastAccessedAt.get(a.path) ?? a.stat.mtime;
-      const bTime = lastAccessedAt.get(b.path) ?? b.stat.mtime;
-      if (aTime !== bTime) return aTime - bTime;
-      return a.path.localeCompare(b.path);
+      if (a.entry.accessedAt !== b.entry.accessedAt) {
+        return a.entry.accessedAt - b.entry.accessedAt;
+      }
+      return a.file.path.localeCompare(b.file.path);
     });
 
   let dehydratedFiles = 0;
   let reclaimedBytes = 0;
 
-  for (const file of candidates) {
+  for (const { file, remoteUrl } of candidates) {
     if (totalBytes <= maxBytes) break;
     if (isProtected(file.path)) continue;
     if (options.isExcludedFromUsage?.(file.path)) continue;
     if (file.stat.size <= 0) continue;
+    if (!isLruManagedMatch(managedEntries.get(file.path), file.stat, remoteUrl)) {
+      continue;
+    }
 
     try {
       const freed = options.suppressor

@@ -10,4 +10,5 @@ export {
   AttachmentUploader,
   isRuleAutoUploadEnabled,
   type AttachmentUploaderOptions,
+  type UploadedFileMetadata,
 } from "./uploader";

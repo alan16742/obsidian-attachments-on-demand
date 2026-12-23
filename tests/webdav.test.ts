@@ -13,6 +13,7 @@ import {
   webDavProvider,
 } from "../src/providers/webdav";
 import { createMapSecretResolver } from "../src/secrets";
+import type { LruManagedEntry } from "../src/storage";
 import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
 
 const sampleSecrets = createMapSecretResolver({
@@ -240,9 +241,11 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     const f2 = new TFile("_ignore/b/mid.jpg", 4000, 2000);
     const f3 = new TFile("_ignore/a/touched.jpg", 4000, 500); // older mtime, but recently accessed!
     const f4 = new TFile("_ignore/b/just-hydrated.jpg", 5000, 3000); // protected
+    const fLocalOnly = new TFile("_ignore/a/offline-added.jpg", 20000, 50); // unmanaged local-only!
+    const fModified = new TFile("_ignore/b/edited-locally.jpg", 4500, 9999); // mtime/size drifted from managed!
     const fDisabled = new TFile("_ignore/c/untouched.jpg", 9000, 100);
 
-    const allFiles = [f1, f2, f3, f4, fDisabled];
+    const allFiles = [f1, f2, f3, f4, fLocalOnly, fModified, fDisabled];
     const vault = {
       getFiles: () => allFiles,
       async modifyBinary(file: TFile, buf: ArrayBuffer) {
@@ -253,8 +256,58 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     const rules = [ruleA, ruleB, ruleDisabled];
     const exts = ["jpg"];
 
-    // Disabled rule is excluded from usage
-    expect(getCacheUsage(vault, rules, exts)).toEqual({
+    const managedEntries = new Map<string, LruManagedEntry>([
+      [
+        f1.path,
+        {
+          accessedAt: 1000,
+          size: f1.stat.size,
+          mtime: f1.stat.mtime,
+          remoteUrl: "https://example.com/a/old.jpg",
+        },
+      ],
+      [
+        f2.path,
+        {
+          accessedAt: 2000,
+          size: f2.stat.size,
+          mtime: f2.stat.mtime,
+          remoteUrl: "https://example.com/b/mid.jpg",
+        },
+      ],
+      [
+        f3.path,
+        {
+          accessedAt: 9999,
+          size: f3.stat.size,
+          mtime: f3.stat.mtime,
+          remoteUrl: "https://example.com/a/touched.jpg",
+        },
+      ],
+      [
+        f4.path,
+        {
+          accessedAt: 3000,
+          size: f4.stat.size,
+          mtime: f4.stat.mtime,
+          remoteUrl: "https://example.com/b/just-hydrated.jpg",
+        },
+      ],
+      [
+        fModified.path,
+        {
+          accessedAt: 100,
+          size: 4000, // stale size (local file was edited to 4500)
+          mtime: 100,
+          remoteUrl: "https://example.com/b/edited-locally.jpg",
+        },
+      ],
+    ]);
+
+    // Managed usage excludes disabled rules, unmanaged local-only files, and locally modified files
+    expect(
+      getCacheUsage(vault, rules, exts, undefined, undefined, managedEntries),
+    ).toEqual({
       hydratedFiles: 4,
       totalBytes: 17000,
     });
@@ -265,14 +318,14 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       rules,
       exts,
       0,
-      new Map(),
+      managedEntries,
       new Set(),
     );
     expect(noEvict).toEqual({ dehydratedFiles: 0, reclaimedBytes: 0 });
 
-    // Limit 10,000 bytes: total is 17,000 -> needs to free >= 7,000 bytes (2 x 4,000 = 8,000).
-    // Order by LRU: f1 (1000) -> f2 (2000) -> f3 (lastAccessed=9999); f4 is protected!
-    const lastAccessed = new Map<string, number>([[f3.path, 9999]]);
+    // Limit 10,000 bytes: managed total is 17,000 (20,000-byte local-only & 4,500-byte modified excluded!)
+    // -> needs to free >= 7,000 bytes (2 x 4,000 = 8,000).
+    // Order by LRU: f1 (1000) -> f2 (2000) -> f3 (accessedAt=9999); f4 is protected!
     const protectedSet = new Set<string>([f4.path]);
 
     const evicted = await enforceLocalCacheLimit(
@@ -280,7 +333,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       rules,
       exts,
       10000,
-      lastAccessed,
+      managedEntries,
       protectedSet,
     );
     expect(evicted).toEqual({ dehydratedFiles: 2, reclaimedBytes: 8000 });
@@ -288,6 +341,8 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(f2.stat.size).toBe(0);
     expect(f3.stat.size).toBe(4000); // kept because recently accessed!
     expect(f4.stat.size).toBe(5000); // kept because protected!
+    expect(fLocalOnly.stat.size).toBe(20000); // unmanaged local-only untouched!
+    expect(fModified.stat.size).toBe(4500); // locally modified file untouched!
     expect(fDisabled.stat.size).toBe(9000); // disabled rule untouched
   });
 
@@ -504,12 +559,25 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(logged.length).toBe(1);
   });
 
-  it("enforceLocalCacheLimit re-checks live protection mid-loop and continues after per-file errors", async () => {
+  it("enforceLocalCacheLimit re-checks live protection and fingerprint mid-loop and continues after per-file errors", async () => {
     const f1 = new TFile("_ignore/assets/1-fails.jpg", 4000, 100);
     const f2 = new TFile("_ignore/assets/2-ok.jpg", 4000, 200);
     const f3 = new TFile("_ignore/assets/3-becomes-pending.jpg", 4000, 300);
-    const f4 = new TFile("_ignore/assets/4-evicted.jpg", 4000, 400);
-    const allFiles = [f1, f2, f3, f4];
+    const f4 = new TFile("_ignore/assets/4-modified-midloop.jpg", 4000, 350);
+    const f5 = new TFile("_ignore/assets/5-evicted.jpg", 4000, 400);
+    const allFiles = [f1, f2, f3, f4, f5];
+
+    const managedEntries = new Map<string, LruManagedEntry>(
+      allFiles.map((f) => [
+        f.path,
+        {
+          accessedAt: f.stat.mtime,
+          size: f.stat.size,
+          mtime: f.stat.mtime,
+          remoteUrl: `https://example.com/dav/assets/${f.name}`,
+        },
+      ]),
+    );
 
     const dynamicPending = new Set<string>();
     const logged: string[] = [];
@@ -521,20 +589,21 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
           throw new Error("EBUSY");
         }
         if (file.path === f2.path) {
-          // Simulate f3 entering pending while f2 is being dehydrated
+          // Simulate f3 entering pending and f4 getting edited locally while f2 is dehydrating
           dynamicPending.add(f3.path);
+          f4.stat.mtime = 9999;
         }
         file.stat.size = buf.byteLength;
       },
     } as unknown as Vault;
 
-    // Total = 16000, limit = 8000 -> must free >= 8000 bytes (2 files)
+    // Total = 20000, limit = 12000 -> must free >= 8000 bytes (2 files)
     const summary = await enforceLocalCacheLimit(
       vault,
       [sampleRule],
       ["jpg"],
-      8000,
-      new Map(),
+      12000,
+      managedEntries,
       (p) => dynamicPending.has(p),
       (msg) => logged.push(msg),
     );
@@ -543,7 +612,8 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(f1.stat.size).toBe(4000); // failed, did not abort loop
     expect(f2.stat.size).toBe(0); // dehydrated
     expect(f3.stat.size).toBe(4000); // skipped because became pending mid-loop!
-    expect(f4.stat.size).toBe(0); // dehydrated instead
+    expect(f4.stat.size).toBe(4000); // skipped because locally modified mid-loop!
+    expect(f5.stat.size).toBe(0); // dehydrated instead
     expect(logged.length).toBe(1);
   });
 

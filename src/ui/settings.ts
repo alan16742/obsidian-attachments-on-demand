@@ -327,12 +327,13 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       this.plugin.settings.extensions,
       this.plugin.secrets,
       (p) => this.plugin.uploader.isPathPending(p),
+      this.plugin.hydrator.getManagedEntries(),
     );
 
     new Setting(containerEl)
       .setName("Max local cache size (MiB)")
       .setDesc(
-        `Soft cap across enabled rule folders (0 = unlimited). Excess LRU files are dehydrated back to 0-byte placeholders; a file currently in use may temporarily exceed the cap. Currently using ${formatBytes(usage.totalBytes)} across ${usage.hydratedFiles} file(s).`,
+        `Soft cap across managed cache files in enabled rule folders (0 = unlimited). Excess LRU files are dehydrated back to 0-byte placeholders; unmanaged local-only files and files currently in use are not evicted. Currently using ${formatBytes(usage.totalBytes)} across ${usage.hydratedFiles} file(s).`,
       )
       .addText((text) =>
         text

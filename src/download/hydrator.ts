@@ -1,4 +1,4 @@
-import { Notice, TFile, type App } from "obsidian";
+import { Notice, TFile, type App, type TAbstractFile } from "obsidian";
 import {
   cleanupTempDir,
   downloadAndHydrateFile,
@@ -13,14 +13,20 @@ import {
   type SecretResolver,
 } from "../secrets";
 import { isPdfFile, SentinelRegistry } from "./sentinel";
-import { createMemoryTable, LruAccessStore } from "../storage";
+import {
+  createMemoryTable,
+  isLruManagedMatch,
+  LruAccessStore,
+  type LruManagedEntry,
+  type ManagedFileFingerprint,
+} from "../storage";
 import type {
   AttachmentsOnDemandSettings,
   DehydrateSummary,
   HydrateOutcome,
 } from "../types";
 import type { InternalWriteSuppressor } from "../write-suppressor";
-import { enforceLocalCacheLimit, getHydratedFilesForRules } from "./cache";
+import { enforceLocalCacheLimit } from "./cache";
 
 const RECENT_HYDRATION_GRACE_MS = 10_000;
 
@@ -73,7 +79,8 @@ export class PlaceholderHydrator {
     this.requestFn = requestFn;
     this.secrets = secrets ?? createObsidianSecretResolver(app);
     this.lruStore =
-      options.lruStore ?? new LruAccessStore(createMemoryTable<number>());
+      options.lruStore ??
+      new LruAccessStore(createMemoryTable<LruManagedEntry>());
     this.suppressor = options.suppressor;
     this.isExternalProtected = options.isExternalProtected;
     this.isExcludedFromCacheUsage = options.isExcludedFromCacheUsage;
@@ -115,6 +122,25 @@ export class PlaceholderHydrator {
     return true;
   }
 
+  private touchIfManaged(file: TFile): void {
+    const entry = this.lruStore.get(file.path);
+    if (!entry) return;
+    if (!isExtensionAllowed(file.path, this.settings.extensions)) {
+      this.lruStore.delete(file.path);
+      return;
+    }
+    const target = resolveRemoteTarget(
+      file.path,
+      this.settings.rules,
+      this.secrets,
+    );
+    if (target && isLruManagedMatch(entry, file.stat, target.remoteUrl)) {
+      this.lruStore.touch(file.path, Date.now());
+    } else {
+      this.lruStore.delete(file.path);
+    }
+  }
+
   /**
    * Intercepts app.vault.getResourcePath(file). Must remain synchronous.
    */
@@ -123,10 +149,8 @@ export class PlaceholderHydrator {
     original: (file: TFile) => string,
   ): string {
     if (file.stat.size > 0) {
-      // Track LRU access time for hydrated rule files so cache eviction keeps active files.
-      if (resolveRemoteTarget(file.path, this.settings.rules, this.secrets)) {
-        this.lruStore.touch(file.path, Date.now());
-      }
+      // Refresh LRU time only for already-managed cache files whose fingerprint still matches.
+      this.touchIfManaged(file);
       return original(file);
     }
 
@@ -134,7 +158,6 @@ export class PlaceholderHydrator {
       return original(file);
     }
 
-    this.lruStore.touch(file.path, Date.now());
     const sentinel = this.sentinels.getOrCreateLoadingSentinel(file.path);
     if (!this.pending.has(file.path)) {
       const task = this.hydrate(file, sentinel, original).finally(() => {
@@ -189,11 +212,61 @@ export class PlaceholderHydrator {
     };
   }
 
+  getManagedEntries(): ReadonlyMap<string, LruManagedEntry> {
+    return this.lruStore.asReadonlyMap();
+  }
+
+  markFileManaged(
+    path: string,
+    meta: ManagedFileFingerprint,
+    now = Date.now(),
+  ): void {
+    if (this.destroyed) return;
+    this.lruStore.markManaged(path, meta, now);
+  }
+
+  /**
+   * Validates persisted managed-cache records against the live vault and drops
+   * entries whose files were deleted, dehydrated, modified offline, or remapped.
+   * Must only be called after Obsidian finishes indexing the vault (`onLayoutReady`).
+   */
+  reconcileManagedCache(): number {
+    if (this.destroyed) return 0;
+    const removed = this.lruStore.prune((path, entry) => {
+      const abstract = this.app.vault.getAbstractFileByPath(path);
+      if (!(abstract instanceof TFile)) return false;
+      if (abstract.stat.size <= 0) return false;
+      if (!isExtensionAllowed(path, this.settings.extensions)) return false;
+      const target = resolveRemoteTarget(
+        path,
+        this.settings.rules,
+        this.secrets,
+      );
+      if (!target) return false;
+      return isLruManagedMatch(entry, abstract.stat, target.remoteUrl);
+    });
+    if (removed > 0) {
+      this.log(`Pruned ${removed} stale managed cache record(s)`);
+    }
+    return removed;
+  }
+
   onFileOpened(file: TFile | null): void {
     if (this.destroyed || !file || file.stat.size <= 0) return;
-    if (!isExtensionAllowed(file.path, this.settings.extensions)) return;
-    if (resolveRemoteTarget(file.path, this.settings.rules, this.secrets)) {
-      this.lruStore.touch(file.path, Date.now());
+    this.touchIfManaged(file);
+  }
+
+  onFileModified(file: TAbstractFile): void {
+    if (this.destroyed || !(file instanceof TFile)) return;
+    if (this.suppressor?.isSuppressed(file.path)) return;
+    const entry = this.lruStore.get(file.path);
+    if (!entry) return;
+    const target = isExtensionAllowed(file.path, this.settings.extensions)
+      ? resolveRemoteTarget(file.path, this.settings.rules, this.secrets)
+      : null;
+    if (!target || !isLruManagedMatch(entry, file.stat, target.remoteUrl)) {
+      this.lruStore.delete(file.path);
+      this.recentlyHydratedAt.delete(file.path);
     }
   }
 
@@ -211,12 +284,12 @@ export class PlaceholderHydrator {
   onFileRenamed(oldPath: string, newPath: string): void {
     this.failed.delete(oldPath);
     this.failed.delete(newPath);
-    this.lruStore.rename(oldPath, newPath);
-    const hydratedTs = this.recentlyHydratedAt.get(oldPath);
-    if (hydratedTs !== undefined) {
-      this.recentlyHydratedAt.delete(oldPath);
-      this.recentlyHydratedAt.set(newPath, hydratedTs);
-    }
+    // Remote storage does not track local renames; invalidate both paths so an
+    // un-uploaded rename target is never mistaken for a remote-backed cache file.
+    this.lruStore.delete(oldPath);
+    this.lruStore.delete(newPath);
+    this.recentlyHydratedAt.delete(oldPath);
+    this.recentlyHydratedAt.delete(newPath);
   }
 
   private isRecentlyHydrated(path: string, now: number): boolean {
@@ -268,16 +341,8 @@ export class PlaceholderHydrator {
           return false;
         };
 
-        // Prune stale LRU entries for files that were deleted/dehydrated externally.
-        const liveHydratedPaths = new Set(
-          getHydratedFilesForRules(
-            this.app.vault,
-            this.settings.rules,
-            this.settings.extensions,
-            this.secrets,
-          ).map((f) => f.path),
-        );
-        this.lruStore.prune(liveHydratedPaths);
+        // Prune stale managed entries for files deleted, dehydrated, or modified externally.
+        this.reconcileManagedCache();
 
         result = await enforceLocalCacheLimit(
           this.app.vault,
@@ -416,10 +481,34 @@ export class PlaceholderHydrator {
         const latestFile =
           latestAbstract instanceof TFile ? latestAbstract : currentFile;
 
+        let managedSize = latestFile.stat.size;
+        let managedMtime = latestFile.stat.mtime;
+        if (managedSize !== result.bytesWritten) {
+          try {
+            const diskStat = await this.app.vault.adapter.stat(latestFile.path);
+            if (diskStat && diskStat.size === result.bytesWritten) {
+              managedSize = diskStat.size;
+              managedMtime = diskStat.mtime;
+            }
+          } catch {
+            // Fall back to leaving unmanaged if stat cannot confirm written size.
+          }
+        }
+
         const now = Date.now();
         this.hydratedCount++;
         this.failed.delete(latestFile.path);
-        this.lruStore.touch(latestFile.path, now);
+        if (managedSize > 0 && managedSize === result.bytesWritten) {
+          this.lruStore.markManaged(
+            latestFile.path,
+            {
+              size: managedSize,
+              mtime: managedMtime,
+              remoteUrl: target.remoteUrl,
+            },
+            now,
+          );
+        }
         this.recentlyHydratedAt.set(latestFile.path, now);
 
         const newUrl = original(latestFile);

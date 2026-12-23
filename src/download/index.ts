@@ -1,29 +1,10 @@
 export {
   dehydrateAllRules,
-  dehydrateFile,
   dehydrateRuleFolder,
   enforceLocalCacheLimit,
   getCacheUsage,
-  type CacheUsageStats,
-  type DehydrateRuleOptions,
-  type EnforceCacheLimitOptions,
+  previewDehydrateCandidates,
 } from "./cache";
-export {
-  cleanupTempDir,
-  downloadAndHydrateFile,
-  getRuleTempDir,
-  HydrationCancelledError,
-  RULE_TMP_DIR_NAME,
-  type DownloadContext,
-  type DownloadProgress,
-  type DownloadResult,
-} from "./downloader";
-export {
-  PlaceholderHydrator,
-  type PlaceholderHydratorOptions,
-} from "./hydrator";
-export {
-  validateDownloadPayload,
-  type PayloadValidationResult,
-} from "./payload";
-export { isPdfFile, SentinelRegistry } from "./sentinel";
+export { cleanupTempDir, downloadAndHydrateFile } from "./downloader";
+export { PlaceholderHydrator } from "./hydrator";
+export { validateDownloadPayload } from "./payload";

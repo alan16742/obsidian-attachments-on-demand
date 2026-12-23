@@ -5,72 +5,47 @@ import {
   type App,
   type TAbstractFile,
 } from "obsidian";
+import { ConcurrencyLimiter } from "../core/concurrency-limiter";
+import { getProviderForRule, type RequestUrlFn } from "../providers";
 import {
   isExtensionAllowed,
-  isRuleConfigured,
+  iterRuleFiles,
   normalizeFolder,
   resolveRemoteTarget,
-} from "../rules";
-import {
-  getProviderForRule,
-  TransferCancelledError,
-  type ObjectTransferContext,
-  type RemoteObjectStat,
-  type RemoteProvider,
-  type RequestUrlFn,
-} from "../providers";
+} from "../core/rules";
 import {
   createObsidianSecretResolver,
   redactRuleSecrets,
   type SecretResolver,
-} from "../secrets";
+} from "../core/secrets";
 import type { UploadQueueStore } from "../storage";
-import type {
-  AttachmentsOnDemandSettings,
-  FolderRule,
-} from "../types";
-import { InternalWriteSuppressor } from "../write-suppressor";
-import { buildCollisionRenameTarget, isCrashRecoveryMatch } from "./conflict";
-import type {
-  PendingUploadRecord,
-  UploadOutcome,
-  UploadStats,
-} from "./types";
+import type { AttachmentsOnDemandSettings, FolderRule } from "../core/types";
+import { InternalWriteSuppressor } from "../core/write-suppressor";
+import { RemoteExistenceResolver } from "./remote-existence";
+import type { UploadStats, UploadStatus } from "./types";
+import {
+  executeUploadTask,
+  type UploadedFileMetadata,
+  type UploadTaskContext,
+} from "./upload-task";
+
+export type { UploadedFileMetadata } from "./upload-task";
 
 const DEFAULT_SETTLE_DELAY_MS = 400;
 const MAX_SETTLE_CHECKS = 8;
 const ZERO_BYTE_WATCH_TTL_MS = 10_000;
-const DIR_SNAPSHOT_TTL_MS = 30_000;
-const BATCH_LIST_MIN_FILES = 3;
-const BATCH_LIST_PAGE_ESTIMATE = 200;
-const BATCH_LIST_PAGE_MULTIPLIER = 2;
 
-function getParentRelativeDir(relativePath: string): string {
-  const clean = relativePath.replace(/^\/+|\/+$/g, "");
-  const slash = clean.lastIndexOf("/");
-  return slash > 0 ? clean.slice(0, slash) : "";
-}
-
-/**
- * Minimum batch size in a directory before switching from per-file `statObject`
- * to a single shallow `listDirectory`. Uses a conservative 200-item/page estimate
- * (accounting for OneDrive-backed WebDAV internal pagination and larger XML payloads).
- */
-export function computeBatchListThreshold(existingLocalFilesInDir: number): number {
-  const safeExisting = Math.max(0, existingLocalFilesInDir);
-  if (safeExisting === 0) return BATCH_LIST_MIN_FILES;
-  return Math.max(
-    BATCH_LIST_MIN_FILES,
-    Math.ceil(safeExisting / BATCH_LIST_PAGE_ESTIMATE) *
-      BATCH_LIST_PAGE_MULTIPLIER,
-  );
-}
-
-export interface UploadedFileMetadata {
-  path: string;
-  size: number;
-  mtime: number;
-  remoteUrl: string;
+function countUploadOutcomes(outcomes: UploadStatus[]): {
+  uploaded: number;
+  failed: number;
+} {
+  let uploaded = 0;
+  let failed = 0;
+  for (const status of outcomes) {
+    if (status === "uploaded") uploaded++;
+    else if (status === "failed") failed++;
+  }
+  return { uploaded, failed };
 }
 
 export interface AttachmentUploaderOptions {
@@ -101,26 +76,19 @@ export class AttachmentUploader {
   private readonly onQueueChange?: (stats: UploadStats) => void;
   private readonly onFileRenamedCb?: (oldPath: string, newPath: string) => void;
   private readonly onFileUploadedCb?: (info: UploadedFileMetadata) => void;
+  private readonly existenceResolver: RemoteExistenceResolver;
+  private readonly taskContext: UploadTaskContext;
 
-  private readonly activeUploads = new Map<string, Promise<UploadOutcome>>();
+  private readonly activeUploads = new Map<string, Promise<UploadStatus>>();
   private readonly settleTimers = new Map<
     string,
     { timer: ReturnType<typeof setTimeout>; checks: number }
   >();
   private readonly recentZeroByteCreates = new Map<string, number>();
-  private readonly dirSnapshots = new Map<
-    string,
-    { entries: Map<string, RemoteObjectStat> | null; expiresAt: number }
-  >();
-  private readonly inFlightDirLists = new Map<
-    string,
-    Promise<Map<string, RemoteObjectStat> | null>
-  >();
   private providerCacheScope: object = {};
-  private readonly waitQueue: Array<() => void> = [];
+  private readonly limiter: ConcurrencyLimiter;
   private wasUploadAllowed: boolean;
 
-  private activeSlots = 0;
   private destroyed = false;
   private lastErrorNoticeAt = 0;
 
@@ -147,10 +115,37 @@ export class AttachmentUploader {
     this.onFileRenamedCb = options.onFileRenamed;
     this.onFileUploadedCb = options.onFileUploaded;
     this.wasUploadAllowed = settings.allowUpload;
-  }
+    this.limiter = new ConcurrencyLimiter(
+      () => this.settings.maxConcurrentFiles,
+    );
 
-  getSuppressor(): InternalWriteSuppressor {
-    return this.suppressor;
+    this.existenceResolver = new RemoteExistenceResolver({
+      vault: this.app.vault,
+      listPendingRecords: () => this.queueStore.list(),
+      secrets: this.secrets,
+      isDestroyed: () => this.destroyed,
+      log: this.logFn,
+    });
+
+    this.taskContext = {
+      app: this.app,
+      getSettings: () => this.settings,
+      queueStore: this.queueStore,
+      suppressor: this.suppressor,
+      secrets: this.secrets,
+      existenceResolver: this.existenceResolver,
+      activeUploads: this.activeUploads,
+      requestFn: this.requestFn,
+      getProviderCacheScope: () => this.providerCacheScope,
+      retryDelayBaseMs: this.retryDelayBaseMs,
+      now: this.now,
+      isDestroyed: () => this.destroyed,
+      log: this.logFn,
+      onFileRenamed: this.onFileRenamedCb,
+      onFileUploaded: this.onFileUploadedCb,
+      onErrorNotice: (fileName, reason) =>
+        this.maybeShowErrorNotice(fileName, reason),
+    };
   }
 
   updateSettings(settings: AttachmentsOnDemandSettings): void {
@@ -159,7 +154,7 @@ export class AttachmentUploader {
     this.wasUploadAllowed = settings.allowUpload;
     // Replacing the opaque cache scope resets any provider-internal session caches cleanly.
     this.providerCacheScope = {};
-    this.dirSnapshots.clear();
+    this.existenceResolver.clear();
 
     if (!settings.allowUpload) {
       for (const path of Array.from(this.settleTimers.keys())) {
@@ -178,14 +173,6 @@ export class AttachmentUploader {
 
   isPathPending(path: string): boolean {
     return this.queueStore.has(path) || this.activeUploads.has(path);
-  }
-
-  getPendingPaths(): ReadonlySet<string> {
-    const set = new Set<string>(this.queueStore.paths());
-    for (const p of this.activeUploads.keys()) {
-      set.add(p);
-    }
-    return set;
   }
 
   getStats(): UploadStats {
@@ -214,10 +201,7 @@ export class AttachmentUploader {
 
   private matchRule(filePath: string): FolderRule | null {
     if (!isExtensionAllowed(filePath, this.settings.extensions)) return null;
-    return (
-      resolveRemoteTarget(filePath, this.settings.rules, this.secrets)?.rule ??
-      null
-    );
+    return resolveRemoteTarget(filePath, this.settings.rules)?.rule ?? null;
   }
 
   onFileCreated(file: TAbstractFile): void {
@@ -271,6 +255,18 @@ export class AttachmentUploader {
         this.scheduleSettle(file.path, 0);
       }
       this.emitQueueChange();
+      return;
+    }
+
+    // When overwriteExisting is enabled, in-place edits (or overwriting a 0-byte placeholder)
+    // can safely overwrite the remote object without renaming the file under an open editor.
+    if (
+      this.settings.allowUpload &&
+      this.settings.overwriteExisting &&
+      file.stat.size > 0 &&
+      this.matchRule(file.path)
+    ) {
+      this.enqueueFile(file);
     }
   }
 
@@ -318,21 +314,15 @@ export class AttachmentUploader {
       return;
     }
 
-    // Moved from outside any rule folder (or from a different rule) into a rule folder while uploads are allowed.
+    // Moved or renamed non-empty file into/within a rule folder while uploads are allowed.
     if (
       this.settings.allowUpload &&
       newRule &&
+      oldPath !== file.path &&
       file.stat.size > 0 &&
       !this.suppressor.isSuppressed(file.path)
     ) {
-      const oldTarget = resolveRemoteTarget(
-        oldPath,
-        this.settings.rules,
-        this.secrets,
-      );
-      if (!oldTarget || oldTarget.rule.id !== newRule.id) {
-        this.enqueueFile(file);
-      }
+      this.enqueueFile(file);
     }
   }
 
@@ -408,11 +398,7 @@ export class AttachmentUploader {
         return;
       }
 
-      if (abstract.stat.size <= 0) {
-        return;
-      }
-
-      if (!this.settings.allowUpload) {
+      if (abstract.stat.size <= 0 || !this.settings.allowUpload) {
         return;
       }
 
@@ -435,47 +421,37 @@ export class AttachmentUploader {
     this.settleTimers.set(path, { timer, checks });
   }
 
-  private async acquireSlot(): Promise<void> {
-    const limit = Math.max(1, Math.floor(this.settings.maxConcurrentFiles));
-    if (this.activeSlots < limit) {
-      this.activeSlots++;
-      return;
-    }
-    await new Promise<void>((resolve) => {
-      this.waitQueue.push(resolve);
-    });
-    this.activeSlots++;
-  }
-
-  private releaseSlot(): void {
-    this.activeSlots = Math.max(0, this.activeSlots - 1);
-    const next = this.waitQueue.shift();
-    if (next) {
-      next();
-    }
-  }
-
   private triggerUploadForPath(
     path: string,
     options: { skipRemoteCheck?: boolean } = {},
-  ): Promise<UploadOutcome> {
+  ): Promise<UploadStatus> {
     const existing = this.activeUploads.get(path);
     if (existing) return existing;
 
     const trackedPaths = new Set<string>([path]);
     let requeuePath: string | null = null;
 
-    const task = this.uploadRecordPath(path, options, {
-      onActivePathAdded: (extraPath) => {
-        trackedPaths.add(extraPath);
-        if (!this.activeUploads.has(extraPath)) {
-          this.activeUploads.set(extraPath, task);
-        }
-      },
-      requestRequeue: (nextPath) => {
-        requeuePath = nextPath;
-      },
-    }).finally(() => {
+    const runWithSlot = async (): Promise<UploadStatus> => {
+      if (this.destroyed) return "cancelled";
+      await this.limiter.acquire();
+      try {
+        return await executeUploadTask(this.taskContext, path, options, {
+          onActivePathAdded: (extraPath) => {
+            trackedPaths.add(extraPath);
+            if (!this.activeUploads.has(extraPath)) {
+              this.activeUploads.set(extraPath, task);
+            }
+          },
+          requestRequeue: (nextPath) => {
+            requeuePath = nextPath;
+          },
+        });
+      } finally {
+        this.limiter.release();
+      }
+    };
+
+    const task = runWithSlot().finally(() => {
       for (const p of trackedPaths) {
         if (this.activeUploads.get(p) === task) {
           this.activeUploads.delete(p);
@@ -495,7 +471,7 @@ export class AttachmentUploader {
       ) {
         // Clear short-lived batch directory snapshots as soon as no upload is active or settling,
         // even if unrelated failed/blocked records remain in queueStore.
-        this.dirSnapshots.clear();
+        this.existenceResolver.clear();
       }
     });
     this.activeUploads.set(path, task);
@@ -516,10 +492,9 @@ export class AttachmentUploader {
     }
 
     const includeBlocked = Boolean(options.includeBlocked);
-    const records = this.queueStore.list().filter((rec) => {
-      if (!includeBlocked && rec.blocked) return false;
-      return true;
-    });
+    const records = this.queueStore
+      .list()
+      .filter((rec) => includeBlocked || !rec.blocked);
 
     if (includeBlocked) {
       for (const rec of records) {
@@ -532,14 +507,7 @@ export class AttachmentUploader {
     const outcomes = await Promise.all(
       records.map((rec) => this.triggerUploadForPath(rec.path)),
     );
-
-    let uploaded = 0;
-    let failed = 0;
-    for (const o of outcomes) {
-      if (o.status === "uploaded") uploaded++;
-      else if (o.status === "failed") failed++;
-    }
-    return { attempted: records.length, uploaded, failed };
+    return { attempted: records.length, ...countUploadOutcomes(outcomes) };
   }
 
   /**
@@ -548,6 +516,8 @@ export class AttachmentUploader {
    */
   async scanAndEnqueueLocalOnlyFiles(): Promise<{
     enqueued: number;
+    uploaded: number;
+    failed: number;
     skippedRemoteExisting: number;
     errors: string[];
   }> {
@@ -556,14 +526,17 @@ export class AttachmentUploader {
     const errors: string[] = [];
 
     if (!this.settings.allowUpload) {
-      return { enqueued, skippedRemoteExisting, errors };
+      return {
+        enqueued,
+        uploaded: 0,
+        failed: 0,
+        skippedRemoteExisting,
+        errors,
+      };
     }
 
-    const enabledRules = this.settings.rules.filter(
-      (r) => r.enabled && isRuleConfigured(r, this.secrets),
-    );
-
-    const tasks: Array<Promise<UploadOutcome>> = [];
+    const enabledRules = this.settings.rules.filter((r) => r.enabled);
+    const tasks: Array<Promise<UploadStatus>> = [];
 
     for (const rule of enabledRules) {
       if (this.destroyed) break;
@@ -590,20 +563,15 @@ export class AttachmentUploader {
       const remotePaths = new Set(
         listResult.entries.map((e) => `${localFolder}/${e.relativePath}`),
       );
-      const prefix = `${localFolder}/`;
 
-      for (const file of this.app.vault.getFiles()) {
+      for (const { file } of iterRuleFiles(
+        this.app.vault.getFiles(),
+        rule,
+        this.settings.extensions,
+        this.settings.rules,
+      )) {
         if (this.destroyed) break;
-        if (!file.path.startsWith(prefix)) continue;
         if (file.stat.size <= 0) continue;
-        if (!isExtensionAllowed(file.path, this.settings.extensions)) continue;
-
-        const owner = resolveRemoteTarget(
-          file.path,
-          this.settings.rules,
-          this.secrets,
-        );
-        if (!owner || owner.rule.id !== rule.id) continue;
 
         if (remotePaths.has(file.path)) {
           skippedRemoteExisting++;
@@ -622,580 +590,23 @@ export class AttachmentUploader {
       }
     }
 
-    await Promise.all(tasks);
-    return { enqueued, skippedRemoteExisting, errors };
+    const outcomes = await Promise.all(tasks);
+    return {
+      enqueued,
+      ...countUploadOutcomes(outcomes),
+      skippedRemoteExisting,
+      errors,
+    };
   }
 
   clearPendingQueue(): number {
     for (const path of Array.from(this.settleTimers.keys())) {
       this.cancelSettleTimer(path);
     }
-    this.dirSnapshots.clear();
+    this.existenceResolver.clear();
     const cleared = this.queueStore.clear();
     this.emitQueueChange();
     return cleared;
-  }
-
-  private getDirSnapshotKey(ruleId: string, parentDir: string): string {
-    return `${ruleId}:${parentDir}`;
-  }
-
-  private recordUploadedInDirSnapshot(
-    ruleId: string,
-    relativePath: string,
-    byteLength: number,
-  ): void {
-    const parentDir = getParentRelativeDir(relativePath);
-    const snap = this.dirSnapshots.get(this.getDirSnapshotKey(ruleId, parentDir));
-    if (snap && snap.entries && Date.now() <= snap.expiresAt) {
-      snap.entries.set(relativePath, {
-        exists: true,
-        contentLength: byteLength,
-      });
-    }
-  }
-
-  private async resolveRemoteExistence(
-    rule: FolderRule,
-    provider: RemoteProvider<FolderRule>,
-    targetRelativePath: string,
-    transferCtx: ObjectTransferContext,
-  ): Promise<RemoteObjectStat> {
-    const parentDir = getParentRelativeDir(targetRelativePath);
-    const dirKey = this.getDirSnapshotKey(rule.id, parentDir);
-    const now = Date.now();
-
-    const cached = this.dirSnapshots.get(dirKey);
-    if (cached) {
-      if (now <= cached.expiresAt) {
-        if (cached.entries !== null) {
-          return cached.entries.get(targetRelativePath) ?? { exists: false };
-        }
-        // Negative batch marker (e.g. page budget exceeded or list error): go straight to per-file statObject.
-        return provider.statObject(rule, targetRelativePath, transferCtx);
-      }
-      this.dirSnapshots.delete(dirKey);
-    }
-
-    const existingInFlight = this.inFlightDirLists.get(dirKey);
-    if (existingInFlight) {
-      const map = await existingInFlight;
-      if (map !== null) {
-        return map.get(targetRelativePath) ?? { exists: false };
-      }
-      return provider.statObject(rule, targetRelativePath, transferCtx);
-    }
-
-    if (typeof provider.listDirectory === "function") {
-      const localFolder = normalizeFolder(rule.localFolder);
-      const dirVaultPrefix = parentDir
-        ? `${localFolder}/${parentDir}/`
-        : `${localFolder}/`;
-
-      let batchCount = 0;
-      for (const rec of this.queueStore.list()) {
-        if (rec.blocked || rec.ruleId !== rule.id) continue;
-        if (!rec.path.startsWith(dirVaultPrefix)) continue;
-        if (rec.path.slice(dirVaultPrefix.length).includes("/")) continue;
-        batchCount++;
-      }
-
-      let localTotalInDir = 0;
-      for (const f of this.app.vault.getFiles()) {
-        if (!f.path.startsWith(dirVaultPrefix)) continue;
-        if (f.path.slice(dirVaultPrefix.length).includes("/")) continue;
-        localTotalInDir++;
-      }
-      const existingLocalInDir = Math.max(0, localTotalInDir - batchCount);
-      const threshold = computeBatchListThreshold(existingLocalInDir);
-
-      if (batchCount >= threshold) {
-        const maxPages = Math.max(1, Math.floor(batchCount / 3));
-        this.logFn(
-          `Using batch directory list for "${parentDir || "/"}" (batch=${batchCount}, existingLocal=${existingLocalInDir}, threshold=${threshold}, maxPages=${maxPages})`,
-        );
-
-        const listPromise = provider
-          .listDirectory(rule, parentDir, {
-            ...transferCtx,
-            maxPages,
-          })
-          .catch((err) => {
-            if (err instanceof TransferCancelledError || this.destroyed) {
-              throw err;
-            }
-            const rawMsg = err instanceof Error ? err.message : String(err);
-            this.logFn(
-              `Batch directory list for "${parentDir || "/"}" failed (${redactRuleSecrets(rawMsg, rule, this.secrets)}); falling back to per-file stat`,
-            );
-            return null;
-          });
-
-        this.inFlightDirLists.set(dirKey, listPromise);
-        let map: Map<string, RemoteObjectStat> | null = null;
-        try {
-          map = await listPromise;
-        } finally {
-          if (this.inFlightDirLists.get(dirKey) === listPromise) {
-            this.inFlightDirLists.delete(dirKey);
-          }
-        }
-
-        if (!this.destroyed) {
-          this.dirSnapshots.set(dirKey, {
-            entries: map,
-            expiresAt: Date.now() + DIR_SNAPSHOT_TTL_MS,
-          });
-        }
-        if (map !== null) {
-          return map.get(targetRelativePath) ?? { exists: false };
-        }
-      }
-    }
-
-    return provider.statObject(rule, targetRelativePath, transferCtx);
-  }
-
-  private async renameLocalFileWithLinkUpdate(
-    file: TFile,
-    newPath: string,
-  ): Promise<void> {
-    const fileManager = this.app.fileManager as Partial<{
-      renameFile: (f: TAbstractFile, path: string) => Promise<void>;
-    }>;
-    if (typeof fileManager?.renameFile === "function") {
-      await fileManager.renameFile(file, newPath);
-      return;
-    }
-    await this.app.vault.rename(file, newPath);
-  }
-
-  private async uploadRecordPath(
-    initialPath: string,
-    options: { skipRemoteCheck?: boolean } = {},
-    hooks: {
-      onActivePathAdded: (extraPath: string) => void;
-      requestRequeue: (nextPath: string) => void;
-    },
-  ): Promise<UploadOutcome> {
-    if (this.destroyed) {
-      return { status: "cancelled", path: initialPath };
-    }
-
-    let currentPath = initialPath;
-    let renamedFrom: string | undefined;
-
-    await this.acquireSlot();
-    try {
-      if (this.destroyed) {
-        return { status: "cancelled", path: currentPath };
-      }
-      if (!this.settings.allowUpload) {
-        return {
-          status: "skipped",
-          path: currentPath,
-          reason: "Uploads disabled",
-        };
-      }
-
-      let record = this.queueStore.get(currentPath);
-      if (!record) {
-        return {
-          status: "skipped",
-          path: currentPath,
-          reason: "No longer queued",
-        };
-      }
-
-      const abstract = this.app.vault.getAbstractFileByPath(currentPath);
-      if (!(abstract instanceof TFile)) {
-        this.queueStore.delete(currentPath);
-        return {
-          status: "skipped",
-          path: currentPath,
-          reason: "Local file no longer exists",
-        };
-      }
-      let currentFile = abstract;
-
-      if (currentFile.stat.size <= 0) {
-        this.queueStore.delete(currentPath);
-        return {
-          status: "skipped",
-          path: currentPath,
-          reason: "File is 0-byte placeholder",
-        };
-      }
-
-      const resolved = resolveRemoteTarget(
-        currentPath,
-        this.settings.rules,
-        this.secrets,
-      );
-      if (!resolved) {
-        this.queueStore.patch(currentPath, {
-          attempts: record.attempts + 1,
-          lastError: "Matching rule is disabled or incomplete",
-          blocked: true,
-        });
-        return {
-          status: "failed",
-          path: currentPath,
-          reason: "Matching rule is disabled or incomplete",
-        };
-      }
-
-      const rule = resolved.rule;
-      if (record.ruleId !== rule.id) {
-        const prevRuleId = record.ruleId;
-        const oldRuleStillExists = this.settings.rules.some(
-          (r) => r.id === prevRuleId,
-        );
-        if (oldRuleStillExists) {
-          this.queueStore.patch(currentPath, {
-            attempts: record.attempts + 1,
-            lastError: `Rule changed (${prevRuleId} -> ${rule.id}); please clear queue if intentional`,
-            blocked: true,
-          });
-          return {
-            status: "failed",
-            path: currentPath,
-            reason: "Rule changed since file was queued",
-          };
-        }
-        // Previous rule was deleted and replaced for the same folder: adopt the new rule ID cleanly.
-        record =
-          this.queueStore.patch(currentPath, {
-            ruleId: rule.id,
-            inFlight: false,
-            blocked: undefined,
-          }) ?? record;
-      }
-
-      const maxUploadBytes = Math.max(
-        1024 * 1024,
-        Math.floor(this.settings.maxUploadSizeMB * 1024 * 1024),
-      );
-      if (currentFile.stat.size > maxUploadBytes) {
-        const msg = `File (${(currentFile.stat.size / 1024 / 1024).toFixed(1)} MiB) exceeds maxUploadSizeMB (${this.settings.maxUploadSizeMB} MiB)`;
-        this.queueStore.patch(currentPath, {
-          size: currentFile.stat.size,
-          mtime: currentFile.stat.mtime,
-          attempts: record.attempts + 1,
-          lastError: msg,
-          blocked: true,
-        });
-        this.maybeShowErrorNotice(currentFile.name, msg);
-        return { status: "failed", path: currentPath, reason: msg };
-      }
-
-      const provider = getProviderForRule(rule);
-      const transferCtx: ObjectTransferContext = {
-        requestFn: this.requestFn,
-        secrets: this.secrets,
-        isCancelled: () => this.destroyed,
-        log: this.logFn,
-        cacheScope: this.providerCacheScope,
-        retryDelayBaseMs: this.retryDelayBaseMs,
-      };
-
-      let targetRelativePath = resolved.relativePath;
-      let uploadedRemoteUrl = resolved.remoteUrl;
-
-      // Default mode (overwriteExisting === false): check remote existence first (unless freshly verified absent by list()).
-      if (!this.settings.overwriteExisting && !options.skipRemoteCheck) {
-        const remoteStat = await this.resolveRemoteExistence(
-          rule,
-          provider,
-          targetRelativePath,
-          transferCtx,
-        );
-        if (remoteStat.exists) {
-          if (
-            isCrashRecoveryMatch(
-              record,
-              { size: currentFile.stat.size, mtime: currentFile.stat.mtime },
-              remoteStat,
-            )
-          ) {
-            this.queueStore.delete(currentPath);
-            this.onFileUploadedCb?.({
-              path: currentPath,
-              size: currentFile.stat.size,
-              mtime: currentFile.stat.mtime,
-              remoteUrl: uploadedRemoteUrl,
-            });
-            this.logFn(
-              "Crash recovery: remote object already matches uploaded size, clearing pending mark:",
-              currentPath,
-            );
-            return {
-              status: "uploaded",
-              path: currentPath,
-              alreadyExisted: true,
-              bytesUploaded: 0,
-            };
-          }
-
-          if (!this.settings.allowUpload) {
-            return {
-              status: "skipped",
-              path: currentPath,
-              reason: "Uploads disabled",
-            };
-          }
-
-          // Remote name collision: rename local file with millisecond timestamp
-          // (0 extra remote RTTs), restore 0-byte placeholder at old path, and upload under new name.
-          let renamed = buildCollisionRenameTarget(
-            currentPath,
-            rule,
-            this.now?.(),
-          );
-          if (
-            this.queueStore.has(renamed.vaultPath) ||
-            this.activeUploads.has(renamed.vaultPath) ||
-            (await this.app.vault.adapter.exists(renamed.vaultPath))
-          ) {
-            let foundFree = false;
-            const baseNow = this.now?.();
-            for (let attempt = 1; attempt <= 10; attempt++) {
-              const candidate = buildCollisionRenameTarget(
-                currentPath,
-                rule,
-                baseNow !== undefined ? baseNow + attempt : undefined,
-              );
-              if (
-                !this.queueStore.has(candidate.vaultPath) &&
-                !this.activeUploads.has(candidate.vaultPath) &&
-                !(await this.app.vault.adapter.exists(candidate.vaultPath))
-              ) {
-                renamed = candidate;
-                foundFree = true;
-                break;
-              }
-            }
-            if (!foundFree) {
-              throw new Error(
-                `Collision rename target already occupied locally: ${renamed.vaultPath}`,
-              );
-            }
-          }
-          const oldPath = currentPath;
-          const newPath = renamed.vaultPath;
-
-          this.suppressor.begin(oldPath);
-          this.suppressor.begin(newPath);
-          let renamedLocally = false;
-          try {
-            // Migrate queue record BEFORE rename so newPath is immediately protected.
-            // newPath was verified unoccupied in queueStore above.
-            this.queueStore.rename(oldPath, newPath, rule.id);
-            this.queueStore.patch(newPath, { inFlight: false });
-            hooks.onActivePathAdded(newPath);
-
-            await this.renameLocalFileWithLinkUpdate(currentFile, newPath);
-            renamedLocally = true;
-            this.onFileRenamedCb?.(oldPath, newPath);
-
-            // Restore 0-byte placeholder at the old path representing the existing remote object.
-            if (!(await this.app.vault.adapter.exists(oldPath))) {
-              await this.app.vault.createBinary(oldPath, new ArrayBuffer(0));
-            }
-          } catch (renameErr) {
-            // Roll back queue path if local rename did not complete.
-            if (!renamedLocally && this.queueStore.has(newPath)) {
-              this.queueStore.rename(newPath, oldPath, rule.id);
-            }
-            throw renameErr;
-          } finally {
-            this.suppressor.end(oldPath);
-            this.suppressor.end(newPath);
-          }
-
-          renamedFrom = oldPath;
-          currentPath = newPath;
-          targetRelativePath = renamed.relativePath;
-          uploadedRemoteUrl = renamed.remoteUrl;
-
-          const movedAbstract = this.app.vault.getAbstractFileByPath(newPath);
-          if (movedAbstract instanceof TFile) {
-            currentFile = movedAbstract;
-          }
-          record = this.queueStore.get(currentPath) ?? record;
-          this.logFn(
-            `Resolved remote name collision: renamed "${oldPath}" -> "${newPath}" and restored 0-byte placeholder`,
-          );
-        }
-      }
-
-      // Read local bytes and mark record inFlight before dispatching PUT.
-      const snapshotSize = currentFile.stat.size;
-      const snapshotMtime = currentFile.stat.mtime;
-      const bytes = await this.app.vault.readBinary(currentFile);
-      if (bytes.byteLength === 0) {
-        this.queueStore.delete(currentPath);
-        return {
-          status: "skipped",
-          path: currentPath,
-          reason: "File became 0 bytes before upload",
-        };
-      }
-      if (bytes.byteLength > maxUploadBytes) {
-        const msg = `File (${(bytes.byteLength / 1024 / 1024).toFixed(1)} MiB) exceeds maxUploadSizeMB (${this.settings.maxUploadSizeMB} MiB)`;
-        this.queueStore.patch(currentPath, {
-          size: bytes.byteLength,
-          attempts: record.attempts + 1,
-          lastError: msg,
-          blocked: true,
-        });
-        this.maybeShowErrorNotice(currentFile.name, msg);
-        return { status: "failed", path: currentPath, reason: msg };
-      }
-
-      this.queueStore.patch(currentPath, {
-        size: bytes.byteLength,
-        mtime: snapshotMtime,
-        inFlight: true,
-      });
-      // Ensure inFlight=true hits IndexedDB before dispatching PUT for crash recovery.
-      await this.queueStore.whenPersisted();
-      if (this.destroyed) {
-        return { status: "cancelled", path: currentPath };
-      }
-      if (!this.settings.allowUpload) {
-        this.queueStore.patch(currentPath, { inFlight: false });
-        return {
-          status: "skipped",
-          path: currentPath,
-          reason: "Uploads disabled",
-        };
-      }
-
-      this.logFn(
-        "Uploading attachment:",
-        currentPath,
-        "->",
-        provider.buildObjectUrl(rule, targetRelativePath),
-      );
-      await provider.putObject(rule, targetRelativePath, bytes, transferCtx);
-      this.recordUploadedInDirSnapshot(rule.id, targetRelativePath, bytes.byteLength);
-
-      // Verify both the local file stat and the queue record still match the uploaded snapshot.
-      // An older upload task must never delete a queue record for a newer local version,
-      // regardless of overwriteExisting policy.
-      const latestAbstract = this.app.vault.getAbstractFileByPath(currentPath);
-      const latestFile =
-        latestAbstract instanceof TFile ? latestAbstract : null;
-      const latestRecord = this.queueStore.get(currentPath);
-
-      const fileChangedDuringUpload =
-        latestFile !== null &&
-        latestFile.stat.size > 0 &&
-        (latestFile.stat.size !== snapshotSize ||
-          latestFile.stat.size !== bytes.byteLength ||
-          latestFile.stat.mtime !== snapshotMtime);
-
-      const recordMovedForward =
-        latestRecord !== undefined &&
-        (latestRecord.size !== bytes.byteLength ||
-          latestRecord.mtime !== snapshotMtime ||
-          !latestRecord.inFlight);
-
-      if (fileChangedDuringUpload || recordMovedForward) {
-        if (latestRecord) {
-          this.queueStore.patch(currentPath, {
-            size:
-              latestFile && latestFile.stat.size > 0
-                ? latestFile.stat.size
-                : latestRecord.size,
-            mtime:
-              latestFile && latestFile.stat.size > 0
-                ? latestFile.stat.mtime
-                : latestRecord.mtime,
-            inFlight: false,
-            lastError: null,
-            blocked: undefined,
-          });
-          if (!this.destroyed) {
-            hooks.requestRequeue(currentPath);
-          }
-        }
-        this.logFn(
-          `Uploaded ${currentPath} (${bytes.byteLength} bytes${renamedFrom ? `, renamed from ${renamedFrom}` : ""}); newer local changes detected, re-queued`,
-        );
-        return {
-          status: "uploaded",
-          path: currentPath,
-          renamedFrom,
-          bytesUploaded: bytes.byteLength,
-        };
-      }
-
-      // Snapshot matches both local file and queue record; safe to clear pending mark.
-      if (latestRecord) {
-        this.queueStore.delete(currentPath);
-      }
-      if (
-        latestFile !== null &&
-        latestFile.stat.size > 0 &&
-        latestFile.stat.size === bytes.byteLength &&
-        latestFile.stat.mtime === snapshotMtime &&
-        uploadedRemoteUrl
-      ) {
-        this.onFileUploadedCb?.({
-          path: currentPath,
-          size: latestFile.stat.size,
-          mtime: latestFile.stat.mtime,
-          remoteUrl: uploadedRemoteUrl,
-        });
-      }
-      this.logFn(
-        `Uploaded ${currentPath} (${bytes.byteLength} bytes${renamedFrom ? `, renamed from ${renamedFrom}` : ""})`,
-      );
-
-      return {
-        status: "uploaded",
-        path: currentPath,
-        renamedFrom,
-        bytesUploaded: bytes.byteLength,
-      };
-    } catch (err) {
-      if (err instanceof TransferCancelledError || this.destroyed) {
-        return { status: "cancelled", path: currentPath };
-      }
-
-      const matched = resolveRemoteTarget(
-        currentPath,
-        this.settings.rules,
-        this.secrets,
-      );
-      const rawReason = err instanceof Error ? err.message : String(err);
-      const safeReason = matched
-        ? redactRuleSecrets(rawReason, matched.rule, this.secrets)
-        : rawReason;
-
-      const cur = this.queueStore.get(currentPath);
-      if (cur) {
-        this.queueStore.patch(currentPath, {
-          attempts: cur.attempts + 1,
-          lastError: safeReason,
-        });
-      }
-
-      console.warn(
-        "[AttachmentsOnDemand] Failed to upload",
-        currentPath,
-        safeReason,
-      );
-      this.maybeShowErrorNotice(
-        currentPath.split("/").pop() ?? currentPath,
-        safeReason,
-      );
-      return { status: "failed", path: currentPath, reason: safeReason };
-    } finally {
-      this.releaseSlot();
-    }
   }
 
   private maybeShowErrorNotice(fileName: string, reason: string): void {
@@ -1216,10 +627,7 @@ export class AttachmentUploader {
       this.cancelSettleTimer(path);
     }
     this.recentZeroByteCreates.clear();
-    this.dirSnapshots.clear();
-    while (this.waitQueue.length > 0) {
-      const next = this.waitQueue.shift();
-      next?.();
-    }
+    this.existenceResolver.clear();
+    this.limiter.drain();
   }
 }

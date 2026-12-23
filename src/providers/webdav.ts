@@ -1,19 +1,17 @@
-import { requestUrl, type RequestUrlResponse } from "obsidian";
 import {
+  areSafeRelativeSegments,
   encodePathSegments,
+  getParentRelativeDir,
   isExtensionAllowed,
-  isRuleConfigured,
   normalizeBaseUrl,
-} from "../rules";
-import {
-  EMPTY_SECRET_RESOLVER,
-  redactRuleSecrets,
-  type SecretResolver,
-} from "../secrets";
-import type { WebDavRule } from "../types";
+} from "../core/rules";
+import { redactRuleSecrets, type SecretResolver } from "../core/secrets";
+import type { WebDavRule } from "../core/types";
 import {
   buildRuleAuthHeaders,
-  requestWithRetry,
+  formatProviderError,
+  isOkStatus,
+  providerRequest,
   sendPutObject,
   setHeaderIgnoreCase,
   TransferCancelledError,
@@ -29,33 +27,23 @@ import type {
   RemoteObjectStat,
   RemoteProvider,
 } from "./types";
-import {
-  asXmlArray,
-  asXmlText,
-  isXmlRecord,
-  parseXmlRoot,
-} from "./xml";
+import { asXmlArray, asXmlText, isXmlRecord, parseXmlRoot } from "./xml";
 
 const MKCOL_OK_STATUSES = new Set([200, 201, 204, 301, 405]);
+const WEBDAV_DIR_CONCURRENCY = 3;
 /**
  * For WebDAV uploads up to this size, issue PUT optimistically without pre-flight MKCOL
  * (saves 1+ RTTs when parent folders already exist) and fall back to MKCOL only on 404/409.
  * Larger bodies pre-create unverified nested folders via bottom-up MKCOL to avoid re-uploading large payloads.
  */
 const OPTIMISTIC_WEBDAV_PUT_MAX_BYTES = 2 * 1024 * 1024;
-const WEBDAV_CONFIG_ERROR = "Rule has empty localFolder or invalid remoteBaseUrl";
+const WEBDAV_URL_ERROR = "Invalid WebDAV remoteBaseUrl";
 
 export interface PropfindEntry {
   href: string;
   isCollection: boolean;
   contentLength?: number;
   etag?: string;
-}
-
-function getParentRelativeDir(relativePath: string): string {
-  const clean = relativePath.replace(/^\/+|\/+$/g, "");
-  const slash = clean.lastIndexOf("/");
-  return slash > 0 ? clean.slice(0, slash) : "";
 }
 
 export function getWebDavParentDirs(relativePath: string): string[] {
@@ -112,10 +100,8 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
     );
   }
 
-  const multistatus = parsedRoot.value;
-
   const entries: PropfindEntry[] = [];
-  for (const response of asXmlArray(multistatus.response)) {
+  for (const response of asXmlArray(parsedRoot.value.response)) {
     if (!isXmlRecord(response)) continue;
 
     const href = asXmlText(response.href)?.trim();
@@ -139,8 +125,7 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
 
       if ("resourcetype" in prop) {
         hasResourceType = true;
-        const rt = prop.resourcetype;
-        if (isXmlRecord(rt) && "collection" in rt) {
+        if (isXmlRecord(prop.resourcetype) && "collection" in prop.resourcetype) {
           isCollection = true;
         }
       }
@@ -154,9 +139,7 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
 
       if (etag === undefined && "getetag" in prop) {
         const rawEtag = asXmlText(prop.getetag)?.trim();
-        if (rawEtag) {
-          etag = rawEtag;
-        }
+        if (rawEtag) etag = rawEtag;
       }
     }
 
@@ -165,9 +148,7 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
     }
 
     const entry: PropfindEntry = { href, isCollection, contentLength };
-    if (etag !== undefined) {
-      entry.etag = etag;
-    }
+    if (etag !== undefined) entry.etag = etag;
     entries.push(entry);
   }
 
@@ -204,54 +185,25 @@ export function extractRelativePathFromHref(
     return null;
   }
 
-  if (resolved.origin !== base.origin) {
-    return null;
-  }
+  if (resolved.origin !== base.origin) return null;
 
   const baseSegs = decodePathnameSegments(base.pathname);
   const itemSegs = decodePathnameSegments(resolved.pathname);
-
-  if (itemSegs.length < baseSegs.length) {
-    return null;
-  }
+  if (itemSegs.length < baseSegs.length) return null;
   for (let i = 0; i < baseSegs.length; i++) {
-    if (itemSegs[i] !== baseSegs[i]) {
-      return null;
-    }
+    if (itemSegs[i] !== baseSegs[i]) return null;
   }
 
   const relSegs = itemSegs.slice(baseSegs.length);
-  for (const seg of relSegs) {
-    if (
-      !seg ||
-      seg === "." ||
-      seg === ".." ||
-      seg.includes("/") ||
-      seg.includes("\\") ||
-      seg.includes("\0")
-    ) {
-      return null;
-    }
-  }
-  return relSegs.join("/");
+  return areSafeRelativeSegments(relSegs) ? relSegs.join("/") : null;
 }
 
 export class WebDavProvider implements RemoteProvider<WebDavRule> {
-  readonly id = "webdav" as const;
   private readonly verifiedDirsByScope = new WeakMap<object, Set<string>>();
-
-  isRuleConfigured(rule: WebDavRule, secrets?: SecretResolver): boolean {
-    return isRuleConfigured(rule, secrets);
-  }
-
-  getConfigError(rule: WebDavRule, secrets?: SecretResolver): string | null {
-    return this.isRuleConfigured(rule, secrets) ? null : WEBDAV_CONFIG_ERROR;
-  }
 
   buildObjectUrl(rule: WebDavRule, relativePath: string): string {
     const baseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
-    if (!baseUrl) return "";
-    return `${baseUrl}/${encodePathSegments(relativePath)}`;
+    return baseUrl ? `${baseUrl}/${encodePathSegments(relativePath)}` : "";
   }
 
   buildCollectionUrl(rule: WebDavRule, relativeDir: string): string {
@@ -264,13 +216,9 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
   async prepareRequest(
     rule: WebDavRule,
     request: PrepareRequestInput,
-    secrets: SecretResolver = EMPTY_SECRET_RESOLVER,
+    secrets: SecretResolver,
   ): Promise<PreparedRequest> {
-    const headers: Record<string, string> = {};
-    const authHeaders = buildRuleAuthHeaders(rule, secrets);
-    for (const [k, v] of Object.entries(authHeaders)) {
-      setHeaderIgnoreCase(headers, k, v);
-    }
+    const headers = buildRuleAuthHeaders(rule, secrets);
     for (const [k, v] of Object.entries(request.headers)) {
       setHeaderIgnoreCase(headers, k, v);
     }
@@ -286,71 +234,40 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     relativePath: string,
     ctx: ObjectTransferContext = {},
   ): Promise<RemoteObjectStat> {
-    const url = this.buildObjectUrl(rule, relativePath);
     const remoteBaseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
-    if (!url || !remoteBaseUrl) {
-      throw new Error(WEBDAV_CONFIG_ERROR);
-    }
+    if (!remoteBaseUrl) throw new Error(WEBDAV_URL_ERROR);
 
-    const doRequest = ctx.requestFn ?? requestUrl;
-    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
-    const isCancelled = ctx.isCancelled ?? (() => false);
-    const log = ctx.log ?? (() => {});
-
-    const res = await requestWithRetry({
-      doRequest,
-      buildParam: async () => {
-        const prepared = await this.prepareRequest(
-          rule,
-          { url, method: "PROPFIND", headers: { Depth: "0" } },
-          secrets,
-        );
-        return {
-          url: prepared.url,
-          method: "PROPFIND",
-          headers: prepared.headers,
-          throw: false,
-        };
-      },
-      rule,
-      secrets,
-      isCancelled,
-      log,
+    const res = await providerRequest(this, rule, ctx, {
+      url: `${remoteBaseUrl}/${encodePathSegments(relativePath)}`,
+      method: "PROPFIND",
+      headers: { Depth: "0" },
       label: `PROPFIND Depth: 0 ${relativePath}`,
-      retryDelayBaseMs: ctx.retryDelayBaseMs,
     });
 
-    if (res.status === 404) {
-      return { exists: false };
-    }
-    if (res.status === 207 || (res.status >= 200 && res.status < 300)) {
-      const parsed = parsePropfindXml(res.text);
-      if (parsed.length === 0) {
-        return { exists: false };
-      }
-      const normalizedTarget = relativePath.replace(/^\/+|\/+$/g, "");
-      const matched =
-        parsed.find(
-          (entry) =>
-            extractRelativePathFromHref(entry.href, remoteBaseUrl) ===
-            normalizedTarget,
-        ) ?? (parsed.length === 1 ? parsed[0] : undefined);
-      if (!matched) {
-        return { exists: false };
-      }
-      return {
-        exists: true,
-        contentLength: matched.contentLength,
-        etag: matched.etag,
-      };
-    }
-    throw new Error(
-      redactRuleSecrets(
+    if (res.status === 404) return { exists: false };
+    if (!isOkStatus(res.status)) {
+      throw formatProviderError(
         `PROPFIND Depth: 0 failed with HTTP ${res.status}`,
         rule,
-        secrets,
-      ),
-    );
+        ctx.secrets,
+      );
+    }
+
+    const parsed = parsePropfindXml(res.text);
+    if (parsed.length === 0) return { exists: false };
+    const normalizedTarget = relativePath.replace(/^\/+|\/+$/g, "");
+    const matched =
+      parsed.find(
+        (entry) =>
+          extractRelativePathFromHref(entry.href, remoteBaseUrl) ===
+          normalizedTarget,
+      ) ?? (parsed.length === 1 ? parsed[0] : undefined);
+    if (!matched) return { exists: false };
+    return {
+      exists: true,
+      contentLength: matched.contentLength,
+      etag: matched.etag,
+    };
   }
 
   /**
@@ -363,61 +280,36 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     ctx: DirectoryListContext = {},
   ): Promise<Map<string, RemoteObjectStat>> {
     const remoteBaseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
+    if (!remoteBaseUrl) throw new Error(WEBDAV_URL_ERROR);
     const cleanDir = relativeDir.replace(/^\/+|\/+$/g, "");
-    const dirUrl = this.buildCollectionUrl(rule, cleanDir);
-    if (!remoteBaseUrl || !dirUrl) {
-      throw new Error(WEBDAV_CONFIG_ERROR);
-    }
+    const dirUrl = cleanDir
+      ? `${remoteBaseUrl}/${encodePathSegments(cleanDir)}/`
+      : `${remoteBaseUrl}/`;
 
-    const doRequest = ctx.requestFn ?? requestUrl;
-    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
-    const isCancelled = ctx.isCancelled ?? (() => false);
-    const log = ctx.log ?? (() => {});
-
-    log("PROPFIND Depth: 1 (batch dir)", dirUrl);
-    const res = await requestWithRetry({
-      doRequest,
-      buildParam: async () => {
-        const prepared = await this.prepareRequest(
-          rule,
-          { url: dirUrl, method: "PROPFIND", headers: { Depth: "1" } },
-          secrets,
-        );
-        return {
-          url: prepared.url,
-          method: "PROPFIND",
-          headers: prepared.headers,
-          throw: false,
-        };
-      },
-      rule,
-      secrets,
-      isCancelled,
-      log,
+    ctx.log?.("PROPFIND Depth: 1 (batch dir)", dirUrl);
+    const res = await providerRequest(this, rule, ctx, {
+      url: dirUrl,
+      method: "PROPFIND",
+      headers: { Depth: "1" },
       label: `PROPFIND Depth: 1 ${cleanDir || "/"}`,
-      retryDelayBaseMs: ctx.retryDelayBaseMs,
     });
 
-    if (res.status === 404) {
-      return new Map();
-    }
-    if (res.status !== 207 && (res.status < 200 || res.status >= 300)) {
-      throw new Error(
-        redactRuleSecrets(
-          `PROPFIND Depth: 1 ${cleanDir || "/"} failed with HTTP ${res.status}`,
-          rule,
-          secrets,
-        ),
+    if (res.status === 404) return new Map();
+    if (!isOkStatus(res.status)) {
+      throw formatProviderError(
+        `PROPFIND Depth: 1 ${cleanDir || "/"} failed with HTTP ${res.status}`,
+        rule,
+        ctx.secrets,
       );
     }
 
-    const parsed = parsePropfindXml(res.text);
     const entries = new Map<string, RemoteObjectStat>();
-    for (const entry of parsed) {
+    for (const entry of parsePropfindXml(res.text)) {
       if (entry.isCollection) continue;
       const rel = extractRelativePathFromHref(entry.href, remoteBaseUrl);
-      if (!rel || rel === cleanDir) continue;
-      if (getParentRelativeDir(rel) !== cleanDir) continue;
+      if (!rel || rel === cleanDir || getParentRelativeDir(rel) !== cleanDir) {
+        continue;
+      }
       entries.set(rel, {
         exists: true,
         contentLength: entry.contentLength,
@@ -443,9 +335,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     dirs: string[],
   ): void {
     if (!verifiedDirs) return;
-    for (const dir of dirs) {
-      verifiedDirs.add(`${ruleId}:${dir}`);
-    }
+    for (const dir of dirs) verifiedDirs.add(`${ruleId}:${dir}`);
   }
 
   /**
@@ -459,52 +349,21 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     verifiedDirs: Set<string> | undefined,
     ctx: ObjectTransferContext,
   ): Promise<void> {
-    if (parentDirs.length === 0) return;
-
-    const doRequest = ctx.requestFn ?? requestUrl;
-    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
-    const isCancelled = ctx.isCancelled ?? (() => false);
-    const log = ctx.log ?? (() => {});
-
-    const mkcolDir = async (dir: string): Promise<RequestUrlResponse> => {
+    const mkcolDir = (dir: string) => {
       const dirUrl = this.buildCollectionUrl(rule, dir);
-      if (!dirUrl) {
-        throw new Error("Invalid WebDAV remoteBaseUrl");
-      }
-      log("WebDAV MKCOL", dirUrl);
-      return requestWithRetry({
-        doRequest,
-        buildParam: async () => {
-          const prepared = await this.prepareRequest(
-            rule,
-            { url: dirUrl, method: "MKCOL", headers: {} },
-            secrets,
-          );
-          return {
-            url: prepared.url,
-            method: "MKCOL",
-            headers: prepared.headers,
-            throw: false,
-          };
-        },
-        rule,
-        secrets,
-        isCancelled,
-        log,
+      ctx.log?.("WebDAV MKCOL", dirUrl);
+      return providerRequest(this, rule, ctx, {
+        url: dirUrl,
+        method: "MKCOL",
         label: `MKCOL ${dir}`,
-        retryDelayBaseMs: ctx.retryDelayBaseMs,
       });
     };
 
     const ensureAtIndex = async (idx: number): Promise<void> => {
       if (idx < 0) return;
-      if (isCancelled()) {
-        throw new TransferCancelledError();
-      }
+      if (ctx.isCancelled?.()) throw new TransferCancelledError();
       const dir = parentDirs[idx];
-      if (verifiedDirs?.has(`${rule.id}:${dir}`)) {
-        return;
-      }
+      if (verifiedDirs?.has(`${rule.id}:${dir}`)) return;
 
       let res = await mkcolDir(dir);
       if ((res.status === 409 || res.status === 404) && idx > 0) {
@@ -513,12 +372,10 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
       }
 
       if (!MKCOL_OK_STATUSES.has(res.status)) {
-        throw new Error(
-          redactRuleSecrets(
-            `WebDAV MKCOL ${dir} failed with HTTP ${res.status}`,
-            rule,
-            secrets,
-          ),
+        throw formatProviderError(
+          `WebDAV MKCOL ${dir} failed with HTTP ${res.status}`,
+          rule,
+          ctx.secrets,
         );
       }
 
@@ -535,16 +392,11 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     ctx: ObjectTransferContext = {},
   ): Promise<void> {
     const url = this.buildObjectUrl(rule, relativePath);
-    if (!url) {
-      throw new Error(WEBDAV_CONFIG_ERROR);
-    }
+    if (!url) throw new Error(WEBDAV_URL_ERROR);
 
-    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
-    const log = ctx.log ?? (() => {});
     const verifiedDirs = this.getVerifiedDirSet(ctx.cacheScope);
     const parentDirs = getWebDavParentDirs(relativePath);
-    const deepestParent =
-      parentDirs.length > 0 ? parentDirs[parentDirs.length - 1] : "";
+    const deepestParent = parentDirs[parentDirs.length - 1] ?? "";
     const parentAlreadyVerified =
       !deepestParent || Boolean(verifiedDirs?.has(`${rule.id}:${deepestParent}`));
 
@@ -559,23 +411,19 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     let res = await sendPutObject(this, rule, url, relativePath, body, ctx);
 
     if (parentDirs.length > 0 && (res.status === 409 || res.status === 404)) {
-      for (const dir of parentDirs) {
-        verifiedDirs?.delete(`${rule.id}:${dir}`);
-      }
-      log(
+      for (const dir of parentDirs) verifiedDirs?.delete(`${rule.id}:${dir}`);
+      ctx.log?.(
         `WebDAV PUT got HTTP ${res.status} for ${relativePath}, ensuring parent dirs via MKCOL and retrying`,
       );
       await this.ensureParentDirs(rule, parentDirs, verifiedDirs, ctx);
       res = await sendPutObject(this, rule, url, relativePath, body, ctx);
     }
 
-    if (res.status < 200 || res.status >= 300) {
-      throw new Error(
-        redactRuleSecrets(
-          `HTTP ${res.status} while uploading ${relativePath}`,
-          rule,
-          secrets,
-        ),
+    if (!isOkStatus(res.status)) {
+      throw formatProviderError(
+        `HTTP ${res.status} while uploading ${relativePath}`,
+        rule,
+        ctx.secrets,
       );
     }
 
@@ -591,7 +439,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
         entries: [],
         scannedDirs: 0,
         complete: false,
-        errors: [WEBDAV_CONFIG_ERROR],
+        errors: [WEBDAV_URL_ERROR],
       };
     }
 
@@ -608,34 +456,14 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
         : `${remoteBaseUrl}/`;
 
       ctx.log("PROPFIND Depth: 1", url);
-      const res = await requestWithRetry({
-        doRequest: ctx.requestFn,
-        buildParam: async () => {
-          const prepared = await this.prepareRequest(
-            rule,
-            {
-              url,
-              method: "PROPFIND",
-              headers: { Depth: "1" },
-            },
-            ctx.secrets,
-          );
-          return {
-            url: prepared.url,
-            method: "PROPFIND",
-            headers: prepared.headers,
-            throw: false,
-          };
-        },
-        rule,
-        secrets: ctx.secrets,
-        isCancelled: ctx.isCancelled,
-        log: ctx.log,
+      const res = await providerRequest(this, rule, ctx, {
+        url,
+        method: "PROPFIND",
+        headers: { Depth: "1" },
         label: `PROPFIND Depth: 1 ${relDir || "/"}`,
-        retryDelayBaseMs: ctx.retryDelayBaseMs,
       });
 
-      if (res.status !== 207 && (res.status < 200 || res.status >= 300)) {
+      if (!isOkStatus(res.status)) {
         errors.push(`PROPFIND ${relDir || "/"} failed with HTTP ${res.status}`);
         return;
       }
@@ -654,9 +482,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
       scannedDirs++;
       for (const entry of parsed) {
         const rel = extractRelativePathFromHref(entry.href, remoteBaseUrl);
-        if (rel === null || rel === "" || rel === relDir) {
-          continue;
-        }
+        if (!rel || rel === relDir) continue;
         if (entry.isCollection) {
           if (!visitedDirs.has(rel)) {
             visitedDirs.add(rel);
@@ -671,16 +497,14 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
       }
     };
 
-    const concurrency = Math.max(1, Math.min(6, ctx.dirConcurrency ?? 3));
     let inFlight = 0;
-
     await new Promise<void>((resolve) => {
       const pump = (): void => {
         if (ctx.isCancelled()) {
           if (inFlight === 0) resolve();
           return;
         }
-        while (inFlight < concurrency && dirQueue.length > 0) {
+        while (inFlight < WEBDAV_DIR_CONCURRENCY && dirQueue.length > 0) {
           const nextDir = dirQueue.shift()!;
           inFlight++;
           void scanDir(nextDir)
@@ -712,13 +536,11 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     const entries = Array.from(entriesByPath.values()).sort((a, b) =>
       a.relativePath.localeCompare(b.relativePath),
     );
-    const complete =
-      !ctx.isCancelled() && errors.length === 0 && scannedDirs > 0;
 
     return {
       entries,
       scannedDirs,
-      complete,
+      complete: !ctx.isCancelled() && errors.length === 0,
       errors,
     };
   }

@@ -1,0 +1,192 @@
+import { requestUrl, type Vault } from "obsidian";
+import { getProviderForRule, type RequestUrlFn } from "../providers";
+import { iterRuleFiles, normalizeFolder } from "../core/rules";
+import {
+  EMPTY_SECRET_RESOLVER,
+  redactRuleSecrets,
+  type SecretResolver,
+} from "../core/secrets";
+import type { FolderRule, SyncRuleSummary } from "../core/types";
+import type { InternalWriteSuppressor } from "../core/write-suppressor";
+
+async function ensureVaultFolderTree(
+  vault: Vault,
+  folderPath: string,
+): Promise<void> {
+  let current = "";
+  for (const part of folderPath.split("/").filter(Boolean)) {
+    current = current ? `${current}/${part}` : part;
+    if (await vault.adapter.exists(current)) continue;
+    try {
+      await vault.createFolder(current);
+    } catch {
+      if (!(await vault.adapter.exists(current))) {
+        await vault.adapter.mkdir(current);
+      }
+    }
+  }
+}
+
+export interface SyncRuleOptions {
+  requestFn?: RequestUrlFn;
+  maxKeysPerPage?: number;
+  retryDelayBaseMs?: number;
+  secrets?: SecretResolver;
+  isCancelled?: () => boolean;
+  log?: (msg: string, ...args: unknown[]) => void;
+  /** All configured rules, used to avoid pruning files owned by a more specific nested rule. */
+  allRules?: FolderRule[];
+  /** Live predicate checked right before handling each local file (avoids snapshot race while listing remote). */
+  isProtected?: (path: string) => boolean;
+  /** Optional internal write suppressor so placeholder creation never triggers upload listeners. */
+  suppressor?: InternalWriteSuppressor;
+  /**
+   * Optional callback invoked for each non-empty local file confirmed absent from remote
+   * after a complete listing (e.g. to drop its managed-cache mark so LRU eviction or
+   * default dehydration will never truncate it).
+   */
+  onLocalOnlyFile?: (path: string) => void;
+}
+
+/**
+ * Lists remote files for a FolderRule via its RemoteProvider (WebDAV or S3),
+ * creates missing 0-byte placeholder files locally, and deletes stale 0-byte
+ * placeholders once the remote listing completes cleanly.
+ * Strictly cloud -> local one-way: never writes to remote and never deletes or
+ * modifies non-empty local files (they are reported via `localOnlyFiles` and
+ * `onLocalOnlyFile`).
+ */
+export async function syncPlaceholdersForRule(
+  vault: Vault,
+  rule: FolderRule,
+  extensions: string[],
+  options: SyncRuleOptions = {},
+): Promise<SyncRuleSummary> {
+  const localFolder = normalizeFolder(rule.localFolder);
+  const summary: SyncRuleSummary = {
+    localFolder,
+    scannedDirs: 0,
+    remoteMatchedFiles: 0,
+    created: 0,
+    skippedExisting: 0,
+    removedPlaceholders: 0,
+    localOnlyFiles: 0,
+    errors: [],
+  };
+
+  if (!localFolder) {
+    summary.errors.push("Rule has empty localFolder");
+    return summary;
+  }
+
+  const provider = getProviderForRule(rule);
+  const secrets = options.secrets ?? EMPTY_SECRET_RESOLVER;
+  const isCancelled = options.isCancelled ?? (() => false);
+  const log = options.log ?? (() => {});
+
+  let scanComplete = false;
+  let remotePaths: string[] = [];
+
+  try {
+    const listResult = await provider.list(rule, {
+      extensions,
+      requestFn: options.requestFn ?? requestUrl,
+      secrets,
+      isCancelled,
+      log,
+      maxKeysPerPage: options.maxKeysPerPage,
+      retryDelayBaseMs: options.retryDelayBaseMs,
+    });
+
+    summary.scannedDirs = listResult.scannedDirs;
+    for (const err of listResult.errors) {
+      summary.errors.push(redactRuleSecrets(err, rule, secrets));
+    }
+    scanComplete =
+      !isCancelled() && listResult.complete && listResult.errors.length === 0;
+    remotePaths = listResult.entries.map((entry) => entry.relativePath);
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    summary.errors.push(
+      `Remote list failed: ${redactRuleSecrets(rawMsg, rule, secrets)}`,
+    );
+  }
+
+  if (isCancelled()) return summary;
+
+  summary.remoteMatchedFiles = remotePaths.length;
+
+  const emptyBuf = new ArrayBuffer(0);
+  const ensuredFolders = new Set<string>();
+
+  for (const relPath of remotePaths) {
+    if (isCancelled()) break;
+    const localPath = `${localFolder}/${relPath}`;
+
+    if (await vault.adapter.exists(localPath)) {
+      summary.skippedExisting++;
+      continue;
+    }
+
+    const lastSlash = localPath.lastIndexOf("/");
+    const parentDir = lastSlash > 0 ? localPath.slice(0, lastSlash) : "";
+    if (parentDir && !ensuredFolders.has(parentDir)) {
+      await ensureVaultFolderTree(vault, parentDir);
+      ensuredFolders.add(parentDir);
+    }
+
+    try {
+      const createPlaceholder = () => vault.createBinary(localPath, emptyBuf);
+      if (options.suppressor) {
+        await options.suppressor.withSuppression(localPath, createPlaceholder);
+      } else {
+        await createPlaceholder();
+      }
+      summary.created++;
+    } catch (err) {
+      summary.errors.push(
+        `Create ${localPath} failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  if (scanComplete && !isCancelled()) {
+    const remoteLocalPaths = new Set(
+      remotePaths.map((relPath) => `${localFolder}/${relPath}`),
+    );
+
+    for (const { file } of iterRuleFiles(
+      vault.getFiles(),
+      rule,
+      extensions,
+      options.allRules,
+    )) {
+      if (isCancelled()) break;
+      if (remoteLocalPaths.has(file.path) || options.isProtected?.(file.path)) {
+        continue;
+      }
+
+      if (file.stat.size === 0) {
+        try {
+          await vault.delete(file);
+          summary.removedPlaceholders++;
+          log("Deleted stale 0-byte placeholder:", file.path);
+        } catch (err) {
+          summary.errors.push(
+            `Remove ${file.path} failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      } else {
+        options.onLocalOnlyFile?.(file.path);
+        summary.localOnlyFiles++;
+        log("Kept local-only non-empty file during sync:", file.path);
+      }
+    }
+  } else if (!scanComplete) {
+    log(
+      `Skipping stale placeholder cleanup for "${localFolder}" because remote scan was incomplete`,
+    );
+  }
+
+  return summary;
+}

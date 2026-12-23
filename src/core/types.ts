@@ -7,7 +7,7 @@ export interface BaseRule {
   provider: RemoteProviderId;
   /** Vault-relative folder path (e.g. "_ignore/assets"). */
   localFolder: string;
-  /** Whether this rule participates in hydration and batch scanning. */
+  /** Whether this rule is active for hydration, sync, uploads, dehydration, and cache accounting. */
   enabled: boolean;
   /** Optional custom HTTP headers sent with every request. */
   customHeaders: Record<string, string>;
@@ -69,7 +69,7 @@ export interface AttachmentsOnDemandSettings {
   overwriteExisting: boolean;
   /** Delay in seconds after startup before automatically running placeholder update once (0 = disabled). */
   autoUpdateDelaySeconds: number;
-  /** Cooldown in seconds before automatically retrying a failed hydration. */
+  /** Minimum cooldown in seconds before a failed hydration can be retried on next view. */
   failureCooldownSeconds: number;
   /** Show Obsidian Notices when hydration fails. */
   showErrorNotices: boolean;
@@ -83,13 +83,6 @@ export interface ResolvedRemoteTarget {
   remoteUrl: string;
 }
 
-export interface HydrateOutcome {
-  status: "hydrated" | "skipped" | "failed" | "cancelled";
-  bytesWritten?: number;
-  streamed?: boolean;
-  reason?: string;
-}
-
 export interface SyncRuleSummary {
   localFolder: string;
   scannedDirs: number;
@@ -97,8 +90,7 @@ export interface SyncRuleSummary {
   created: number;
   skippedExisting: number;
   removedPlaceholders: number;
-  removedLocalFiles: number;
-  protectedSkipped: number;
+  localOnlyFiles: number;
   errors: string[];
 }
 

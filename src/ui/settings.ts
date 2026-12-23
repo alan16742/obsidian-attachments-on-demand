@@ -5,23 +5,26 @@ import {
   PluginSettingTab,
   SecretComponent,
   Setting,
+  type TextComponent,
 } from "obsidian";
 import { getCacheUsage } from "../download";
+import type AttachmentsOnDemandPlugin from "../main";
 import {
+  buildS3BucketBaseUrl,
+  formatBytes,
   normalizeBaseUrl,
   normalizeExtension,
   normalizeFolder,
   normalizeS3Bucket,
   normalizeS3Prefix,
-} from "../rules";
-import type AttachmentsOnDemandPlugin from "../main";
+} from "../core/rules";
 import type {
   AttachmentsOnDemandSettings,
   FolderRule,
   RemoteProviderId,
   S3Rule,
   WebDavRule,
-} from "../types";
+} from "../core/types";
 
 export const DEFAULT_EXTENSIONS = [
   "png",
@@ -47,32 +50,76 @@ export const DEFAULT_EXTENSIONS = [
   "pdf",
 ];
 
+const NUMERIC_SETTINGS = {
+  chunkSizeMB: { default: 4, min: 1, max: 32 },
+  chunkConcurrency: { default: 3, min: 1, max: 8 },
+  maxConcurrentFiles: { default: 4, min: 1, max: 12 },
+  maxNonRangeFallbackMB: { default: 32, min: 1, max: 256 },
+  maxLocalCacheMB: { default: 0, min: 0, max: 102400 },
+  maxUploadSizeMB: { default: 100, min: 1, max: 512 },
+  autoUpdateDelaySeconds: { default: 10, min: 0, max: 3600 },
+  failureCooldownSeconds: { default: 15, min: 0, max: 600 },
+} as const;
+
+type NumericSettingKey = keyof typeof NUMERIC_SETTINGS;
+type BooleanSettingKey =
+  | "allowUpload"
+  | "overwriteExisting"
+  | "showErrorNotices"
+  | "debugLogging";
+
 export const DEFAULT_SETTINGS: AttachmentsOnDemandSettings = {
   rules: [],
   extensions: [...DEFAULT_EXTENSIONS],
-  chunkSizeMB: 4,
-  chunkConcurrency: 3,
-  maxConcurrentFiles: 4,
-  maxNonRangeFallbackMB: 32,
-  maxLocalCacheMB: 0,
-  maxUploadSizeMB: 100,
+  chunkSizeMB: NUMERIC_SETTINGS.chunkSizeMB.default,
+  chunkConcurrency: NUMERIC_SETTINGS.chunkConcurrency.default,
+  maxConcurrentFiles: NUMERIC_SETTINGS.maxConcurrentFiles.default,
+  maxNonRangeFallbackMB: NUMERIC_SETTINGS.maxNonRangeFallbackMB.default,
+  maxLocalCacheMB: NUMERIC_SETTINGS.maxLocalCacheMB.default,
+  maxUploadSizeMB: NUMERIC_SETTINGS.maxUploadSizeMB.default,
   allowUpload: false,
   overwriteExisting: false,
-  autoUpdateDelaySeconds: 10,
-  failureCooldownSeconds: 15,
+  autoUpdateDelaySeconds: NUMERIC_SETTINGS.autoUpdateDelaySeconds.default,
+  failureCooldownSeconds: NUMERIC_SETTINGS.failureCooldownSeconds.default,
   showErrorNotices: true,
   debugLogging: false,
 };
 
-function clampInt(
-  val: unknown,
-  fallback: number,
-  min: number,
-  max: number,
-): number {
+function clampSetting(val: unknown, key: NumericSettingKey): number {
+  const { default: fallback, min, max } = NUMERIC_SETTINGS[key];
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(min, Math.min(max, Math.round(num)));
+}
+
+function readString(raw: Record<string, unknown>, key: string): string {
+  return typeof raw[key] === "string" ? raw[key] : "";
+}
+
+function readTrimmed(
+  raw: Record<string, unknown>,
+  key: string,
+  fallback = "",
+): string {
+  return typeof raw[key] === "string" ? raw[key].trim() : fallback;
+}
+
+function readUrl(raw: Record<string, unknown>, key: string): string {
+  const trimmed = readTrimmed(raw, key);
+  return normalizeBaseUrl(trimmed) || trimmed;
+}
+
+function generateRuleId(usedIds?: ReadonlySet<string>): string {
+  for (let i = 0; i < 8; i++) {
+    const candidate =
+      typeof globalThis.crypto?.randomUUID === "function"
+        ? `rule-${globalThis.crypto.randomUUID()}`
+        : `rule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    if (!usedIds || !usedIds.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `rule-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
 function sanitizeCustomHeaders(raw: unknown): Record<string, string> {
@@ -82,94 +129,102 @@ function sanitizeCustomHeaders(raw: unknown): Record<string, string> {
   }
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     const key = k.trim();
-    if (!key) continue;
-    if (typeof v === "string") {
+    if (key && typeof v === "string") {
       result[key] = v;
     }
   }
   return result;
 }
 
+function createDefaultRule(
+  provider: RemoteProviderId,
+  id: string,
+  base: {
+    localFolder?: string;
+    enabled?: boolean;
+    customHeaders?: Record<string, string>;
+  } = {},
+): FolderRule {
+  const common = {
+    id,
+    localFolder: base.localFolder ?? "_ignore/assets",
+    enabled: base.enabled ?? true,
+    customHeaders: base.customHeaders ? { ...base.customHeaders } : {},
+  };
+  if (provider === "s3") {
+    return {
+      ...common,
+      provider: "s3",
+      endpoint: "",
+      region: "us-east-1",
+      bucket: "",
+      prefix: "",
+      accessKeyId: "",
+      secretAccessKeySecretId: "",
+      sessionTokenSecretId: "",
+      pathStyle: true,
+    };
+  }
+  return {
+    ...common,
+    provider: "webdav",
+    remoteBaseUrl: "",
+    useBasicAuth: false,
+    username: "",
+    passwordSecretId: "",
+  };
+}
+
 function sanitizeRule(
   raw: Record<string, unknown>,
-  idx: number,
+  usedIds: Set<string>,
 ): FolderRule | null {
   if (raw.provider !== "webdav" && raw.provider !== "s3") {
     return null;
   }
 
-  const id = typeof raw.id === "string" && raw.id ? raw.id : `rule-${idx + 1}`;
-  const localFolder =
-    typeof raw.localFolder === "string"
-      ? normalizeFolder(raw.localFolder)
-      : "";
-  const enabled = raw.enabled !== false;
-  const customHeaders = sanitizeCustomHeaders(raw.customHeaders);
+  const rawId = readTrimmed(raw, "id");
+  const id = rawId && !usedIds.has(rawId) ? rawId : generateRuleId(usedIds);
+  usedIds.add(id);
+
+  const common = {
+    id,
+    localFolder: normalizeFolder(readString(raw, "localFolder")),
+    enabled: raw.enabled !== false,
+    customHeaders: sanitizeCustomHeaders(raw.customHeaders),
+  };
 
   if (raw.provider === "s3") {
-    const endpoint =
-      typeof raw.endpoint === "string"
-        ? normalizeBaseUrl(raw.endpoint) || raw.endpoint.trim()
-        : "";
-    const region =
-      typeof raw.region === "string" ? raw.region.trim() : "us-east-1";
-    const bucket =
-      typeof raw.bucket === "string" ? normalizeS3Bucket(raw.bucket) : "";
-    const prefix =
-      typeof raw.prefix === "string" ? normalizeS3Prefix(raw.prefix) : "";
-    const accessKeyId =
-      typeof raw.accessKeyId === "string" ? raw.accessKeyId.trim() : "";
-    const secretAccessKeySecretId =
-      typeof raw.secretAccessKeySecretId === "string"
-        ? raw.secretAccessKeySecretId.trim()
-        : "";
-    const sessionTokenSecretId =
-      typeof raw.sessionTokenSecretId === "string"
-        ? raw.sessionTokenSecretId.trim()
-        : "";
-    const pathStyle =
-      typeof raw.pathStyle === "boolean" ? raw.pathStyle : true;
-
-    const s3Rule: S3Rule = {
-      id,
+    return {
+      ...common,
       provider: "s3",
-      localFolder,
-      enabled,
-      endpoint,
-      region,
-      bucket,
-      prefix,
-      accessKeyId,
-      secretAccessKeySecretId,
-      sessionTokenSecretId,
-      pathStyle,
-      customHeaders,
+      endpoint: readUrl(raw, "endpoint"),
+      region: readTrimmed(raw, "region", "us-east-1"),
+      bucket: normalizeS3Bucket(readString(raw, "bucket")),
+      prefix: normalizeS3Prefix(readString(raw, "prefix")),
+      accessKeyId: readTrimmed(raw, "accessKeyId"),
+      secretAccessKeySecretId: readTrimmed(raw, "secretAccessKeySecretId"),
+      sessionTokenSecretId: readTrimmed(raw, "sessionTokenSecretId"),
+      pathStyle: typeof raw.pathStyle === "boolean" ? raw.pathStyle : true,
     };
-    return s3Rule;
   }
 
-  const webDavRule: WebDavRule = {
-    id,
+  return {
+    ...common,
     provider: "webdav",
-    localFolder,
-    remoteBaseUrl:
-      typeof raw.remoteBaseUrl === "string"
-        ? normalizeBaseUrl(raw.remoteBaseUrl) || raw.remoteBaseUrl.trim()
-        : "",
-    enabled,
+    remoteBaseUrl: readUrl(raw, "remoteBaseUrl"),
     useBasicAuth: Boolean(raw.useBasicAuth),
-    username: typeof raw.username === "string" ? raw.username : "",
-    passwordSecretId:
-      typeof raw.passwordSecretId === "string"
-        ? raw.passwordSecretId.trim()
-        : "",
-    customHeaders,
+    username: readString(raw, "username"),
+    passwordSecretId: readTrimmed(raw, "passwordSecretId"),
   };
-  return webDavRule;
 }
 
 export function sanitizeSettings(
-  raw: Partial<AttachmentsOnDemandSettings> | Record<string, unknown> | null | undefined,
+  raw:
+    | Partial<AttachmentsOnDemandSettings>
+    | Record<string, unknown>
+    | null
+    | undefined,
 ): AttachmentsOnDemandSettings {
   const merged = Object.assign({}, DEFAULT_SETTINGS, raw ?? {});
 
@@ -183,84 +238,83 @@ export function sanitizeSettings(
       )
     : [...DEFAULT_EXTENSIONS];
 
+  const usedRuleIds = new Set<string>();
   const rules: FolderRule[] = Array.isArray(merged.rules)
     ? (merged.rules as unknown[])
         .filter((r): r is Record<string, unknown> =>
           Boolean(r && typeof r === "object" && !Array.isArray(r)),
         )
-        .map((r, idx) => sanitizeRule(r, idx))
+        .map((r) => sanitizeRule(r, usedRuleIds))
         .filter((r): r is FolderRule => r !== null)
     : [];
 
   return {
     rules,
     extensions,
-    chunkSizeMB: clampInt(merged.chunkSizeMB, 4, 1, 32),
-    chunkConcurrency: clampInt(merged.chunkConcurrency, 3, 1, 8),
-    maxConcurrentFiles: clampInt(merged.maxConcurrentFiles, 4, 1, 12),
-    maxNonRangeFallbackMB: clampInt(merged.maxNonRangeFallbackMB, 32, 1, 256),
-    maxLocalCacheMB: clampInt(merged.maxLocalCacheMB, 0, 0, 102400),
-    maxUploadSizeMB: clampInt(merged.maxUploadSizeMB, 100, 1, 512),
+    chunkSizeMB: clampSetting(merged.chunkSizeMB, "chunkSizeMB"),
+    chunkConcurrency: clampSetting(merged.chunkConcurrency, "chunkConcurrency"),
+    maxConcurrentFiles: clampSetting(
+      merged.maxConcurrentFiles,
+      "maxConcurrentFiles",
+    ),
+    maxNonRangeFallbackMB: clampSetting(
+      merged.maxNonRangeFallbackMB,
+      "maxNonRangeFallbackMB",
+    ),
+    maxLocalCacheMB: clampSetting(merged.maxLocalCacheMB, "maxLocalCacheMB"),
+    maxUploadSizeMB: clampSetting(merged.maxUploadSizeMB, "maxUploadSizeMB"),
     allowUpload: Boolean(merged.allowUpload),
     overwriteExisting: Boolean(merged.overwriteExisting),
-    autoUpdateDelaySeconds: clampInt(
+    autoUpdateDelaySeconds: clampSetting(
       merged.autoUpdateDelaySeconds,
-      10,
-      0,
-      3600,
+      "autoUpdateDelaySeconds",
     ),
-    failureCooldownSeconds: clampInt(merged.failureCooldownSeconds, 15, 0, 600),
+    failureCooldownSeconds: clampSetting(
+      merged.failureCooldownSeconds,
+      "failureCooldownSeconds",
+    ),
     showErrorNotices: Boolean(merged.showErrorNotices),
     debugLogging: Boolean(merged.debugLogging),
   };
 }
 
-export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / 1024 / 1024).toFixed(2)} MiB`;
-  }
-  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GiB`;
-}
-
-function switchRuleProvider(
+function getRuleConfigWarning(
   rule: FolderRule,
-  nextProvider: RemoteProviderId,
-): FolderRule {
-  if (rule.provider === nextProvider) return rule;
-  if (nextProvider === "s3") {
-    return {
-      id: rule.id,
-      provider: "s3",
-      localFolder: rule.localFolder,
-      enabled: rule.enabled,
-      endpoint: "",
-      region: "us-east-1",
-      bucket: "",
-      prefix: "",
-      accessKeyId: "",
-      secretAccessKeySecretId: "",
-      sessionTokenSecretId: "",
-      pathStyle: true,
-      customHeaders: { ...rule.customHeaders },
-    };
+  secrets: { getSecret(id: string): string | null },
+): string | null {
+  const missing: string[] = [];
+  if (!normalizeFolder(rule.localFolder)) missing.push("local folder");
+  if (rule.provider === "s3") {
+    if (!buildS3BucketBaseUrl(rule)) missing.push("valid endpoint & bucket");
+    if (!rule.accessKeyId.trim()) missing.push("Access Key ID");
+    const secretId = rule.secretAccessKeySecretId.trim();
+    if (!secretId || !secrets.getSecret(secretId)) {
+      missing.push("Secret Access Key");
+    }
+    const tokenId = rule.sessionTokenSecretId?.trim() ?? "";
+    if (tokenId && !secrets.getSecret(tokenId)) {
+      missing.push("Session Token secret");
+    }
+  } else {
+    if (!normalizeBaseUrl(rule.remoteBaseUrl)) missing.push("valid remote URL");
+    if (rule.useBasicAuth) {
+      const hasUser = Boolean(rule.username?.trim());
+      const passId = rule.passwordSecretId?.trim() ?? "";
+      if (!hasUser && !passId) {
+        missing.push("Basic Auth credentials");
+      } else if (passId && !secrets.getSecret(passId)) {
+        missing.push("Basic Auth password secret");
+      }
+    }
   }
-  return {
-    id: rule.id,
-    provider: "webdav",
-    localFolder: rule.localFolder,
-    remoteBaseUrl: "",
-    enabled: rule.enabled,
-    useBasicAuth: false,
-    username: "",
-    passwordSecretId: "",
-    customHeaders: { ...rule.customHeaders },
-  };
+  return missing.length > 0
+    ? `Incomplete rule: missing ${missing.join(", ")}.`
+    : null;
 }
 
 export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   private readonly plugin: AttachmentsOnDemandPlugin;
+  private readonly ruleWarningEls = new Map<string, HTMLElement>();
 
   constructor(app: App, plugin: AttachmentsOnDemandPlugin) {
     super(app, plugin);
@@ -270,11 +324,13 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
+    this.ruleWarningEls.clear();
 
-    const warn = containerEl.createDiv({ cls: "aod-warning-box" });
-    warn.setText(
-      "Important: Exclude all configured rule folders from your sync plugins so hydrated files are never uploaded back.",
-    );
+    containerEl
+      .createDiv({ cls: "aod-warning-box" })
+      .setText(
+        "Important: Exclude all configured rule folders from your sync plugins so hydrated files are never uploaded back.",
+      );
 
     containerEl.createEl("h3", { text: "Folder Mapping Rules" });
 
@@ -289,17 +345,12 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           .setButtonText("Add rule")
           .setCta()
           .onClick(async () => {
-            this.plugin.settings.rules.push({
-              id: `rule-${Date.now()}`,
-              provider: "webdav",
-              localFolder: "_ignore/assets",
-              remoteBaseUrl: "",
-              enabled: true,
-              useBasicAuth: false,
-              username: "",
-              passwordSecretId: "",
-              customHeaders: {},
-            });
+            const usedIds = new Set(
+              this.plugin.settings.rules.map((r) => r.id),
+            );
+            this.plugin.settings.rules.push(
+              createDefaultRule("webdav", generateRuleId(usedIds)),
+            );
             await this.plugin.saveSettings();
             this.display();
           }),
@@ -308,7 +359,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         btn.setButtonText("Update all placeholders").onClick(async () => {
           btn.setDisabled(true);
           try {
-            await this.plugin.updateAllPlaceholders();
+            await this.plugin.actions.updateAllPlaceholders();
           } finally {
             btn.setDisabled(false);
           }
@@ -321,83 +372,49 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       this.app.vault,
       this.plugin.settings.rules,
       this.plugin.settings.extensions,
-      this.plugin.secrets,
       (p) => this.plugin.uploader.isPathPending(p),
       this.plugin.hydrator.getManagedEntries(),
     );
 
-    new Setting(containerEl)
-      .setName("Max local cache size (MiB)")
-      .setDesc(
-        `Soft cap across managed cache files in enabled rule folders (0 = unlimited). Excess LRU files are dehydrated back to 0-byte placeholders; unmanaged local-only files and files currently in use are not evicted. Currently using ${formatBytes(usage.totalBytes)} across ${usage.hydratedFiles} file(s).`,
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder("0")
-          .setValue(String(this.plugin.settings.maxLocalCacheMB))
-          .onChange(async (value) => {
-            const trimmed = value.trim();
-            if (trimmed === "") {
-              this.plugin.settings.maxLocalCacheMB = 0;
-              await this.plugin.saveSettings();
-              return;
-            }
-            const parsed = Number(trimmed);
-            if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 102400) {
-              this.plugin.settings.maxLocalCacheMB = Math.round(parsed);
-              await this.plugin.saveSettings();
-            }
-          }),
-      )
-      .addButton((btn) =>
-        btn.setButtonText("Trim now").onClick(async () => {
-          if (this.plugin.settings.maxLocalCacheMB <= 0) {
-            new Notice("Max local cache size is 0 (unlimited).");
-            return;
-          }
-          btn.setDisabled(true);
-          try {
-            const res = await this.plugin.hydrator.enforceCacheLimit();
-            new Notice(
-              res.dehydratedFiles > 0
-                ? `Trimmed ${res.dehydratedFiles} file(s), reclaimed ${formatBytes(res.reclaimedBytes)}.`
-                : "Local cache is already within the configured limit.",
-            );
-            this.display();
-          } finally {
-            btn.setDisabled(false);
-          }
-        }),
-      );
+    this.addNumericSetting(
+      containerEl,
+      "Max local cache size (MiB)",
+      `Soft cap across managed cache files in enabled rule folders (0 = unlimited). Excess LRU files are dehydrated back to 0-byte placeholders; unmanaged local-only files and files currently in use are not evicted. Currently using ${formatBytes(usage.totalBytes)} across ${usage.hydratedFiles} file(s).`,
+      "maxLocalCacheMB",
+      { emptyValue: 0 },
+    ).addButton((btn) =>
+      btn.setButtonText("Trim now").onClick(async () => {
+        if (this.plugin.settings.maxLocalCacheMB <= 0) {
+          new Notice("Max local cache size is 0 (unlimited).");
+          return;
+        }
+        btn.setDisabled(true);
+        try {
+          const res = await this.plugin.hydrator.enforceCacheLimit();
+          new Notice(
+            res.dehydratedFiles > 0
+              ? `Trimmed ${res.dehydratedFiles} file(s), reclaimed ${formatBytes(res.reclaimedBytes)}.`
+              : "Local cache is already within the configured limit.",
+          );
+          this.display();
+        } finally {
+          btn.setDisabled(false);
+        }
+      }),
+    );
 
-    new Setting(containerEl)
-      .setName("Startup auto-update delay (seconds)")
-      .setDesc(
-        "Run a quiet placeholder update once after Obsidian loads (0 = disabled; takes effect on next startup). Non-empty local-only files are not removed by this startup update.",
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder("10")
-          .setValue(String(this.plugin.settings.autoUpdateDelaySeconds))
-          .onChange(async (value) => {
-            const trimmed = value.trim();
-            if (trimmed === "") {
-              this.plugin.settings.autoUpdateDelaySeconds = 0;
-              await this.plugin.saveSettings();
-              return;
-            }
-            const parsed = Number(trimmed);
-            if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 3600) {
-              this.plugin.settings.autoUpdateDelaySeconds = Math.round(parsed);
-              await this.plugin.saveSettings();
-            }
-          }),
-      );
+    this.addNumericSetting(
+      containerEl,
+      "Startup auto-update delay (seconds)",
+      "Run a quiet placeholder update once after Obsidian loads (0 = disabled; takes effect on next startup). Only creates missing 0-byte placeholders and deletes stale 0-byte placeholders; non-empty local files are never deleted.",
+      "autoUpdateDelaySeconds",
+      { emptyValue: 0 },
+    );
 
     new Setting(containerEl)
       .setName("Allowed extensions")
       .setDesc(
-        "Comma-separated file extensions (without dots) eligible for remote placeholder updates and on-demand hydration.",
+        "Comma-separated file extensions (without dots) eligible for remote placeholder updates, on-demand hydration, and uploads.",
       )
       .addTextArea((text) => {
         text
@@ -418,157 +435,80 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         text.inputEl.style.width = "100%";
       });
 
-    new Setting(containerEl)
-      .setName("Range chunk size (MiB)")
-      .setDesc("Size of each HTTP Range chunk for large files (1–32 MiB).")
-      .addText((text) =>
-        text
-          .setValue(String(this.plugin.settings.chunkSizeMB))
-          .onChange(async (value) => {
-            const parsed = Number(value.trim());
-            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 32) {
-              this.plugin.settings.chunkSizeMB = Math.round(parsed);
-              await this.plugin.saveSettings();
-            }
-          }),
+    this.addNumericSetting(
+      containerEl,
+      "Range chunk size (MiB)",
+      `Size of each HTTP Range chunk for large files (${NUMERIC_SETTINGS.chunkSizeMB.min}–${NUMERIC_SETTINGS.chunkSizeMB.max} MiB).`,
+      "chunkSizeMB",
+    );
+
+    this.addNumericSetting(
+      containerEl,
+      "Chunk concurrency per file",
+      `Concurrent HTTP Range requests when streaming a large file (${NUMERIC_SETTINGS.chunkConcurrency.min}–${NUMERIC_SETTINGS.chunkConcurrency.max}).`,
+      "chunkConcurrency",
+    );
+
+    this.addNumericSetting(
+      containerEl,
+      "Max concurrent files",
+      `Global maximum number of files hydrating or uploading simultaneously (${NUMERIC_SETTINGS.maxConcurrentFiles.min}–${NUMERIC_SETTINGS.maxConcurrentFiles.max}).`,
+      "maxConcurrentFiles",
+    );
+
+    this.addToggleSetting(
+      containerEl,
+      "Allow uploads",
+      "Upload newly added or moved non-empty attachments in enabled rule folders, and allow manual uploads and retries. Disable to pause uploads while keeping queued files protected.",
+      "allowUpload",
+      () => this.display(),
+    );
+
+    if (this.plugin.settings.allowUpload) {
+      this.addNumericSetting(
+        containerEl,
+        "Max upload file size (MiB)",
+        `Maximum size of a single local file allowed for upload (${NUMERIC_SETTINGS.maxUploadSizeMB.min}–${NUMERIC_SETTINGS.maxUploadSizeMB.max} MiB). Files above this limit remain local and protected.`,
+        "maxUploadSizeMB",
       );
 
-    new Setting(containerEl)
-      .setName("Chunk concurrency per file")
-      .setDesc("Concurrent HTTP Range requests when streaming a large file (1–8).")
-      .addText((text) =>
-        text
-          .setValue(String(this.plugin.settings.chunkConcurrency))
-          .onChange(async (value) => {
-            const parsed = Number(value.trim());
-            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 8) {
-              this.plugin.settings.chunkConcurrency = Math.round(parsed);
-              await this.plugin.saveSettings();
-            }
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName("Max concurrent files")
-      .setDesc(
-        "Global maximum number of files hydrating or uploading simultaneously (1–12).",
-      )
-      .addText((text) =>
-        text
-          .setValue(String(this.plugin.settings.maxConcurrentFiles))
-          .onChange(async (value) => {
-            const parsed = Number(value.trim());
-            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 12) {
-              this.plugin.settings.maxConcurrentFiles = Math.round(parsed);
-              await this.plugin.saveSettings();
-            }
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName("Max upload file size (MiB)")
-      .setDesc(
-        "Maximum size of a single local file uploaded automatically (1–512 MiB). Files above this limit remain local and protected.",
-      )
-      .addText((text) =>
-        text
-          .setValue(String(this.plugin.settings.maxUploadSizeMB))
-          .onChange(async (value) => {
-            const parsed = Number(value.trim());
-            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 512) {
-              this.plugin.settings.maxUploadSizeMB = Math.round(parsed);
-              await this.plugin.saveSettings();
-            }
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName("Allow uploads")
-      .setDesc(
-        "Upload newly added or moved non-empty attachments in enabled rule folders, and allow manual uploads and retries. Disable to pause uploads while keeping queued files protected.",
-      )
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.allowUpload)
-          .onChange(async (value) => {
-            this.plugin.settings.allowUpload = value;
-            await this.plugin.saveSettings();
-          }),
-      );
-
-    new Setting(containerEl)
-      .setName("Overwrite existing remote files")
-      .setDesc(
+      this.addToggleSetting(
+        containerEl,
+        "Overwrite existing remote files",
         "When disabled (default), remote name collisions automatically rename the local file with a millisecond timestamp (e.g. photo_20261222175537123.png), update note links, and restore a 0-byte placeholder at the original path.",
-      )
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.overwriteExisting)
-          .onChange(async (value) => {
-            this.plugin.settings.overwriteExisting = value;
-            await this.plugin.saveSettings();
-          }),
+        "overwriteExisting",
       );
+    }
 
-    new Setting(containerEl)
-      .setName("Non-Range fallback limit (MiB)")
-      .setDesc(
-        "Maximum file size accepted if a server ignores Range and returns HTTP 200 with the full body.",
-      )
-      .addText((text) =>
-        text
-          .setValue(String(this.plugin.settings.maxNonRangeFallbackMB))
-          .onChange(async (value) => {
-            const parsed = Number(value.trim());
-            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 256) {
-              this.plugin.settings.maxNonRangeFallbackMB = Math.round(parsed);
-              await this.plugin.saveSettings();
-            }
-          }),
-      );
+    this.addNumericSetting(
+      containerEl,
+      "Non-Range fallback limit (MiB)",
+      `Maximum file size accepted if a server ignores Range and returns HTTP 200 with the full body (${NUMERIC_SETTINGS.maxNonRangeFallbackMB.min}–${NUMERIC_SETTINGS.maxNonRangeFallbackMB.max} MiB).`,
+      "maxNonRangeFallbackMB",
+    );
 
-    new Setting(containerEl)
-      .setName("Failure retry cooldown (seconds)")
-      .setDesc(
-        "Minimum wait before a failed placeholder can be retried on next view.",
-      )
-      .addText((text) =>
-        text
-          .setValue(String(this.plugin.settings.failureCooldownSeconds))
-          .onChange(async (value) => {
-            const parsed = Number(value.trim());
-            if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 600) {
-              this.plugin.settings.failureCooldownSeconds = Math.round(parsed);
-              await this.plugin.saveSettings();
-            }
-          }),
-      );
+    this.addNumericSetting(
+      containerEl,
+      "Failure retry cooldown (seconds)",
+      `Minimum wait before a failed placeholder can be retried on next view (${NUMERIC_SETTINGS.failureCooldownSeconds.min}–${NUMERIC_SETTINGS.failureCooldownSeconds.max} s).`,
+      "failureCooldownSeconds",
+    );
 
     containerEl.createEl("h3", { text: "Diagnostics" });
 
-    new Setting(containerEl)
-      .setName("Show error notices")
-      .setDesc("Display a notice when hydration or startup auto-update fails.")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.showErrorNotices)
-          .onChange(async (value) => {
-            this.plugin.settings.showErrorNotices = value;
-            await this.plugin.saveSettings();
-          }),
-      );
+    this.addToggleSetting(
+      containerEl,
+      "Show error notices",
+      "Display a notice when hydration, upload, or startup auto-update fails.",
+      "showErrorNotices",
+    );
 
-    new Setting(containerEl)
-      .setName("Debug logging")
-      .setDesc("Log hydration and remote scan details to the developer console.")
-      .addToggle((toggle) =>
-        toggle
-          .setValue(this.plugin.settings.debugLogging)
-          .onChange(async (value) => {
-            this.plugin.settings.debugLogging = value;
-            await this.plugin.saveSettings();
-          }),
-      );
+    this.addToggleSetting(
+      containerEl,
+      "Debug logging",
+      "Log hydration, upload, and remote scan details to the developer console.",
+      "debugLogging",
+    );
 
     new Setting(containerEl)
       .setName("Retry failed hydrations")
@@ -585,8 +525,76 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       );
   }
 
+  private addNumericSetting(
+    containerEl: HTMLElement,
+    name: string,
+    desc: string,
+    key: NumericSettingKey,
+    options: { emptyValue?: number } = {},
+  ): Setting {
+    return new Setting(containerEl)
+      .setName(name)
+      .setDesc(desc)
+      .addText((text) => this.bindNumericInput(text, key, options));
+  }
+
+  private addToggleSetting(
+    containerEl: HTMLElement,
+    name: string,
+    desc: string,
+    key: BooleanSettingKey,
+    onAfterSave?: () => void,
+  ): Setting {
+    return new Setting(containerEl)
+      .setName(name)
+      .setDesc(desc)
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings[key]).onChange(async (value) => {
+          this.plugin.settings[key] = value;
+          await this.plugin.saveSettings();
+          onAfterSave?.();
+        }),
+      );
+  }
+
+  private bindNumericInput(
+    text: TextComponent,
+    key: NumericSettingKey,
+    options: { emptyValue?: number } = {},
+  ): TextComponent {
+    const { default: def, min, max } = NUMERIC_SETTINGS[key];
+    text
+      .setPlaceholder(String(def))
+      .setValue(String(this.plugin.settings[key]))
+      .onChange(async (value) => {
+        const trimmed = value.trim();
+        if (trimmed === "" && options.emptyValue !== undefined) {
+          this.plugin.settings[key] = options.emptyValue;
+          await this.plugin.saveSettings();
+          return;
+        }
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+          this.plugin.settings[key] = Math.round(parsed);
+          await this.plugin.saveSettings();
+        }
+      });
+    text.inputEl.addEventListener("blur", () => {
+      text.setValue(String(this.plugin.settings[key]));
+    });
+    return text;
+  }
+
   private getLiveRule(ruleId: string): FolderRule | undefined {
     return this.plugin.settings.rules.find((r) => r.id === ruleId);
+  }
+
+  private syncRuleWarning(rule: FolderRule): void {
+    const el = this.ruleWarningEls.get(rule.id);
+    if (!el) return;
+    const warning = getRuleConfigWarning(rule, this.plugin.secrets);
+    el.setText(warning ?? "");
+    el.style.display = warning ? "" : "none";
   }
 
   private async updateRule(
@@ -596,7 +604,100 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     const target = this.getLiveRule(ruleId);
     if (!target) return;
     mutate(target);
+    this.syncRuleWarning(target);
     await this.plugin.saveSettings();
+  }
+
+  private updateTypedRule<P extends RemoteProviderId>(
+    ruleId: string,
+    provider: P,
+    mutate: (rule: Extract<FolderRule, { provider: P }>) => void,
+  ): Promise<void> {
+    return this.updateRule(ruleId, (r) => {
+      if (r.provider === provider) {
+        mutate(r as Extract<FolderRule, { provider: P }>);
+      }
+    });
+  }
+
+  private addRuleTextField<
+    R extends FolderRule,
+    K extends { [P in keyof R]: R[P] extends string | undefined ? P : never }[keyof R],
+  >(
+    card: HTMLElement,
+    rule: R,
+    key: K,
+    opts: {
+      name: string;
+      desc?: string;
+      placeholder: string;
+      transform?: (val: string) => string;
+      fullWidth?: boolean;
+      onInput?: (val: string) => void;
+    },
+  ): void {
+    const setting = new Setting(card).setName(opts.name);
+    if (opts.desc) setting.setDesc(opts.desc);
+    setting.addText((text) => {
+      text
+        .setPlaceholder(opts.placeholder)
+        .setValue((rule[key] as string | undefined) ?? "")
+        .onChange(async (val) => {
+          const next = opts.transform ? opts.transform(val) : val.trim();
+          opts.onInput?.(next);
+          await this.updateTypedRule(rule.id, rule.provider, (r) => {
+            (r as unknown as R)[key] = next as R[K];
+          });
+        });
+      if (opts.fullWidth) text.inputEl.style.width = "100%";
+    });
+  }
+
+  private addRuleSecretField<
+    R extends FolderRule,
+    K extends { [P in keyof R]: R[P] extends string | undefined ? P : never }[keyof R],
+  >(
+    card: HTMLElement,
+    rule: R,
+    key: K,
+    name: string,
+    desc: string,
+  ): void {
+    new Setting(card)
+      .setName(name)
+      .setDesc(desc)
+      .addComponent((el) =>
+        new SecretComponent(this.app, el)
+          .setValue((rule[key] as string | undefined) ?? "")
+          .onChange((val) =>
+            this.updateTypedRule(rule.id, rule.provider, (r) => {
+              (r as unknown as R)[key] = (val ?? "").trim() as R[K];
+            }),
+          ),
+      );
+  }
+
+  private addRuleToggleField<
+    R extends FolderRule,
+    K extends { [P in keyof R]: R[P] extends boolean ? P : never }[keyof R],
+  >(
+    card: HTMLElement,
+    rule: R,
+    key: K,
+    name: string,
+    desc?: string,
+    redisplay = false,
+  ): void {
+    const setting = new Setting(card).setName(name);
+    if (desc) setting.setDesc(desc);
+    setting.addToggle((toggle) =>
+      toggle.setValue(rule[key] as boolean).onChange(async (val) => {
+        await this.updateTypedRule(rule.id, rule.provider, (r) => {
+          (r as unknown as R)[key] = val as R[K];
+        });
+        if (redisplay) this.display();
+      }),
+    );
   }
 
   private renderRuleCard(
@@ -622,33 +723,21 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         this.display();
       });
 
-    new Setting(card)
-      .setName("Enabled")
-      .addToggle((toggle) =>
-        toggle.setValue(rule.enabled).onChange(async (val) => {
-          await this.updateRule(ruleId, (r) => {
-            r.enabled = val;
-          });
-        }),
-      );
+    this.addRuleToggleField(card, rule, "enabled", "Enabled", undefined, true);
 
-    new Setting(card)
-      .setName("Local folder")
-      .setDesc("Vault-relative folder where 0-byte placeholders live.")
-      .addText((text) =>
-        text
-          .setPlaceholder("_ignore/assets")
-          .setValue(rule.localFolder)
-          .onChange(async (val) => {
-            const normalized = normalizeFolder(val);
-            titleEl.setText(
-              `${providerTag} ${normalized || `Rule #${index + 1}`}`,
-            );
-            await this.updateRule(ruleId, (r) => {
-              r.localFolder = normalized;
-            });
-          }),
-      );
+    const warningEl = card.createDiv({ cls: "aod-warning-box" });
+    this.ruleWarningEls.set(ruleId, warningEl);
+    this.syncRuleWarning(rule);
+
+    this.addRuleTextField(card, rule, "localFolder", {
+      name: "Local folder",
+      desc: "Vault-relative folder where 0-byte placeholders live.",
+      placeholder: "_ignore/assets",
+      transform: normalizeFolder,
+      onInput: (normalized) => {
+        titleEl.setText(`${providerTag} ${normalized || `Rule #${index + 1}`}`);
+      },
+    });
 
     new Setting(card)
       .setName("Storage provider")
@@ -665,12 +754,16 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               (r) => r.id === ruleId,
             );
             if (idx >= 0) {
-              this.plugin.settings.rules[idx] = switchRuleProvider(
-                this.plugin.settings.rules[idx],
-                nextProvider,
-              );
-              await this.plugin.saveSettings();
-              this.display();
+              const curr = this.plugin.settings.rules[idx];
+              if (curr.provider !== nextProvider) {
+                this.plugin.settings.rules[idx] = createDefaultRule(
+                  nextProvider,
+                  curr.id,
+                  curr,
+                );
+                await this.plugin.saveSettings();
+                this.display();
+              }
             }
           }),
       );
@@ -681,17 +774,15 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       this.renderWebDavFields(card, rule);
     }
 
-    const headerRows: Array<{ name: string; value: string }> = Object.entries(
-      rule.customHeaders ?? {},
-    ).map(([name, value]) => ({ name, value }));
+    const headerRows = Object.entries(rule.customHeaders).map(
+      ([name, value]) => ({ name, value }),
+    );
 
     const syncHeaderRows = async (): Promise<void> => {
       const next: Record<string, string> = {};
       for (const row of headerRows) {
         const key = row.name.trim();
-        if (key) {
-          next[key] = row.value;
-        }
+        if (key) next[key] = row.value;
       }
       await this.updateRule(ruleId, (r) => {
         r.customHeaders = next;
@@ -705,10 +796,8 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       focusName = false,
     ): void => {
       const rowSetting = new Setting(headersListEl).setClass("aod-header-row");
-      let nameInputEl: HTMLInputElement | null = null;
       rowSetting
         .addText((text) => {
-          nameInputEl = text.inputEl;
           text.inputEl.addClass("aod-header-name");
           text
             .setPlaceholder("Header name")
@@ -717,6 +806,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               row.name = val;
               await syncHeaderRows();
             });
+          if (focusName) text.inputEl.focus();
         })
         .addText((text) => {
           text.inputEl.type = "password";
@@ -735,16 +825,11 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
             .setTooltip("Remove header")
             .onClick(async () => {
               const idx = headerRows.indexOf(row);
-              if (idx >= 0) {
-                headerRows.splice(idx, 1);
-              }
+              if (idx >= 0) headerRows.splice(idx, 1);
               rowSetting.settingEl.remove();
               await syncHeaderRows();
             }),
         );
-      if (focusName && nameInputEl) {
-        (nameInputEl as HTMLInputElement).focus();
-      }
     };
 
     new Setting(card)
@@ -765,239 +850,129 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       renderHeaderRow(row, false);
     }
 
+    const bindRuleAction = (
+      btn: {
+        setDisabled: (d: boolean) => unknown;
+        onClick: (cb: () => Promise<void>) => unknown;
+      },
+      action: (live: FolderRule) => Promise<void>,
+    ): void => {
+      btn.onClick(async () => {
+        const live = this.getLiveRule(ruleId);
+        if (!live?.enabled) return;
+        btn.setDisabled(true);
+        try {
+          await action(live);
+        } finally {
+          btn.setDisabled(!this.getLiveRule(ruleId)?.enabled);
+        }
+      });
+    };
+
     new Setting(card)
       .setClass("aod-rule-footer")
-      .addButton((btn) =>
+      .addButton((btn) => {
         btn
           .setButtonText("Update placeholders")
           .setCta()
-          .onClick(async () => {
-            const live = this.getLiveRule(ruleId);
-            if (!live) return;
-            btn.setDisabled(true);
-            try {
-              await this.plugin.updateRulePlaceholders(live);
-            } finally {
-              btn.setDisabled(false);
-            }
-          }),
-      )
-      .addButton((btn) =>
-        btn.setButtonText("Dehydrate").onClick(async () => {
-          const live = this.getLiveRule(ruleId);
-          if (!live) return;
-          btn.setDisabled(true);
-          try {
-            await this.plugin.dehydrateRule(live);
-            this.display();
-          } finally {
-            btn.setDisabled(false);
-          }
-        }),
-      );
+          .setDisabled(!rule.enabled);
+        bindRuleAction(btn, async (live) => {
+          await this.plugin.actions.updateRulePlaceholders(live);
+        });
+      })
+      .addButton((btn) => {
+        btn.setButtonText("Dehydrate").setDisabled(!rule.enabled);
+        bindRuleAction(btn, async (live) => {
+          await this.plugin.actions.dehydrateRule(live);
+          this.display();
+        });
+      });
   }
 
   private renderWebDavFields(card: HTMLElement, rule: WebDavRule): void {
-    const ruleId = rule.id;
+    this.addRuleTextField(card, rule, "remoteBaseUrl", {
+      name: "Remote base URL",
+      desc: "WebDAV base URL mapped to the local folder.",
+      placeholder: "https://example.com/dav/assets",
+      transform: (v) => v.trim().replace(/\/+$/, ""),
+      fullWidth: true,
+    });
 
-    new Setting(card)
-      .setName("Remote base URL")
-      .setDesc("WebDAV base URL mapped to the local folder.")
-      .addText((text) => {
-        text
-          .setPlaceholder("https://example.com/dav/assets")
-          .setValue(rule.remoteBaseUrl)
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              if (r.provider === "webdav") {
-                r.remoteBaseUrl = val.trim().replace(/\/+$/, "");
-              }
-            });
-          });
-        text.inputEl.style.width = "100%";
-      });
-
-    new Setting(card)
-      .setName("Basic Auth")
-      .setDesc(
-        "Send HTTP Basic Auth credentials (can be combined with custom headers).",
-      )
-      .addToggle((toggle) =>
-        toggle.setValue(rule.useBasicAuth).onChange(async (val) => {
-          await this.updateRule(ruleId, (r) => {
-            if (r.provider === "webdav") {
-              r.useBasicAuth = val;
-            }
-          });
-          this.display();
-        }),
-      );
+    this.addRuleToggleField(
+      card,
+      rule,
+      "useBasicAuth",
+      "Basic Auth",
+      "Send HTTP Basic Auth credentials (can be combined with custom headers).",
+      true,
+    );
 
     if (rule.useBasicAuth) {
-      new Setting(card).setName("Username").addText((text) =>
-        text
-          .setPlaceholder("username")
-          .setValue(rule.username ?? "")
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              if (r.provider === "webdav") {
-                r.username = val;
-              }
-            });
-          }),
+      this.addRuleTextField(card, rule, "username", {
+        name: "Username",
+        placeholder: "username",
+        transform: (v) => v,
+      });
+      this.addRuleSecretField(
+        card,
+        rule,
+        "passwordSecretId",
+        "Password",
+        "Stored in Obsidian SecretStorage (never saved to data.json).",
       );
-      new Setting(card)
-        .setName("Password")
-        .setDesc("Stored in Obsidian SecretStorage (never saved to data.json).")
-        .addComponent((el) =>
-          new SecretComponent(this.app, el)
-            .setValue(rule.passwordSecretId ?? "")
-            .onChange(async (val) => {
-              await this.updateRule(ruleId, (r) => {
-                if (r.provider === "webdav") {
-                  r.passwordSecretId = (val ?? "").trim();
-                }
-              });
-            }),
-        );
     }
   }
 
   private renderS3Fields(card: HTMLElement, rule: S3Rule): void {
-    const ruleId = rule.id;
-
-    new Setting(card)
-      .setName("Endpoint URL")
-      .setDesc(
-        "Endpoint URL of the S3-compatible service.",
-      )
-      .addText((text) => {
-        text
-          .setPlaceholder("https://s3.us-east-1.amazonaws.com")
-          .setValue(rule.endpoint)
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              if (r.provider === "s3") {
-                r.endpoint = val.trim().replace(/\/+$/, "");
-              }
-            });
-          });
-        text.inputEl.style.width = "100%";
-      });
-
-    new Setting(card)
-      .setName("Region")
-      .setDesc("Region required by the provider (for example, us-east-1 or auto).")
-      .addText((text) =>
-        text
-          .setPlaceholder("us-east-1")
-          .setValue(rule.region)
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              if (r.provider === "s3") {
-                r.region = val.trim();
-              }
-            });
-          }),
-      );
-
-    new Setting(card)
-      .setName("Bucket")
-      .setDesc("S3 bucket name.")
-      .addText((text) =>
-        text
-          .setPlaceholder("my-attachments")
-          .setValue(rule.bucket)
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              if (r.provider === "s3") {
-                r.bucket = normalizeS3Bucket(val);
-              }
-            });
-          }),
-      );
-
-    new Setting(card)
-      .setName("Prefix (optional)")
-      .setDesc(
-        "Optional key prefix inside the bucket mapped to the local folder (leave empty for bucket root).",
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder("vault/assets")
-          .setValue(rule.prefix)
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              if (r.provider === "s3") {
-                r.prefix = normalizeS3Prefix(val);
-              }
-            });
-          }),
-      );
-
-    new Setting(card)
-      .setName("Access Key ID")
-      .setDesc(
-        "Credentials with list, object read, and (if uploads are allowed) object write permissions.",
-      )
-      .addText((text) =>
-        text
-          .setPlaceholder("AKIA...")
-          .setValue(rule.accessKeyId)
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              if (r.provider === "s3") {
-                r.accessKeyId = val.trim();
-              }
-            });
-          }),
-      );
-
-    new Setting(card)
-      .setName("Secret Access Key")
-      .setDesc("Stored in Obsidian SecretStorage (never saved to data.json).")
-      .addComponent((el) =>
-        new SecretComponent(this.app, el)
-          .setValue(rule.secretAccessKeySecretId)
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              if (r.provider === "s3") {
-                r.secretAccessKeySecretId = (val ?? "").trim();
-              }
-            });
-          }),
-      );
-
-    new Setting(card)
-      .setName("Session Token (optional)")
-      .setDesc(
-        "Optional temporary STS session token stored in Obsidian SecretStorage.",
-      )
-      .addComponent((el) =>
-        new SecretComponent(this.app, el)
-          .setValue(rule.sessionTokenSecretId ?? "")
-          .onChange(async (val) => {
-            await this.updateRule(ruleId, (r) => {
-              if (r.provider === "s3") {
-                r.sessionTokenSecretId = (val ?? "").trim();
-              }
-            });
-          }),
-      );
-
-    new Setting(card)
-      .setName("Path-style addressing")
-      .setDesc(
-        "Use endpoint/bucket/key instead of bucket.endpoint/key. Enable if your provider requires path-style addressing.",
-      )
-      .addToggle((toggle) =>
-        toggle.setValue(rule.pathStyle).onChange(async (val) => {
-          await this.updateRule(ruleId, (r) => {
-            if (r.provider === "s3") {
-              r.pathStyle = val;
-            }
-          });
-        }),
-      );
+    this.addRuleTextField(card, rule, "endpoint", {
+      name: "Endpoint URL",
+      desc: "Endpoint URL of the S3-compatible service.",
+      placeholder: "https://s3.us-east-1.amazonaws.com",
+      transform: (v) => v.trim().replace(/\/+$/, ""),
+      fullWidth: true,
+    });
+    this.addRuleTextField(card, rule, "region", {
+      name: "Region",
+      desc: "Region required by the provider (for example, us-east-1 or auto).",
+      placeholder: "us-east-1",
+    });
+    this.addRuleTextField(card, rule, "bucket", {
+      name: "Bucket",
+      desc: "S3 bucket name.",
+      placeholder: "my-attachments",
+      transform: normalizeS3Bucket,
+    });
+    this.addRuleTextField(card, rule, "prefix", {
+      name: "Prefix (optional)",
+      desc: "Optional key prefix inside the bucket mapped to the local folder (leave empty for bucket root).",
+      placeholder: "vault/assets",
+      transform: normalizeS3Prefix,
+    });
+    this.addRuleTextField(card, rule, "accessKeyId", {
+      name: "Access Key ID",
+      desc: "Credentials with list, object read, and (if uploads are allowed) object write permissions.",
+      placeholder: "AKIA...",
+    });
+    this.addRuleSecretField(
+      card,
+      rule,
+      "secretAccessKeySecretId",
+      "Secret Access Key",
+      "Stored in Obsidian SecretStorage (never saved to data.json).",
+    );
+    this.addRuleSecretField(
+      card,
+      rule,
+      "sessionTokenSecretId",
+      "Session Token (optional)",
+      "Optional temporary STS session token stored in Obsidian SecretStorage.",
+    );
+    this.addRuleToggleField(
+      card,
+      rule,
+      "pathStyle",
+      "Path-style addressing",
+      "Use endpoint/bucket/key instead of bucket.endpoint/key. Enable if your provider requires path-style addressing.",
+    );
   }
 }

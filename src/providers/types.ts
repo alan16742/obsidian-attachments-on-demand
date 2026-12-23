@@ -1,6 +1,6 @@
 import type { RequestUrlParam, RequestUrlResponse } from "obsidian";
-import type { SecretResolver } from "../secrets";
-import type { FolderRule, RemoteProviderId } from "../types";
+import type { SecretResolver } from "../core/secrets";
+import type { FolderRule } from "../core/types";
 
 export type RequestUrlFn = (
   request: RequestUrlParam,
@@ -31,11 +31,8 @@ export interface ListContext {
   secrets: SecretResolver;
   isCancelled: () => boolean;
   log: (msg: string, ...args: unknown[]) => void;
-  dirConcurrency?: number;
   /** Optional max-keys per ListObjectsV2 page (primarily for S3 pagination testing). */
   maxKeysPerPage?: number;
-  /** Safety limit on maximum pages fetched in paginated listings. */
-  maxPages?: number;
   /** Base retry delay in ms (default 400). */
   retryDelayBaseMs?: number;
 }
@@ -72,14 +69,6 @@ export interface DirectoryListContext extends ObjectTransferContext {
 }
 
 export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
-  readonly id: RemoteProviderId;
-
-  /** Returns true if the rule has valid remote configuration to sync/hydrate/dehydrate. */
-  isRuleConfigured(rule: TRule, secrets?: SecretResolver): boolean;
-
-  /** Returns a human-readable validation error if the rule is not properly configured, or null if valid. */
-  getConfigError(rule: TRule, secrets?: SecretResolver): string | null;
-
   /** Deterministically derives the remote object URL for a vault-relative file path under the rule. */
   buildObjectUrl(rule: TRule, relativePath: string): string;
 
@@ -98,7 +87,7 @@ export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
    * Returns a Map keyed by rule-relative file path (empty Map if directory does not exist),
    * or null when a paginated listing exceeds `ctx.maxPages` (caller should fall back to per-file statObject).
    */
-  listDirectory?(
+  listDirectory(
     rule: TRule,
     relativeDir: string,
     ctx?: DirectoryListContext,

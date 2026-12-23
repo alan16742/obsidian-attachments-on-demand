@@ -1,144 +1,166 @@
 import { App, Modal } from "obsidian";
-import type { LocalDeleteMode } from "../sync/local-delete";
 
-class ConfirmManualUpdateModal extends Modal {
-  private readonly deleteMode: LocalDeleteMode;
-  private readonly onResolve: (confirmed: boolean) => void;
+interface ConfirmDialogConfig<T> {
+  title: string;
+  message: string;
+  notice?: { text: string; danger?: boolean };
+  confirmText: string;
+  confirmClass?: string;
+  cancelValue: T;
+  getConfirmValue: () => T;
+  renderExtra?: (contentEl: HTMLElement, confirmBtn: HTMLButtonElement) => void;
+}
+
+class ConfirmDialogModal<T> extends Modal {
+  private readonly cfg: ConfirmDialogConfig<T>;
+  private readonly onResolve: (value: T) => void;
   private settled = false;
 
   constructor(
     app: App,
-    deleteMode: LocalDeleteMode,
-    onResolve: (confirmed: boolean) => void,
+    cfg: ConfirmDialogConfig<T>,
+    onResolve: (value: T) => void,
   ) {
     super(app);
-    this.deleteMode = deleteMode;
+    this.cfg = cfg;
     this.onResolve = onResolve;
   }
 
-  private settle(confirmed: boolean): void {
+  private settle(value: T): void {
     if (this.settled) return;
     this.settled = true;
-    this.onResolve(confirmed);
+    this.onResolve(value);
   }
 
   onOpen(): void {
     const { contentEl } = this;
     contentEl.empty();
 
-    this.titleEl.setText("Update placeholders");
-    contentEl.createEl("p", {
-      text:
-        "This will sync 0-byte placeholders from remote and remove local files " +
-        "in the rule folder(s) that no longer exist on the remote server.",
-    });
+    this.titleEl.setText(this.cfg.title);
+    contentEl.createEl("p", { text: this.cfg.message });
 
-    const modeBox = contentEl.createDiv({
-      cls:
-        this.deleteMode === "permanent"
-          ? "aod-warning-box aod-danger-box"
-          : "aod-warning-box",
-    });
-    modeBox.setText(
-      this.deleteMode === "permanent"
-        ? 'Warning: Your Obsidian deletion setting is "Permanently delete". Local-only non-empty files will be permanently deleted and cannot be recovered.'
-        : this.deleteMode === "system-trash"
-          ? 'Local-only non-empty files will be moved to your system trash (per Obsidian\'s deletion setting).'
-          : 'Local-only non-empty files will be moved to the vault .trash folder (per Obsidian\'s deletion setting).',
-    );
+    if (this.cfg.notice) {
+      contentEl
+        .createDiv({
+          cls: this.cfg.notice.danger
+            ? "aod-warning-box aod-danger-box"
+            : "aod-warning-box",
+        })
+        .setText(this.cfg.notice.text);
+    }
 
+    const extraContainer = this.cfg.renderExtra ? contentEl.createDiv() : null;
     const actions = contentEl.createDiv({ cls: "aod-confirm-actions" });
     actions
       .createEl("button", { text: "Cancel" })
       .addEventListener("click", () => {
-        this.settle(false);
+        this.settle(this.cfg.cancelValue);
         this.close();
       });
-    actions
-      .createEl("button", {
-        text: "Continue",
-        cls: this.deleteMode === "permanent" ? "mod-warning" : "mod-cta",
-      })
-      .addEventListener("click", () => {
-        this.settle(true);
-        this.close();
-      });
+
+    const confirmBtn = actions.createEl("button", {
+      text: this.cfg.confirmText,
+      cls: this.cfg.confirmClass,
+    });
+    confirmBtn.addEventListener("click", () => {
+      this.settle(this.cfg.getConfirmValue());
+      this.close();
+    });
+
+    if (this.cfg.renderExtra && extraContainer) {
+      this.cfg.renderExtra(extraContainer, confirmBtn);
+    }
   }
 
   onClose(): void {
     this.contentEl.empty();
-    this.settle(false);
+    this.settle(this.cfg.cancelValue);
   }
 }
 
-export function promptConfirmManualUpdate(
+function openConfirmDialog<T>(
   app: App,
-  deleteMode: LocalDeleteMode,
-): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    new ConfirmManualUpdateModal(app, deleteMode, resolve).open();
+  cfg: ConfirmDialogConfig<T>,
+): Promise<T> {
+  return new Promise<T>((resolve) => {
+    new ConfirmDialogModal(app, cfg, resolve).open();
   });
-}
-
-class ConfirmClearUploadsModal extends Modal {
-  private readonly pendingCount: number;
-  private readonly onResolve: (confirmed: boolean) => void;
-  private settled = false;
-
-  constructor(
-    app: App,
-    pendingCount: number,
-    onResolve: (confirmed: boolean) => void,
-  ) {
-    super(app);
-    this.pendingCount = pendingCount;
-    this.onResolve = onResolve;
-  }
-
-  private settle(confirmed: boolean): void {
-    if (this.settled) return;
-    this.settled = true;
-    this.onResolve(confirmed);
-  }
-
-  onOpen(): void {
-    const { contentEl } = this;
-    contentEl.empty();
-
-    this.titleEl.setText("Clear pending upload queue");
-    contentEl.createEl("p", {
-      text: `Clear ${this.pendingCount} pending upload ${this.pendingCount === 1 ? "record" : "records"}? Local files will NOT be deleted, but they will no longer be protected from placeholder cleanup or dehydration.`,
-    });
-
-    const actions = contentEl.createDiv({ cls: "aod-confirm-actions" });
-    actions
-      .createEl("button", { text: "Cancel" })
-      .addEventListener("click", () => {
-        this.settle(false);
-        this.close();
-      });
-    actions
-      .createEl("button", {
-        text: "Clear queue",
-        cls: "mod-warning",
-      })
-      .addEventListener("click", () => {
-        this.settle(true);
-        this.close();
-      });
-  }
-
-  onClose(): void {
-    this.contentEl.empty();
-    this.settle(false);
-  }
 }
 
 export function promptConfirmClearUploads(
   app: App,
   pendingCount: number,
 ): Promise<boolean> {
-  return new Promise<boolean>((resolve) => {
-    new ConfirmClearUploadsModal(app, pendingCount, resolve).open();
+  return openConfirmDialog<boolean>(app, {
+    title: "Clear pending upload queue",
+    message: `Clear ${pendingCount} pending upload ${pendingCount === 1 ? "record" : "records"}? Local files will NOT be deleted, but they will no longer be tracked as pending uploads or protected from dehydration.`,
+    confirmText: "Clear queue",
+    confirmClass: "mod-warning",
+    cancelValue: false,
+    getConfirmValue: () => true,
+  });
+}
+
+export interface ConfirmDehydrateOptions {
+  label: string;
+  managedFiles: number;
+  managedBytesText: string;
+  unmanagedFiles: number;
+  unmanagedBytesText: string;
+}
+
+export interface ConfirmDehydrateResult {
+  confirmed: boolean;
+  includeUnmanaged: boolean;
+}
+
+export function promptConfirmDehydrate(
+  app: App,
+  opts: ConfirmDehydrateOptions,
+): Promise<ConfirmDehydrateResult> {
+  let includeUnmanaged = false;
+  return openConfirmDialog<ConfirmDehydrateResult>(app, {
+    title: `Dehydrate ${opts.label}`,
+    message:
+      opts.managedFiles > 0
+        ? `${opts.managedFiles} managed cached ${opts.managedFiles === 1 ? "file" : "files"} (${opts.managedBytesText}) will be truncated in-place to 0-byte placeholders and can be re-downloaded on demand.`
+        : "No managed cached files were found in this target.",
+    confirmText: "Dehydrate",
+    cancelValue: { confirmed: false, includeUnmanaged: false },
+    getConfirmValue: () => ({ confirmed: true, includeUnmanaged }),
+    renderExtra: (container, confirmBtn) => {
+      const syncConfirmButton = (): void => {
+        const hasWork =
+          opts.managedFiles > 0 ||
+          (includeUnmanaged && opts.unmanagedFiles > 0);
+        confirmBtn.disabled = !hasWork;
+        confirmBtn.toggleClass("mod-warning", includeUnmanaged);
+        confirmBtn.toggleClass("mod-cta", !includeUnmanaged);
+      };
+
+      if (opts.unmanagedFiles > 0) {
+        const noun = opts.unmanagedFiles === 1 ? "file" : "files";
+        container
+          .createDiv({ cls: "aod-warning-box aod-danger-box" })
+          .setText(
+            `Warning: ${opts.unmanagedFiles} unmanaged ${noun} (${opts.unmanagedBytesText}) are not tracked as synced cache (e.g. added locally, added while uploads were disabled, or modified locally). Dehydrating truncates files in-place to 0 bytes without moving them to Trash — any un-uploaded files will be permanently lost.`,
+          );
+
+        const labelEl = container.createEl("label", {
+          cls: "aod-confirm-checkbox",
+        });
+        const checkbox = labelEl.createEl("input", { type: "checkbox" });
+        checkbox.checked = false;
+        labelEl.createSpan({
+          text: `Also dehydrate ${opts.unmanagedFiles} unmanaged ${noun} (permanent, cannot be recovered from Trash)`,
+        });
+        checkbox.addEventListener("change", () => {
+          includeUnmanaged = checkbox.checked;
+          syncConfirmButton();
+        });
+      }
+
+      syncConfirmButton();
+    },
   });
 }

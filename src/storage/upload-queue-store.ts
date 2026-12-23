@@ -1,34 +1,11 @@
+import { isSafeRelativePath } from "../core/rules";
 import type { PendingUploadRecord } from "../upload/types";
 import type { KeyValueTable, TableBatchOps } from "./indexed-db";
-
-function isSafeVaultPath(path: unknown): path is string {
-  if (
-    typeof path !== "string" ||
-    !path ||
-    path.startsWith("/") ||
-    path.endsWith("/")
-  ) {
-    return false;
-  }
-  const segments = path.split("/");
-  for (const seg of segments) {
-    if (
-      !seg ||
-      seg === "." ||
-      seg === ".." ||
-      seg.includes("\\") ||
-      seg.includes("\0")
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
 
 function sanitizeRecord(raw: unknown): PendingUploadRecord | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
-  if (!isSafeVaultPath(r.path)) return null;
+  if (!isSafeRelativePath(r.path)) return null;
   if (typeof r.ruleId !== "string" || !r.ruleId.trim()) return null;
 
   const createdAt =
@@ -100,14 +77,9 @@ export class UploadQueueStore {
   async load(): Promise<void> {
     try {
       const entries = await this.table.getAll();
-      if (this.dirtyClear) return;
       for (const [, value] of entries) {
         const sanitized = sanitizeRecord(value);
-        if (
-          sanitized &&
-          !this.dirtyPuts.has(sanitized.path) &&
-          !this.dirtyDeletes.has(sanitized.path)
-        ) {
+        if (sanitized) {
           this.items.set(sanitized.path, sanitized);
         }
       }
@@ -208,10 +180,6 @@ export class UploadQueueStore {
     return this.items.size;
   }
 
-  paths(): ReadonlySet<string> {
-    return new Set(this.items.keys());
-  }
-
   list(): PendingUploadRecord[] {
     return Array.from(this.items.values())
       .map((r) => ({ ...r }))
@@ -261,7 +229,7 @@ export class UploadQueueStore {
     newPath: string,
     newRuleId?: string,
   ): PendingUploadRecord | undefined {
-    if (!isSafeVaultPath(newPath)) return undefined;
+    if (!isSafeRelativePath(newPath)) return undefined;
     const existing = this.items.get(oldPath);
     if (!existing) return undefined;
     if (oldPath === newPath) {

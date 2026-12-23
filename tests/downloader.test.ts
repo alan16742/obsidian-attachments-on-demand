@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile } from "./mocks/obsidian";
 import { cleanupTempDir, downloadAndHydrateFile } from "../src/download";
-import { createMapSecretResolver } from "../src/secrets";
+import { createMapSecretResolver } from "../src/core/secrets";
 import { DEFAULT_SETTINGS } from "../src/ui/settings";
-import type { AttachmentsOnDemandSettings, FolderRule } from "../src/types";
+import type { AttachmentsOnDemandSettings, FolderRule } from "../src/core/types";
 
 const testSecrets = createMapSecretResolver({
   "webdav-pass": "secret",

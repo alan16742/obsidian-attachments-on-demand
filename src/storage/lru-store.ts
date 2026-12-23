@@ -91,17 +91,15 @@ export class LruAccessStore {
       const entries = await this.table.getAll();
       let droppedInvalid = 0;
       for (const [path, raw] of entries) {
-        if (this.dirtyPuts.has(path) || this.dirtyDeletes.has(path)) {
-          continue;
-        }
-        if (typeof path === "string" && path.length > 0 && isValidEntry(raw)) {
+        if (typeof path !== "string" || !path) continue;
+        if (isValidEntry(raw)) {
           this.map.set(path, {
             accessedAt: raw.accessedAt,
             size: raw.size,
             mtime: raw.mtime,
             remoteUrl: raw.remoteUrl,
           });
-        } else if (typeof path === "string" && path.length > 0) {
+        } else {
           this.dirtyDeletes.add(path);
           droppedInvalid++;
         }
@@ -145,18 +143,7 @@ export class LruAccessStore {
     meta: ManagedFileFingerprint,
     now = Date.now(),
   ): void {
-    if (
-      !path ||
-      !Number.isFinite(now) ||
-      now <= 0 ||
-      !Number.isFinite(meta.size) ||
-      meta.size <= 0 ||
-      !Number.isFinite(meta.mtime) ||
-      meta.mtime < 0 ||
-      !meta.remoteUrl
-    ) {
-      return;
-    }
+    if (!path || meta.size <= 0 || !meta.remoteUrl) return;
     const next: LruManagedEntry = {
       accessedAt: now,
       size: meta.size,
@@ -183,7 +170,6 @@ export class LruAccessStore {
    * Never creates a new entry, so viewing a local-only file never makes it evictable.
    */
   touch(path: string, now = Date.now()): boolean {
-    if (!path || !Number.isFinite(now) || now <= 0) return false;
     const prev = this.map.get(path);
     if (!prev) return false;
     if (prev.accessedAt === now) return true;

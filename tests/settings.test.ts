@@ -131,4 +131,34 @@ describe("settings sanitization", () => {
       customHeaders: {},
     });
   });
+
+  it("assigns unique IDs when rule IDs are missing or duplicated", () => {
+    const sanitized = sanitizeSettings({
+      rules: [
+        {
+          id: "dup",
+          provider: "webdav",
+          localFolder: "_ignore/a",
+          remoteBaseUrl: "https://example.com/a",
+        },
+        {
+          id: "dup",
+          provider: "webdav",
+          localFolder: "_ignore/b",
+          remoteBaseUrl: "https://example.com/b",
+        },
+        {
+          provider: "webdav",
+          localFolder: "_ignore/c",
+          remoteBaseUrl: "https://example.com/c",
+        },
+      ],
+    });
+
+    expect(sanitized.rules).toHaveLength(3);
+    expect(sanitized.rules[0].id).toBe("dup");
+    expect(sanitized.rules[1].id).not.toBe("dup");
+    expect(sanitized.rules[2].id).toBeTruthy();
+    expect(new Set(sanitized.rules.map((r) => r.id)).size).toBe(3);
+  });
 });

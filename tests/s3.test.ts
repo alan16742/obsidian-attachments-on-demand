@@ -7,7 +7,7 @@ import {
   buildS3BucketBaseUrl,
   buildS3ObjectUrl,
   encodeS3PathSegments,
-} from "../src/rules";
+} from "../src/core/rules";
 import {
   buildS3ListUrl,
   EMPTY_PAYLOAD_SHA256,
@@ -19,10 +19,10 @@ import {
 import {
   createMapSecretResolver,
   createObsidianSecretResolver,
-} from "../src/secrets";
+} from "../src/core/secrets";
 import { DEFAULT_SETTINGS } from "../src/ui/settings";
-import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
-import type { AttachmentsOnDemandSettings, S3Rule } from "../src/types";
+import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
+import type { AttachmentsOnDemandSettings, S3Rule } from "../src/core/types";
 
 const TEST_SECRET_ACCESS_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 const TEST_SESSION_TOKEN = "FwoGZXIvYXdzEBYaDExampleToken";
@@ -480,7 +480,7 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       };
     };
 
-    const trashed: string[] = [];
+    const localOnly: string[] = [];
     const summary = await syncPlaceholdersForRule(
       vault,
       baseS3Rule,
@@ -488,14 +488,7 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       {
         requestFn,
         secrets: baseS3Secrets,
-        deletePolicy: {
-          deletePlaceholder: (file) => vault.delete(file),
-          removeLocalFile: async (f) => {
-            trashed.push(f.path);
-            tfiles.delete(f.path);
-            files.delete(f.path);
-          },
-        },
+        onLocalOnlyFile: (path) => localOnly.push(path),
       },
     );
 
@@ -505,8 +498,9 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
     expect(summary.created).toBe(2);
     expect(summary.skippedExisting).toBe(1);
     expect(summary.removedPlaceholders).toBe(1);
-    expect(summary.removedLocalFiles).toBe(1);
-    expect(trashed).toEqual(["_ignore/s3/local-only.jpg"]);
+    expect(summary.localOnlyFiles).toBe(1);
+    expect(localOnly).toEqual(["_ignore/s3/local-only.jpg"]);
+    expect(files.get("_ignore/s3/local-only.jpg")?.byteLength).toBe(2048);
     expect(files.get("_ignore/s3/existing.jpg")?.byteLength).toBe(4096);
     expect(files.get("_ignore/s3/pics/12月.png")?.byteLength).toBe(0);
     expect(files.get("_ignore/s3/video.mp4")?.byteLength).toBe(0);
@@ -532,7 +526,7 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       json: null,
     });
 
-    const trashed: string[] = [];
+    const localOnly: string[] = [];
     const summary = await syncPlaceholdersForRule(
       vault,
       baseS3Rule,
@@ -540,19 +534,16 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       {
         requestFn,
         secrets: baseS3Secrets,
-        deletePolicy: {
-          deletePlaceholder: (file) => vault.delete(file),
-          removeLocalFile: async (f) => {
-            trashed.push(f.path);
-          },
+        onLocalOnlyFile: (path) => {
+          localOnly.push(path);
         },
       },
     );
 
     expect(summary.errors.some((e) => e.includes("loop"))).toBe(true);
     expect(summary.removedPlaceholders).toBe(0);
-    expect(summary.removedLocalFiles).toBe(0);
-    expect(trashed).toEqual([]);
+    expect(summary.localOnlyFiles).toBe(0);
+    expect(localOnly).toEqual([]);
     expect(tfiles.has("_ignore/s3/keep-placeholder.png")).toBe(true);
     expect(tfiles.has("_ignore/s3/keep-local.jpg")).toBe(true);
   });
@@ -574,16 +565,13 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
     const s1 = await syncPlaceholdersForRule(vault, baseS3Rule, ["jpg", "png"], {
       requestFn: missingTokenFn,
       secrets: baseS3Secrets,
-      deletePolicy: {
-        deletePlaceholder: (file) => vault.delete(file),
-        removeLocalFile: async () => {
-          throw new Error("should not trash");
-        },
+      onLocalOnlyFile: () => {
+        throw new Error("should not report local-only on incomplete list");
       },
     });
     expect(s1.errors.length).toBe(1);
     expect(s1.removedPlaceholders).toBe(0);
-    expect(s1.removedLocalFiles).toBe(0);
+    expect(s1.localOnlyFiles).toBe(0);
 
     let call = 0;
     const failPage2Fn = async (): Promise<RequestUrlResponse> => {
@@ -613,16 +601,13 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       requestFn: failPage2Fn,
       secrets: baseS3Secrets,
       retryDelayBaseMs: 0,
-      deletePolicy: {
-        deletePlaceholder: (file) => vault.delete(file),
-        removeLocalFile: async () => {
-          throw new Error("should not trash");
-        },
+      onLocalOnlyFile: () => {
+        throw new Error("should not report local-only on page 2 failure");
       },
     });
     expect(s2.errors.length).toBe(1);
     expect(s2.removedPlaceholders).toBe(0);
-    expect(s2.removedLocalFiles).toBe(0);
+    expect(s2.localOnlyFiles).toBe(0);
     expect(tfiles.size).toBe(2);
   });
 

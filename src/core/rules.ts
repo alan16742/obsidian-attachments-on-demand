@@ -1,9 +1,7 @@
-import type { SecretResolver } from "./secrets";
 import type {
   FolderRule,
   ResolvedRemoteTarget,
   S3Rule,
-  WebDavRule,
 } from "./types";
 
 export function normalizeFolder(folder: string): string {
@@ -12,6 +10,45 @@ export function normalizeFolder(folder: string): string {
     .replace(/\\/g, "/")
     .replace(/^\/+/, "")
     .replace(/\/+$/, "");
+}
+
+export function areSafeRelativeSegments(segments: string[]): boolean {
+  for (const seg of segments) {
+    if (
+      !seg ||
+      seg === "." ||
+      seg === ".." ||
+      seg.includes("/") ||
+      seg.includes("\\") ||
+      seg.includes("\0")
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isSafeRelativePath(path: unknown): path is string {
+  return (
+    typeof path === "string" &&
+    path.length > 0 &&
+    areSafeRelativeSegments(path.split("/"))
+  );
+}
+
+export function getParentRelativeDir(relativePath: string): string {
+  const clean = relativePath.replace(/^\/+|\/+$/g, "");
+  const slash = clean.lastIndexOf("/");
+  return slash > 0 ? clean.slice(0, slash) : "";
+}
+
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / 1024 / 1024).toFixed(2)} MiB`;
+  }
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GiB`;
 }
 
 export function normalizeBaseUrl(rawUrl: string): string {
@@ -96,12 +133,7 @@ export function buildS3BucketBaseUrl(rule: S3Rule): string {
   if (!endpoint || !bucket || /[\\/\s?#]/.test(bucket)) {
     return "";
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(endpoint);
-  } catch {
-    return "";
-  }
+  const parsed = new URL(endpoint);
   const basePath = parsed.pathname.replace(/\/+$/, "");
   if (rule.pathStyle) {
     return `${parsed.origin}${basePath}/${encodeS3PathSegments(bucket)}`;
@@ -121,35 +153,47 @@ export function buildS3ObjectUrl(rule: S3Rule, relativePath: string): string {
   return `${bucketBase}/${encodeS3PathSegments(key)}`;
 }
 
-export function isWebDavRule(rule: FolderRule): rule is WebDavRule {
-  return rule.provider === "webdav";
-}
-
 export function isS3Rule(rule: FolderRule): rule is S3Rule {
   return rule.provider === "s3";
 }
 
 /**
- * Checks whether a rule has valid localFolder and remote backend configuration.
- * When `secrets` is provided, S3 rules also verify that the referenced Secret Access Key
- * exists in Obsidian SecretStorage.
+ * Checks whether a file inside `rule`'s folder belongs to `rule` rather than
+ * a more specific enabled nested rule in `allRules`.
  */
-export function isRuleConfigured(
+export function isFileOwnedByRule(
+  filePath: string,
   rule: FolderRule,
-  secrets?: SecretResolver,
+  allRules?: FolderRule[],
 ): boolean {
-  if (!normalizeFolder(rule.localFolder)) return false;
-  if (isS3Rule(rule)) {
-    const secretId = rule.secretAccessKeySecretId?.trim() ?? "";
-    if (!buildS3BucketBaseUrl(rule) || !rule.accessKeyId?.trim() || !secretId) {
-      return false;
+  if (!allRules || allRules.length === 0) return true;
+  const owner = resolveRemoteTarget(filePath, allRules);
+  return !owner || owner.rule.id === rule.id;
+}
+
+/**
+ * Yields files belonging to `rule` (inside its normalized localFolder, matching
+ * allowed `extensions`, and not shadowed by a more specific nested rule in `allRules`).
+ */
+export function* iterRuleFiles<T extends { path: string }>(
+  files: Iterable<T>,
+  rule: FolderRule,
+  extensions: string[],
+  allRules?: FolderRule[],
+): Generator<{ file: T; prefix: string }> {
+  const folder = normalizeFolder(rule.localFolder);
+  if (!folder) return;
+  const prefix = `${folder}/`;
+  for (const file of files) {
+    if (
+      !file.path.startsWith(prefix) ||
+      !isExtensionAllowed(file.path, extensions) ||
+      !isFileOwnedByRule(file.path, rule, allRules)
+    ) {
+      continue;
     }
-    if (secrets) {
-      return Boolean(secrets.getSecret(secretId));
-    }
-    return true;
+    yield { file, prefix };
   }
-  return Boolean(normalizeBaseUrl(rule.remoteBaseUrl));
 }
 
 export function buildRemoteUrlForRule(
@@ -165,22 +209,22 @@ export function buildRemoteUrlForRule(
 }
 
 /**
- * Matches a vault-relative file path against enabled FolderRules using
- * longest localFolder prefix match, and derives its deterministic remote URL.
+ * Finds the longest localFolder prefix matching `filePath`.
+ * Disabled rules are skipped unless `includeDisabled` is true.
  */
-export function resolveRemoteTarget(
+export function findLongestMatchingRule(
   filePath: string,
   rules: FolderRule[],
-  secrets?: SecretResolver,
-): ResolvedRemoteTarget | null {
+  options: { includeDisabled?: boolean } = {},
+): { rule: FolderRule; relativePath: string } | null {
   const normalizedPath = filePath.replace(/\\/g, "/").replace(/^\/+/, "");
   let bestRule: FolderRule | null = null;
   let bestPrefixLen = -1;
 
   for (const rule of rules) {
-    if (!rule.enabled) continue;
-    if (!isRuleConfigured(rule, secrets)) continue;
+    if (!options.includeDisabled && !rule.enabled) continue;
     const folder = normalizeFolder(rule.localFolder);
+    if (!folder) continue;
 
     if (
       normalizedPath.startsWith(folder + "/") &&
@@ -194,14 +238,26 @@ export function resolveRemoteTarget(
   if (!bestRule) return null;
 
   const relativePath = normalizedPath.slice(bestPrefixLen + 1);
-  if (!relativePath) return null;
+  return relativePath ? { rule: bestRule, relativePath } : null;
+}
 
-  const remoteUrl = buildRemoteUrlForRule(bestRule, relativePath);
+/**
+ * Matches a vault-relative file path against enabled FolderRules using
+ * longest localFolder prefix match, and derives its deterministic remote URL.
+ */
+export function resolveRemoteTarget(
+  filePath: string,
+  rules: FolderRule[],
+): ResolvedRemoteTarget | null {
+  const matched = findLongestMatchingRule(filePath, rules);
+  if (!matched) return null;
+
+  const remoteUrl = buildRemoteUrlForRule(matched.rule, matched.relativePath);
   if (!remoteUrl) return null;
 
   return {
-    rule: bestRule,
-    relativePath,
+    rule: matched.rule,
+    relativePath: matched.relativePath,
     remoteUrl,
   };
 }

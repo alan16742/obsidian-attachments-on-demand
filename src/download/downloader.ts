@@ -10,24 +10,21 @@ import {
   getProviderForRule,
   parseContentRange,
   requestWithRetry,
-  type RemoteProvider,
   type RequestUrlFn,
 } from "../providers";
-import { normalizeFolder } from "../rules";
-import { EMPTY_SECRET_RESOLVER, type SecretResolver } from "../secrets";
+import { normalizeFolder } from "../core/rules";
+import type { SecretResolver } from "../core/secrets";
 import type {
+  AttachmentsOnDemandSettings,
   ExtendedDataAdapter,
   FolderRule,
-  AttachmentsOnDemandSettings,
-} from "../types";
-import type { InternalWriteSuppressor } from "../write-suppressor";
+} from "../core/types";
+import type { InternalWriteSuppressor } from "../core/write-suppressor";
 import { validateDownloadPayload } from "./payload";
 
 export interface DownloadProgress {
   downloadedBytes: number;
   totalBytes: number;
-  chunkIndex: number;
-  totalChunks: number;
 }
 
 export interface DownloadContext {
@@ -35,10 +32,9 @@ export interface DownloadContext {
   settings: AttachmentsOnDemandSettings;
   isCancelled: () => boolean;
   log: (msg: string, ...args: unknown[]) => void;
+  secrets: SecretResolver;
   onProgress?: (progress: DownloadProgress) => void;
   requestFn?: RequestUrlFn;
-  provider?: RemoteProvider;
-  secrets?: SecretResolver;
   /** Live set of in-flight .part paths so startup temp cleanup never deletes active downloads. */
   activeTempPaths?: Set<string>;
   /** Optional internal write suppressor so hydration writes never trigger upload listeners. */
@@ -80,9 +76,7 @@ async function removeEmptyDirQuietly(
   adapter: ExtendedDataAdapter,
   dirPath: string,
 ): Promise<void> {
-  if (typeof adapter.rmdir !== "function") return;
   try {
-    if (!(await adapter.exists(dirPath))) return;
     const listed = await adapter.list(dirPath);
     if (listed.files.length === 0 && listed.folders.length === 0) {
       await adapter.rmdir(dirPath, false);
@@ -117,12 +111,38 @@ async function removeQuietly(
   path: string,
 ): Promise<void> {
   try {
-    if (await adapter.exists(path)) {
-      await adapter.remove(path);
-    }
+    await adapter.remove(path);
   } catch {
     // Ignore cleanup errors.
   }
+}
+
+function getInternalRename(
+  adapter: ExtendedDataAdapter,
+): { label: string; rename: (from: string, to: string) => Promise<void> } | null {
+  if (typeof adapter.getFullPath !== "function") return null;
+  if (Platform.isDesktop) {
+    const fsPromises = (
+      globalThis as unknown as {
+        require?: (id: string) => {
+          promises?: { rename?: (a: string, b: string) => Promise<void> };
+        };
+      }
+    ).require?.("fs")?.promises;
+    if (typeof fsPromises?.rename === "function") {
+      return {
+        label: "desktop fs.rename",
+        rename: fsPromises.rename.bind(fsPromises),
+      };
+    }
+  }
+  if (typeof adapter.fs?.rename === "function") {
+    return {
+      label: "mobile fs.rename",
+      rename: adapter.fs.rename.bind(adapter.fs),
+    };
+  }
+  return null;
 }
 
 /**
@@ -137,57 +157,34 @@ async function commitPartFile(
   expectedSize: number,
   log: (msg: string, ...args: unknown[]) => void,
 ): Promise<void> {
-  // Strategy 1: Desktop Node fs.promises.rename (atomic overwrite in place).
-  if (Platform.isDesktop && typeof adapter.getFullPath === "function") {
+  const internal = getInternalRename(adapter);
+  if (internal) {
+    let renamed = false;
     try {
-      const fsPromises = (
-        globalThis as unknown as {
-          require?: (id: string) => {
-            promises: { rename: (a: string, b: string) => Promise<void> };
-          };
-        }
-      ).require?.("fs")?.promises;
-      if (fsPromises?.rename) {
-        const fullTmp = adapter.getFullPath(tmpPath);
-        const fullTarget = adapter.getFullPath(targetPath);
-        await fsPromises.rename(fullTmp, fullTarget);
-        if (typeof adapter.reconcileInternalFile === "function") {
-          await adapter.reconcileInternalFile(targetPath);
-        }
-        const st = await adapter.stat(targetPath);
-        if (st && st.size === expectedSize) {
-          log("Committed via desktop fs.rename:", targetPath);
-          return;
-        }
-      }
+      await internal.rename(
+        adapter.getFullPath!(tmpPath),
+        adapter.getFullPath!(targetPath),
+      );
+      renamed = true;
     } catch (err) {
-      log("Desktop atomic rename fallback:", err);
+      log(`Atomic ${internal.label} fallback:`, err);
     }
-  }
-
-  // Strategy 2: Mobile CapacitorAdapter internal fs.rename (atomic overwrite without deleting TFile).
-  if (
-    typeof adapter.fs?.rename === "function" &&
-    typeof adapter.getFullPath === "function"
-  ) {
-    try {
-      const fullTmp = adapter.getFullPath(tmpPath);
-      const fullTarget = adapter.getFullPath(targetPath);
-      await adapter.fs.rename(fullTmp, fullTarget);
+    if (renamed) {
       if (typeof adapter.reconcileInternalFile === "function") {
         await adapter.reconcileInternalFile(targetPath);
       }
       const st = await adapter.stat(targetPath);
-      if (st && st.size === expectedSize) {
-        log("Committed via mobile fs.rename:", targetPath);
-        return;
+      if (st && st.size !== expectedSize) {
+        throw new Error(
+          `Committed file size mismatch after ${internal.label}: expected ${expectedSize}, got ${st.size}`,
+        );
       }
-    } catch (err) {
-      log("Mobile atomic fs.rename fallback:", err);
+      log(`Committed via ${internal.label}:`, targetPath);
+      return;
     }
   }
 
-  // Strategy 3: Public DataAdapter API (remove target then rename .part -> target).
+  // Fallback: Public DataAdapter API (remove target then rename .part -> target).
   // Restores the 0-byte empty placeholder if rename fails after remove.
   if (!(await adapter.exists(tmpPath))) {
     throw new Error("Temp .part file missing before fallback commit");
@@ -212,28 +209,23 @@ export async function downloadAndHydrateFile(
   rule: FolderRule,
   ctx: DownloadContext,
 ): Promise<DownloadResult> {
-  const { vault, settings, isCancelled, log } = ctx;
+  const { vault, settings, isCancelled, log, secrets } = ctx;
   const doRequest = ctx.requestFn ?? requestUrl;
-  const provider = ctx.provider ?? getProviderForRule(rule);
-  const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
+  const provider = getProviderForRule(rule);
   const adapter = vault.adapter as ExtendedDataAdapter;
 
   if (isCancelled()) {
     throw new HydrationCancelledError();
   }
 
-  const chunkSize = Math.max(
-    256 * 1024,
-    Math.floor(settings.chunkSizeMB * 1024 * 1024),
+  const chunkSize = Math.floor(settings.chunkSizeMB * 1024 * 1024);
+  const chunkConcurrency = Math.floor(settings.chunkConcurrency);
+  const maxFallbackBytes = Math.floor(
+    settings.maxNonRangeFallbackMB * 1024 * 1024,
   );
-  const chunkConcurrency = Math.max(
-    1,
-    Math.min(8, Math.floor(settings.chunkConcurrency)),
-  );
-  const maxFallbackBytes = Math.max(
-    1024 * 1024,
-    Math.floor(settings.maxNonRangeFallbackMB * 1024 * 1024),
-  );
+
+  const runSuppressed = <T>(fn: () => Promise<T>): Promise<T> =>
+    ctx.suppressor ? ctx.suppressor.withSuppression(file.path, fn) : fn();
 
   const buildRangeRequest = async (rangeHeader: string): Promise<RequestUrlParam> => {
     const prepared = await provider.prepareRequest(
@@ -290,13 +282,7 @@ export async function downloadAndHydrateFile(
         `Server ignored Range header and file (${(buf.byteLength / 1024 / 1024).toFixed(1)} MiB) exceeds maxNonRangeFallbackMB (${settings.maxNonRangeFallbackMB} MiB)`,
       );
     }
-    if (ctx.suppressor) {
-      await ctx.suppressor.withSuppression(file.path, () =>
-        vault.modifyBinary(file, buf),
-      );
-    } else {
-      await vault.modifyBinary(file, buf);
-    }
+    await runSuppressed(() => vault.modifyBinary(file, buf));
     return { bytesWritten: buf.byteLength, streamed: false };
   }
 
@@ -334,14 +320,8 @@ export async function downloadAndHydrateFile(
   }
 
   // Fast path: entire file arrived in the very first Range request.
-  if (rangeInfo.end + 1 >= rangeInfo.total) {
-    if (ctx.suppressor) {
-      await ctx.suppressor.withSuppression(file.path, () =>
-        vault.modifyBinary(file, firstBuf),
-      );
-    } else {
-      await vault.modifyBinary(file, firstBuf);
-    }
+  if (rangeInfo.end + 1 === rangeInfo.total) {
+    await runSuppressed(() => vault.modifyBinary(file, firstBuf));
     log("Hydrated single-chunk:", file.path, firstBuf.byteLength, "bytes");
     return { bytesWritten: firstBuf.byteLength, streamed: false };
   }
@@ -363,31 +343,26 @@ export async function downloadAndHydrateFile(
     offset = end + 1;
   }
 
-  const totalChunks = ranges.length + 1;
   log(
-    `Streaming ${file.path}: total=${totalSize} bytes, totalChunks=${totalChunks}, concurrency=${chunkConcurrency}`,
+    `Streaming ${file.path}: total=${totalSize} bytes, totalChunks=${ranges.length + 1}, concurrency=${chunkConcurrency}`,
   );
 
   ctx.onProgress?.({
     downloadedBytes: firstBuf.byteLength,
     totalBytes: totalSize,
-    chunkIndex: 1,
-    totalChunks,
   });
 
   const tmpDir = getRuleTempDir(rule.localFolder);
-  if (!tmpDir) {
-    throw new Error("Rule has empty localFolder");
-  }
+  if (!tmpDir) throw new Error("Rule has empty localFolder");
   const tmpPath = makeTempPartPath(tmpDir, file.path);
   ctx.activeTempPaths?.add(tmpPath);
+  let committed = false;
 
   try {
     await ensureDirExists(adapter, tmpDir);
     await adapter.writeBinary(tmpPath, firstBuf);
     let bytesWritten = firstBuf.byteLength;
     let downloadedBytes = firstBuf.byteLength;
-    let completedChunks = 1;
 
     const completed = new Map<number, ArrayBuffer>();
     let nextToWrite = 1;
@@ -469,12 +444,9 @@ export async function downloadAndHydrateFile(
             );
           }
           downloadedBytes += res.arrayBuffer.byteLength;
-          completedChunks++;
           ctx.onProgress?.({
             downloadedBytes,
             totalBytes: totalSize,
-            chunkIndex: completedChunks,
-            totalChunks,
           });
           completed.set(job.index, res.arrayBuffer);
           await flushReady();
@@ -503,17 +475,16 @@ export async function downloadAndHydrateFile(
       );
     }
 
-    if (ctx.suppressor) {
-      await ctx.suppressor.withSuppression(file.path, () =>
-        commitPartFile(adapter, tmpPath, file.path, totalSize, log),
-      );
-    } else {
-      await commitPartFile(adapter, tmpPath, file.path, totalSize, log);
-    }
+    await runSuppressed(() =>
+      commitPartFile(adapter, tmpPath, file.path, totalSize, log),
+    );
+    committed = true;
 
     return { bytesWritten: totalSize, streamed: true };
   } finally {
-    await removeQuietly(adapter, tmpPath);
+    if (!committed) {
+      await removeQuietly(adapter, tmpPath);
+    }
     ctx.activeTempPaths?.delete(tmpPath);
     if (ctx.activeTempPaths && !hasActiveTempInDir(tmpDir, ctx.activeTempPaths)) {
       await removeEmptyDirQuietly(adapter, tmpDir);
@@ -529,11 +500,9 @@ export async function cleanupTempDir(
   if (!tmpDir) return;
   const adapter = vault.adapter as ExtendedDataAdapter;
   try {
-    if (!(await adapter.exists(tmpDir))) return;
     const listed = await adapter.list(tmpDir);
     for (const file of listed.files) {
-      if (!file.endsWith(".part")) continue;
-      if (excludePaths?.has(file)) continue;
+      if (!file.endsWith(".part") || excludePaths?.has(file)) continue;
       await removeQuietly(adapter, file);
     }
     if (!hasActiveTempInDir(tmpDir, excludePaths)) {

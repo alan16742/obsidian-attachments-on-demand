@@ -19,14 +19,7 @@ export interface PendingUploadRecord {
   blocked?: boolean;
 }
 
-export interface UploadOutcome {
-  status: "uploaded" | "skipped" | "failed" | "cancelled";
-  path: string;
-  renamedFrom?: string;
-  alreadyExisted?: boolean;
-  bytesUploaded?: number;
-  reason?: string;
-}
+export type UploadStatus = "uploaded" | "skipped" | "failed" | "cancelled";
 
 export interface UploadStats {
   pending: number;

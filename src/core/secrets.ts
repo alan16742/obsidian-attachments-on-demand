@@ -126,9 +126,7 @@ export function redactRuleSecrets(
 ): string {
   let out = message;
   for (const secret of collectRuleSecretValues(rule, secrets)) {
-    if (secret && secret.length > 0) {
-      out = out.split(secret).join("[REDACTED]");
-    }
+    out = out.split(secret).join("[REDACTED]");
   }
   return out;
 }

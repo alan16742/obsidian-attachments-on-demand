@@ -1,31 +1,3 @@
-import { getLowerExtension } from "../rules";
-
-const IMAGE_EXTENSIONS = new Set([
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "webp",
-  "svg",
-  "bmp",
-  "avif",
-  "ico",
-]);
-
-const MEDIA_EXTENSIONS = new Set([
-  "mp3",
-  "m4a",
-  "flac",
-  "wav",
-  "ogg",
-  "opus",
-  "aac",
-  "mp4",
-  "webm",
-  "mov",
-  "mkv",
-]);
-
 const LOADING_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="160" height="96" viewBox="0 0 160 96">
   <rect width="160" height="96" rx="8" fill="#888888" fill-opacity="0.14"/>
   <circle cx="80" cy="40" r="11" fill="none" stroke="#888888" stroke-opacity="0.65" stroke-width="2.5" stroke-dasharray="44 24"/>
@@ -38,21 +10,9 @@ const ERROR_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="9
   <text x="90" y="66" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#888888">Retry later or check network</text>
 </svg>`;
 
-export function isImageFile(path: string): boolean {
-  return IMAGE_EXTENSIONS.has(getLowerExtension(path));
-}
-
-export function isMediaFile(path: string): boolean {
-  return MEDIA_EXTENSIONS.has(getLowerExtension(path));
-}
-
-export function isPdfFile(path: string): boolean {
-  return getLowerExtension(path) === "pdf";
-}
-
 export class SentinelRegistry {
   private pathToSentinel = new Map<string, string>();
-  private resolvedMap = new Map<string, { newUrl: string; expiresAt: number }>();
+  private resolvedMap = new Map<string, string>();
   private errorSvgUrl: string | null = null;
   private revokeTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -82,10 +42,7 @@ export class SentinelRegistry {
     if (this.pathToSentinel.get(filePath) === sentinelUrl) {
       this.pathToSentinel.delete(filePath);
     }
-    this.resolvedMap.set(sentinelUrl, {
-      newUrl,
-      expiresAt: Date.now() + graceMs,
-    });
+    this.resolvedMap.set(sentinelUrl, newUrl);
 
     const timer = setTimeout(() => {
       this.revokeTimers.delete(timer);
@@ -103,27 +60,8 @@ export class SentinelRegistry {
     return errUrl;
   }
 
-  getResolvedReplacement(sentinelUrl: string): string | null {
-    const entry = this.resolvedMap.get(sentinelUrl);
-    if (!entry) return null;
-    if (Date.now() > entry.expiresAt) {
-      this.resolvedMap.delete(sentinelUrl);
-      return null;
-    }
-    return entry.newUrl;
-  }
-
   getActiveResolvedPairs(): Array<[string, string]> {
-    const now = Date.now();
-    const pairs: Array<[string, string]> = [];
-    for (const [oldUrl, entry] of this.resolvedMap.entries()) {
-      if (now <= entry.expiresAt) {
-        pairs.push([oldUrl, entry.newUrl]);
-      } else {
-        this.resolvedMap.delete(oldUrl);
-      }
-    }
-    return pairs;
+    return Array.from(this.resolvedMap.entries());
   }
 
   destroy(): void {

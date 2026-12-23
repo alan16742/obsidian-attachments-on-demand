@@ -1,5 +1,5 @@
 import { getHeaderIgnoreCase } from "../providers/http";
-import { getLowerExtension } from "../rules";
+import { getLowerExtension } from "../core/rules";
 
 const HTML_EXTENSIONS = new Set(["html", "htm", "xhtml"]);
 const BINARY_MEDIA_EXTENSIONS = new Set([

@@ -1,4 +1,5 @@
 import { Notice, TFile, type App, type TAbstractFile } from "obsidian";
+import { ConcurrencyLimiter } from "../core/concurrency-limiter";
 import {
   cleanupTempDir,
   downloadAndHydrateFile,
@@ -6,13 +7,19 @@ import {
   HydrationCancelledError,
   type DownloadProgress,
 } from "./downloader";
-import { isExtensionAllowed, resolveRemoteTarget } from "../rules";
+import {
+  buildRemoteUrlForRule,
+  findLongestMatchingRule,
+  getLowerExtension,
+  isExtensionAllowed,
+  resolveRemoteTarget,
+} from "../core/rules";
 import type { RequestUrlFn } from "../providers";
 import {
   createObsidianSecretResolver,
   type SecretResolver,
-} from "../secrets";
-import { isPdfFile, SentinelRegistry } from "./sentinel";
+} from "../core/secrets";
+import { SentinelRegistry } from "./sentinel";
 import {
   createMemoryTable,
   isLruManagedMatch,
@@ -23,9 +30,9 @@ import {
 import type {
   AttachmentsOnDemandSettings,
   DehydrateSummary,
-  HydrateOutcome,
-} from "../types";
-import type { InternalWriteSuppressor } from "../write-suppressor";
+  ResolvedRemoteTarget,
+} from "../core/types";
+import type { InternalWriteSuppressor } from "../core/write-suppressor";
 import { enforceLocalCacheLimit } from "./cache";
 
 const RECENT_HYDRATION_GRACE_MS = 10_000;
@@ -33,13 +40,7 @@ const RECENT_HYDRATION_GRACE_MS = 10_000;
 export interface PlaceholderHydratorOptions {
   lruStore?: LruAccessStore;
   suppressor?: InternalWriteSuppressor;
-  isExternalProtected?: (path: string) => boolean;
-  isExcludedFromCacheUsage?: (path: string) => boolean;
-}
-
-interface FailureRecord {
-  at: number;
-  reason: string;
+  isPendingUpload?: (path: string) => boolean;
 }
 
 export class PlaceholderHydrator {
@@ -49,19 +50,16 @@ export class PlaceholderHydrator {
   private readonly secrets: SecretResolver;
 
   private readonly sentinels = new SentinelRegistry();
-  private readonly pending = new Map<string, Promise<HydrateOutcome>>();
-  private readonly failed = new Map<string, FailureRecord>();
+  private readonly pending = new Map<string, Promise<void>>();
+  private readonly failed = new Map<string, number>();
   private readonly lruStore: LruAccessStore;
   private readonly suppressor?: InternalWriteSuppressor;
-  private readonly isExternalProtected?: (path: string) => boolean;
-  private readonly isExcludedFromCacheUsage?: (path: string) => boolean;
+  private readonly isPendingUpload?: (path: string) => boolean;
   private readonly recentlyHydratedAt = new Map<string, number>();
   private readonly activeTempPaths = new Set<string>();
   private evictionQueue: Promise<void> = Promise.resolve();
 
-  private hydratedCount = 0;
-  private activeDownloads = 0;
-  private readonly waitQueue: Array<() => void> = [];
+  private readonly limiter: ConcurrencyLimiter;
   private destroyed = false;
   private observer: MutationObserver | null = null;
   private observerStopTimer: ReturnType<typeof setTimeout> | null = null;
@@ -82,8 +80,10 @@ export class PlaceholderHydrator {
       options.lruStore ??
       new LruAccessStore(createMemoryTable<LruManagedEntry>());
     this.suppressor = options.suppressor;
-    this.isExternalProtected = options.isExternalProtected;
-    this.isExcludedFromCacheUsage = options.isExcludedFromCacheUsage;
+    this.isPendingUpload = options.isPendingUpload;
+    this.limiter = new ConcurrencyLimiter(
+      () => this.settings.maxConcurrentFiles,
+    );
   }
 
   updateSettings(settings: AttachmentsOnDemandSettings): void {
@@ -97,44 +97,68 @@ export class PlaceholderHydrator {
     }
   }
 
+  private resolveCandidateTarget(file: TFile): ResolvedRemoteTarget | null {
+    if (this.destroyed || file.stat.size !== 0) return null;
+    if (!isExtensionAllowed(file.path, this.settings.extensions)) return null;
+    const target = resolveRemoteTarget(file.path, this.settings.rules);
+    if (!target) return null;
+
+    const failedAt = this.failed.get(file.path);
+    if (failedAt !== undefined) {
+      if (Date.now() - failedAt < this.settings.failureCooldownSeconds * 1000) {
+        return null;
+      }
+      this.failed.delete(file.path);
+    }
+    return target;
+  }
+
   /**
    * Synchronous check: a placeholder is strictly a 0-byte file inside an
    * enabled FolderRule with an allowed extension.
    */
   isCandidate(file: TFile): boolean {
-    if (this.destroyed) return false;
-    if (file.stat.size !== 0) return false;
-    if (!isExtensionAllowed(file.path, this.settings.extensions)) {
+    return this.resolveCandidateTarget(file) !== null;
+  }
+
+  /**
+   * Returns true if a persisted managed record should be preserved.
+   * Keeps entries for temporarily disabled rules or rules awaiting secrets
+   * as long as the local file fingerprint (and configured remote URL) still match.
+   */
+  private isManagedEntryStillValid(
+    filePath: string,
+    stat: { size: number; mtime: number },
+    entry: LruManagedEntry,
+  ): boolean {
+    if (stat.size <= 0 || !isExtensionAllowed(filePath, this.settings.extensions)) {
       return false;
     }
-    if (!resolveRemoteTarget(file.path, this.settings.rules, this.secrets)) {
-      return false;
+    const target = resolveRemoteTarget(filePath, this.settings.rules);
+    if (target) {
+      return isLruManagedMatch(entry, stat, target.remoteUrl);
     }
-    const fail = this.failed.get(file.path);
-    if (fail) {
-      const cooldownMs =
-        Math.max(0, this.settings.failureCooldownSeconds) * 1000;
-      if (Date.now() - fail.at < cooldownMs) {
-        return false;
-      }
-      this.failed.delete(file.path);
+    const covering = findLongestMatchingRule(filePath, this.settings.rules, {
+      includeDisabled: true,
+    });
+    if (!covering) return false;
+    const expectedUrl = buildRemoteUrlForRule(
+      covering.rule,
+      covering.relativePath,
+    );
+    if (expectedUrl) {
+      return isLruManagedMatch(entry, stat, expectedUrl);
     }
-    return true;
+    return (
+      entry.size === stat.size &&
+      Math.round(entry.mtime) === Math.round(stat.mtime)
+    );
   }
 
   private touchIfManaged(file: TFile): void {
     const entry = this.lruStore.get(file.path);
     if (!entry) return;
-    if (!isExtensionAllowed(file.path, this.settings.extensions)) {
-      this.lruStore.delete(file.path);
-      return;
-    }
-    const target = resolveRemoteTarget(
-      file.path,
-      this.settings.rules,
-      this.secrets,
-    );
-    if (target && isLruManagedMatch(entry, file.stat, target.remoteUrl)) {
+    if (this.isManagedEntryStillValid(file.path, file.stat, entry)) {
       this.lruStore.touch(file.path, Date.now());
     } else {
       this.lruStore.delete(file.path);
@@ -154,13 +178,14 @@ export class PlaceholderHydrator {
       return original(file);
     }
 
-    if (!this.isCandidate(file)) {
+    const target = this.resolveCandidateTarget(file);
+    if (!target) {
       return original(file);
     }
 
     const sentinel = this.sentinels.getOrCreateLoadingSentinel(file.path);
     if (!this.pending.has(file.path)) {
-      const task = this.hydrate(file, sentinel, original).finally(() => {
+      const task = this.hydrate(file, target, sentinel, original).finally(() => {
         this.pending.delete(file.path);
       });
       this.pending.set(file.path, task);
@@ -172,10 +197,6 @@ export class PlaceholderHydrator {
     const count = this.failed.size;
     this.failed.clear();
     return count;
-  }
-
-  getPendingPaths(): ReadonlySet<string> {
-    return new Set(this.pending.keys());
   }
 
   isPathPending(path: string): boolean {
@@ -200,14 +221,9 @@ export class PlaceholderHydrator {
     }
   }
 
-  getStats(): {
-    pending: number;
-    hydratedSession: number;
-    failed: number;
-  } {
+  getStats(): { pending: number; failed: number } {
     return {
       pending: this.pending.size,
-      hydratedSession: this.hydratedCount,
       failed: this.failed.size,
     };
   }
@@ -225,9 +241,29 @@ export class PlaceholderHydrator {
     this.lruStore.markManaged(path, meta, now);
   }
 
+  private scheduleCacheEviction(protectedPath: string): void {
+    if (this.settings.maxLocalCacheMB <= 0) return;
+    void this.enforceCacheLimit(protectedPath, {
+      respectGracePeriod: true,
+    }).catch((err) => {
+      this.log(
+        "Async cache eviction failed:",
+        err instanceof Error ? err.message : String(err),
+      );
+    });
+  }
+
+  onFileUploaded(path: string, meta: ManagedFileFingerprint): void {
+    if (this.destroyed) return;
+    const now = Date.now();
+    this.markFileManaged(path, meta, now);
+    this.recentlyHydratedAt.set(path, now);
+    this.scheduleCacheEviction(path);
+  }
+
   /**
    * Validates persisted managed-cache records against the live vault and drops
-   * entries whose files were deleted, dehydrated, modified offline, or remapped.
+   * entries whose files were deleted, dehydrated, modified offline, or removed from rules.
    * Must only be called after Obsidian finishes indexing the vault (`onLayoutReady`).
    */
   reconcileManagedCache(): number {
@@ -235,15 +271,7 @@ export class PlaceholderHydrator {
     const removed = this.lruStore.prune((path, entry) => {
       const abstract = this.app.vault.getAbstractFileByPath(path);
       if (!(abstract instanceof TFile)) return false;
-      if (abstract.stat.size <= 0) return false;
-      if (!isExtensionAllowed(path, this.settings.extensions)) return false;
-      const target = resolveRemoteTarget(
-        path,
-        this.settings.rules,
-        this.secrets,
-      );
-      if (!target) return false;
-      return isLruManagedMatch(entry, abstract.stat, target.remoteUrl);
+      return this.isManagedEntryStillValid(path, abstract.stat, entry);
     });
     if (removed > 0) {
       this.log(`Pruned ${removed} stale managed cache record(s)`);
@@ -262,34 +290,37 @@ export class PlaceholderHydrator {
     const entry = this.lruStore.get(file.path);
     if (!entry) return;
     const target = isExtensionAllowed(file.path, this.settings.extensions)
-      ? resolveRemoteTarget(file.path, this.settings.rules, this.secrets)
+      ? resolveRemoteTarget(file.path, this.settings.rules)
       : null;
     if (!target || !isLruManagedMatch(entry, file.stat, target.remoteUrl)) {
-      this.lruStore.delete(file.path);
-      this.recentlyHydratedAt.delete(file.path);
+      this.onFileDehydrated(file.path);
     }
   }
 
-  onFileDehydrated(path: string): void {
-    this.lruStore.delete(path);
+  /**
+   * Drops a path's managed-cache record (e.g. after dehydration, local edit, or
+   * when a complete remote listing confirms the remote object no longer exists)
+   * so automatic LRU eviction and default dehydration will never truncate it.
+   */
+  unmarkManaged(path: string): boolean {
     this.recentlyHydratedAt.delete(path);
+    return this.lruStore.delete(path);
+  }
+
+  onFileDehydrated(path: string): void {
+    this.unmarkManaged(path);
   }
 
   onFileDeleted(path: string): void {
     this.failed.delete(path);
-    this.lruStore.delete(path);
-    this.recentlyHydratedAt.delete(path);
+    this.onFileDehydrated(path);
   }
 
   onFileRenamed(oldPath: string, newPath: string): void {
-    this.failed.delete(oldPath);
-    this.failed.delete(newPath);
     // Remote storage does not track local renames; invalidate both paths so an
     // un-uploaded rename target is never mistaken for a remote-backed cache file.
-    this.lruStore.delete(oldPath);
-    this.lruStore.delete(newPath);
-    this.recentlyHydratedAt.delete(oldPath);
-    this.recentlyHydratedAt.delete(newPath);
+    this.onFileDeleted(oldPath);
+    this.onFileDeleted(newPath);
   }
 
   private isRecentlyHydrated(path: string, now: number): boolean {
@@ -306,8 +337,7 @@ export class PlaceholderHydrator {
     extraProtectedPath?: string,
     options: { respectGracePeriod?: boolean } = {},
   ): Promise<DehydrateSummary> {
-    const initialLimitMB = this.settings.maxLocalCacheMB;
-    if (!Number.isFinite(initialLimitMB) || initialLimitMB <= 0) {
+    if (this.settings.maxLocalCacheMB <= 0) {
       return { dehydratedFiles: 0, reclaimedBytes: 0 };
     }
     const respectGracePeriod = Boolean(options.respectGracePeriod);
@@ -317,9 +347,7 @@ export class PlaceholderHydrator {
       .then(async () => {
         if (this.destroyed) return;
         const limitMB = this.settings.maxLocalCacheMB;
-        if (!Number.isFinite(limitMB) || limitMB <= 0) {
-          return;
-        }
+        if (limitMB <= 0) return;
         const maxBytes = Math.floor(limitMB * 1024 * 1024);
 
         if (respectGracePeriod) {
@@ -333,7 +361,7 @@ export class PlaceholderHydrator {
 
         const isProtected = (path: string): boolean => {
           if (this.pending.has(path)) return true;
-          if (this.isExternalProtected?.(path)) return true;
+          if (this.isPendingUpload?.(path)) return true;
           if (extraProtectedPath && path === extraProtectedPath) return true;
           if (respectGracePeriod && this.isRecentlyHydrated(path, Date.now())) {
             return true;
@@ -352,9 +380,8 @@ export class PlaceholderHydrator {
           this.lruStore.asReadonlyMap(),
           isProtected,
           (m, ...a) => this.log(m, ...a),
-          this.secrets,
           {
-            isExcludedFromUsage: this.isExcludedFromCacheUsage,
+            isExcludedFromUsage: this.isPendingUpload,
             suppressor: this.suppressor,
             onDehydrated: (p) => this.onFileDehydrated(p),
           },
@@ -370,47 +397,12 @@ export class PlaceholderHydrator {
     return result;
   }
 
-  private async acquireSlot(): Promise<void> {
-    const limit = Math.max(1, Math.floor(this.settings.maxConcurrentFiles));
-    if (this.activeDownloads < limit) {
-      this.activeDownloads++;
-      return;
-    }
-    await new Promise<void>((resolve) => {
-      this.waitQueue.push(resolve);
-    });
-    this.activeDownloads++;
-  }
-
-  private releaseSlot(): void {
-    this.activeDownloads = Math.max(0, this.activeDownloads - 1);
-    const next = this.waitQueue.shift();
-    if (next) {
-      next();
-    }
-  }
-
   private async hydrate(
     file: TFile,
+    target: ResolvedRemoteTarget,
     sentinel: string,
     original: (file: TFile) => string,
-  ): Promise<HydrateOutcome> {
-    if (this.destroyed) {
-      return { status: "cancelled" };
-    }
-
-    const target = resolveRemoteTarget(
-      file.path,
-      this.settings.rules,
-      this.secrets,
-    );
-    if (!target) {
-      const realUrl = original(file);
-      this.sentinels.markResolved(file.path, sentinel, realUrl);
-      this.applyDomReplacement(sentinel, realUrl);
-      return { status: "skipped", reason: "No matching rule" };
-    }
-
+  ): Promise<void> {
     let progressNotice: Notice | null = null;
     const hideProgressNotice = (): void => {
       if (progressNotice) {
@@ -427,11 +419,8 @@ export class PlaceholderHydrator {
       `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
 
     const onProgress = (p: DownloadProgress): void => {
-      if (this.destroyed || p.totalChunks <= 1) return;
-      const pct = Math.min(
-        100,
-        Math.round((p.downloadedBytes / Math.max(1, p.totalBytes)) * 100),
-      );
+      if (this.destroyed) return;
+      const pct = Math.round((p.downloadedBytes / p.totalBytes) * 100);
       const msg = `Downloading ${file.name}: ${pct}% (${formatMiB(p.downloadedBytes)} / ${formatMiB(p.totalBytes)})`;
       if (!progressNotice) {
         progressNotice = new Notice(msg, 0);
@@ -441,9 +430,9 @@ export class PlaceholderHydrator {
     };
 
     try {
-      await this.acquireSlot();
+      await this.limiter.acquire();
       try {
-        if (this.destroyed) return { status: "cancelled" };
+        if (this.destroyed) return;
 
         // Re-check file size after waiting in queue in case it was already hydrated externally.
         const currentAbstract = this.app.vault.getAbstractFileByPath(file.path);
@@ -453,7 +442,7 @@ export class PlaceholderHydrator {
           const realUrl = original(currentFile);
           this.sentinels.markResolved(currentFile.path, sentinel, realUrl);
           this.applyDomReplacement(sentinel, realUrl);
-          return { status: "skipped", reason: "Already hydrated" };
+          return;
         }
 
         const result = await downloadAndHydrateFile(
@@ -494,7 +483,6 @@ export class PlaceholderHydrator {
         }
 
         const now = Date.now();
-        this.hydratedCount++;
         this.failed.delete(latestFile.path);
         if (managedSize > 0 && managedSize === result.bytesWritten) {
           this.lruStore.markManaged(
@@ -513,7 +501,7 @@ export class PlaceholderHydrator {
         this.sentinels.markResolved(latestFile.path, sentinel, newUrl);
         this.applyDomReplacement(sentinel, newUrl);
 
-        if (isPdfFile(latestFile.path)) {
+        if (getLowerExtension(latestFile.path) === "pdf") {
           this.refreshPdfViewsIfNeeded(latestFile);
         }
 
@@ -523,32 +511,17 @@ export class PlaceholderHydrator {
 
         // Enforce global local cache cap asynchronously (never evicting this just-hydrated file
         // or other concurrently hydrated files still within the short grace window).
-        if (this.settings.maxLocalCacheMB > 0) {
-          void this.enforceCacheLimit(latestFile.path, {
-            respectGracePeriod: true,
-          }).catch((err) => {
-            this.log(
-              "Async cache eviction failed:",
-              err instanceof Error ? err.message : String(err),
-            );
-          });
-        }
-
-        return {
-          status: "hydrated",
-          bytesWritten: result.bytesWritten,
-          streamed: result.streamed,
-        };
+        this.scheduleCacheEviction(latestFile.path);
       } finally {
-        this.releaseSlot();
+        this.limiter.release();
       }
     } catch (err) {
       hideProgressNotice();
       if (err instanceof HydrationCancelledError || this.destroyed) {
-        return { status: "cancelled" };
+        return;
       }
       const reason = err instanceof Error ? err.message : String(err);
-      this.failed.set(file.path, { at: Date.now(), reason });
+      this.failed.set(file.path, Date.now());
       const errUrl = this.sentinels.markFailed(file.path, sentinel);
       this.applyDomReplacement(sentinel, errUrl);
       console.warn("[AttachmentsOnDemand] Failed to hydrate", file.path, reason);
@@ -560,7 +533,6 @@ export class PlaceholderHydrator {
         this.lastNoticeAt = Date.now();
         new Notice(`Attachments On-Demand: failed to load ${file.name} (${reason})`);
       }
-      return { status: "failed", reason };
     }
   }
 
@@ -717,10 +689,7 @@ export class PlaceholderHydrator {
     this.destroyed = true;
     this.stopObserver();
     await this.lruStore.destroy();
-    while (this.waitQueue.length > 0) {
-      const next = this.waitQueue.shift();
-      next?.();
-    }
+    this.limiter.drain();
     this.sentinels.destroy();
     for (const dir of this.getAllTempDirs()) {
       await cleanupTempDir(this.app.vault, dir);

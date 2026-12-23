@@ -254,13 +254,7 @@ export async function openObsidianLocalDb(
         db,
         LRU_ACCESS_STORE_NAME,
       ),
-      close: () => {
-        try {
-          db.close();
-        } catch {
-          // Ignore close errors during unload.
-        }
-      },
+      close: () => db.close(),
     };
   } catch (err) {
     const error = err instanceof Error ? err : new Error(String(err));

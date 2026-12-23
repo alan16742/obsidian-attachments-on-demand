@@ -12,7 +12,7 @@ import {
   PlaceholderHydrator,
 } from "../src/download";
 import { computePayloadSha256Hex, EMPTY_PAYLOAD_SHA256, signS3Request } from "../src/providers";
-import { createMapSecretResolver } from "../src/secrets";
+import { createMapSecretResolver } from "../src/core/secrets";
 import { DEFAULT_SETTINGS } from "../src/ui/settings";
 import {
   createMemoryTable,
@@ -21,15 +21,15 @@ import {
   type LruManagedEntry,
 } from "../src/storage";
 import type { PendingUploadRecord } from "../src/upload/types";
-import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
-import type { FolderRule, S3Rule, WebDavRule } from "../src/types";
+import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
+import type { FolderRule, S3Rule, WebDavRule } from "../src/core/types";
 import {
   AttachmentUploader,
   buildTimestampCandidatePath,
+  computeBatchListThreshold,
   formatCollisionTimestamp,
 } from "../src/upload";
-import { computeBatchListThreshold } from "../src/upload/uploader";
-import { InternalWriteSuppressor } from "../src/write-suppressor";
+import { InternalWriteSuppressor } from "../src/core/write-suppressor";
 
 function makeBytes(size: number, seed = 42): Uint8Array {
   const out = new Uint8Array(size);
@@ -633,6 +633,8 @@ describe("AttachmentUploader", () => {
     const result = await uploader.scanAndEnqueueLocalOnlyFiles();
     expect(result).toEqual({
       enqueued: 1,
+      uploaded: 1,
+      failed: 0,
       skippedRemoteExisting: 1,
       errors: [],
     });
@@ -644,11 +646,13 @@ describe("AttachmentUploader", () => {
 });
 
 describe("Protection & persistent LRU integration", () => {
-  it("protects files newly queued WHILE remote listing is running via live isProtected callback", async () => {
+  it("keeps non-empty local-only files untouched and skips pending uploads newly queued WHILE remote listing is running", async () => {
     const env = createMockEnv({
-      "_ignore/assets/stale.png": makeBytes(100, 1),
+      "_ignore/assets/stale-placeholder.png": new Uint8Array(0),
+      "_ignore/assets/remote-deleted-cache.png": makeBytes(100, 1),
     });
     const pendingSet = new Set<string>();
+    const localOnlyPaths: string[] = [];
 
     const propfindXml = `<?xml version="1.0" encoding="utf-8"?>
       <D:multistatus xmlns:D="DAV:">
@@ -676,16 +680,15 @@ describe("Protection & persistent LRU integration", () => {
           };
         },
         isProtected: (p) => pendingSet.has(p),
-        deletePolicy: {
-          deletePlaceholder: (f) => env.vault.delete(f),
-          removeLocalFile: (f) => env.vault.delete(f),
-        },
+        onLocalOnlyFile: (p) => localOnlyPaths.push(p),
       },
     );
 
-    expect(summary.removedLocalFiles).toBe(1);
-    expect(summary.protectedSkipped).toBe(1);
-    expect(env.storage.has("_ignore/assets/stale.png")).toBe(false);
+    expect(summary.removedPlaceholders).toBe(1);
+    expect(summary.localOnlyFiles).toBe(1);
+    expect(localOnlyPaths).toEqual(["_ignore/assets/remote-deleted-cache.png"]);
+    expect(env.storage.has("_ignore/assets/stale-placeholder.png")).toBe(false);
+    expect(env.storage.get("_ignore/assets/remote-deleted-cache.png")?.byteLength).toBe(100);
     expect(env.storage.get("_ignore/assets/just-pasted.png")?.byteLength).toBe(500);
   });
 
@@ -740,7 +743,6 @@ describe("Protection & persistent LRU integration", () => {
       managedMap,
       (p) => pending.has(p),
       undefined,
-      undefined,
       { isExcludedFromUsage: (p) => pending.has(p) },
     );
     expect(noEvict.dehydratedFiles).toBe(0);
@@ -753,7 +755,6 @@ describe("Protection & persistent LRU integration", () => {
       500,
       managedMap,
       (p) => pending.has(p),
-      undefined,
       undefined,
       { isExcludedFromUsage: (p) => pending.has(p) },
     );
@@ -1640,6 +1641,8 @@ describe("Protection & persistent LRU integration", () => {
     const scanRes = await uploader.scanAndEnqueueLocalOnlyFiles();
     expect(scanRes).toEqual({
       enqueued: 0,
+      uploaded: 0,
+      failed: 0,
       skippedRemoteExisting: 0,
       errors: [],
     });
@@ -1774,5 +1777,91 @@ describe("Protection & persistent LRU integration", () => {
       pending: 1,
       failed: 0,
     });
+  });
+
+  it("uploads non-empty files renamed within the same rule folder and re-uploads in-place edits only when overwriteExisting is enabled", async () => {
+    const env = createMockEnv({
+      "_ignore/assets/orig.png": makeBytes(150, 1),
+      "_ignore/assets/edit-me.png": makeBytes(180, 2),
+    });
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+
+    const putUrls: string[] = [];
+    const requestFn = async (
+      req: RequestUrlParam,
+    ): Promise<RequestUrlResponse> => {
+      if (req.method === "PROPFIND") {
+        return {
+          status: 404,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
+      }
+      if (req.method === "PUT") {
+        putUrls.push(req.url);
+        return {
+          status: 201,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
+      }
+      return {
+        status: 500,
+        headers: {},
+        text: "",
+        json: null,
+        arrayBuffer: new ArrayBuffer(0),
+      };
+    };
+
+    const uploader = new AttachmentUploader(
+      env.app,
+      {
+        ...UPLOAD_ENABLED_SETTINGS,
+        overwriteExisting: false,
+        rules: [webDavRule],
+      },
+      queueStore,
+      { requestFn, settleDelayMs: 0, retryDelayBaseMs: 0 },
+    );
+
+    // 1. Renaming a non-empty file within the same rule folder uploads under the new name.
+    const origFile = env.tfiles.get("_ignore/assets/orig.png")!;
+    await env.vault.rename(origFile, "_ignore/assets/renamed-inside.png");
+    uploader.onFileRenamed(origFile, "_ignore/assets/orig.png");
+    await waitUntil(
+      () => !uploader.isPathPending("_ignore/assets/renamed-inside.png"),
+    );
+    expect(putUrls).toEqual([
+      "https://dav.example.com/root/renamed-inside.png",
+    ]);
+
+    // 2. With overwriteExisting=false, in-place modify on an existing non-queued file does NOT upload.
+    env.setFile("_ignore/assets/edit-me.png", makeBytes(220, 3));
+    uploader.onFileModified(env.tfiles.get("_ignore/assets/edit-me.png")!);
+    expect(uploader.isPathPending("_ignore/assets/edit-me.png")).toBe(false);
+    expect(putUrls).toHaveLength(1);
+
+    // 3. With overwriteExisting=true, in-place modify re-uploads directly.
+    uploader.updateSettings({
+      ...UPLOAD_ENABLED_SETTINGS,
+      overwriteExisting: true,
+      rules: [webDavRule],
+    });
+    env.setFile("_ignore/assets/edit-me.png", makeBytes(260, 4));
+    uploader.onFileModified(env.tfiles.get("_ignore/assets/edit-me.png")!);
+    await waitUntil(
+      () => !uploader.isPathPending("_ignore/assets/edit-me.png"),
+    );
+    expect(putUrls).toEqual([
+      "https://dav.example.com/root/renamed-inside.png",
+      "https://dav.example.com/root/edit-me.png",
+    ]);
   });
 });

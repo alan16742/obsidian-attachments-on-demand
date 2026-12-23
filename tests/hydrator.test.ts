@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { App, RequestUrlParam, RequestUrlResponse } from "obsidian";
 import { TFile } from "./mocks/obsidian";
-import { PlaceholderHydrator } from "../src/download";
+import { dehydrateRuleFolder, PlaceholderHydrator } from "../src/download";
+import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
 import { DEFAULT_SETTINGS } from "../src/ui/settings";
-import type { FolderRule } from "../src/types";
+import type { FolderRule } from "../src/core/types";
 
 const sampleRule: FolderRule = {
   id: "r1",
@@ -98,6 +99,18 @@ function createTestEnv(initialSizes: Record<string, number>) {
       },
       async modifyBinary(file: TFile, buf: ArrayBuffer) {
         await adapter.writeBinary(file.path, buf);
+      },
+      async createFolder(p: string) {
+        dirs.add(p);
+      },
+      async createBinary(p: string, buf: ArrayBuffer) {
+        const bytes = new Uint8Array(buf.slice(0));
+        storage.set(p, bytes);
+        tfiles.set(p, new TFile(p, bytes.byteLength, mtime++));
+      },
+      async delete(file: TFile) {
+        storage.delete(file.path);
+        tfiles.delete(file.path);
       },
       getAbstractFileByPath(p: string) {
         return tfiles.get(p) ?? null;
@@ -672,6 +685,149 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     expect(evictAfterRemap.dehydratedFiles).toBe(0);
     expect(tfiles.get("_ignore/assets/remapped.jpg")!.stat.size).toBe(size700K);
     expect(hydrator.getManagedEntries().size).toBe(0);
+
+    await hydrator.destroy();
+  });
+
+  it("preserves managed cache records while a rule is temporarily disabled and enforces cache cap on onFileUploaded", async () => {
+    const size700K = 700 * 1024;
+    const { app, tfiles } = createTestEnv({
+      "_ignore/assets/old.jpg": size700K,
+      "_ignore/assets/newly-uploaded.jpg": size700K,
+    });
+
+    const hydrator = new PlaceholderHydrator(app, {
+      ...DEFAULT_SETTINGS,
+      rules: [sampleRule],
+      maxLocalCacheMB: 1,
+      showErrorNotices: false,
+    });
+
+    const oldFile = tfiles.get("_ignore/assets/old.jpg")!;
+    const uploadedFile = tfiles.get("_ignore/assets/newly-uploaded.jpg")!;
+    hydrator.markFileManaged(
+      oldFile.path,
+      {
+        size: oldFile.stat.size,
+        mtime: oldFile.stat.mtime,
+        remoteUrl: "https://example.com/dav/assets/old.jpg",
+      },
+      100,
+    );
+
+    // Temporarily disabling the rule must NOT purge managed entries on reconcile or open.
+    hydrator.updateSettings({
+      ...DEFAULT_SETTINGS,
+      rules: [{ ...sampleRule, enabled: false }],
+      maxLocalCacheMB: 1,
+      showErrorNotices: false,
+    });
+    expect(hydrator.reconcileManagedCache()).toBe(0);
+    hydrator.onFileOpened(oldFile);
+    expect(hydrator.getManagedEntries().has(oldFile.path)).toBe(true);
+
+    // Re-enable rule -> uploading a new 700K file triggers async eviction of old 700K file while protecting the new upload.
+    hydrator.updateSettings({
+      ...DEFAULT_SETTINGS,
+      rules: [sampleRule],
+      maxLocalCacheMB: 1,
+      showErrorNotices: false,
+    });
+    hydrator.onFileUploaded(uploadedFile.path, {
+      size: uploadedFile.stat.size,
+      mtime: uploadedFile.stat.mtime,
+      remoteUrl: "https://example.com/dav/assets/newly-uploaded.jpg",
+    });
+
+    await waitUntil(() => oldFile.stat.size === 0);
+    expect(oldFile.stat.size).toBe(0);
+    expect(uploadedFile.stat.size).toBe(size700K);
+    expect(hydrator.getManagedEntries().has(uploadedFile.path)).toBe(true);
+
+    await hydrator.destroy();
+  });
+
+  it("unmarks managed cache entries when remote sync confirms absence so LRU eviction and default dehydrate never truncate local-only files", async () => {
+    const size700K = 700 * 1024;
+    const { app, tfiles } = createTestEnv({
+      "_ignore/assets/removed-remotely.jpg": size700K,
+      "_ignore/assets/still-remote.jpg": size700K,
+      "_ignore/assets/stale-placeholder.png": 0,
+    });
+
+    const hydrator = new PlaceholderHydrator(app, {
+      ...DEFAULT_SETTINGS,
+      rules: [sampleRule],
+      maxLocalCacheMB: 1,
+      showErrorNotices: false,
+    });
+
+    const removedRemotely = tfiles.get("_ignore/assets/removed-remotely.jpg")!;
+    const stillRemote = tfiles.get("_ignore/assets/still-remote.jpg")!;
+
+    // Both files start as managed cache entries (removed-remotely has older LRU timestamp).
+    hydrator.markFileManaged(
+      removedRemotely.path,
+      {
+        size: removedRemotely.stat.size,
+        mtime: removedRemotely.stat.mtime,
+        remoteUrl: "https://example.com/dav/assets/removed-remotely.jpg",
+      },
+      100,
+    );
+    hydrator.markFileManaged(
+      stillRemote.path,
+      {
+        size: stillRemote.stat.size,
+        mtime: stillRemote.stat.mtime,
+        remoteUrl: "https://example.com/dav/assets/still-remote.jpg",
+      },
+      200,
+    );
+
+    // Remote listing only contains still-remote.jpg.
+    const summary = await syncPlaceholdersForRule(
+      app.vault,
+      sampleRule,
+      ["jpg", "png"],
+      {
+        requestFn: async () => ({
+          status: 207,
+          headers: {},
+          text: `
+            <D:multistatus xmlns:D="DAV:">
+              <D:response><D:href>/dav/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+              <D:response><D:href>/dav/assets/still-remote.jpg</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+            </D:multistatus>`,
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        }),
+        onLocalOnlyFile: (path) => hydrator.unmarkManaged(path),
+      },
+    );
+
+    expect(summary.errors).toEqual([]);
+    expect(summary.removedPlaceholders).toBe(1);
+    expect(summary.localOnlyFiles).toBe(1);
+    expect(tfiles.has("_ignore/assets/stale-placeholder.png")).toBe(false);
+    expect(removedRemotely.stat.size).toBe(size700K);
+    expect(hydrator.getManagedEntries().has(removedRemotely.path)).toBe(false);
+    expect(hydrator.getManagedEntries().has(stillRemote.path)).toBe(true);
+
+    // LRU cache enforcement (cap = 1 MiB) sees only still-remote (700K <= 1 MiB) and never evicts removed-remotely!
+    const trim = await hydrator.enforceCacheLimit();
+    expect(trim.dehydratedFiles).toBe(0);
+    expect(removedRemotely.stat.size).toBe(size700K);
+
+    // Default dehydrate (includeUnmanaged: false) dehydrates still-remote.jpg but keeps removed-remotely.jpg intact!
+    const deh = await dehydrateRuleFolder(app.vault, sampleRule, ["jpg", "png"], {
+      managedEntries: hydrator.getManagedEntries(),
+      includeUnmanaged: false,
+      onDehydrated: (p) => hydrator.onFileDehydrated(p),
+    });
+    expect(deh.dehydratedFiles).toBe(1);
+    expect(stillRemote.stat.size).toBe(0);
+    expect(removedRemotely.stat.size).toBe(size700K);
 
     await hydrator.destroy();
   });

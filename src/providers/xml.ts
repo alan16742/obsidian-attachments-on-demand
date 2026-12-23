@@ -12,11 +12,7 @@ export function asXmlArray<T>(value: T | T[] | undefined | null): T[] {
 }
 
 export function asXmlText(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  return undefined;
+  return typeof value === "string" ? value : undefined;
 }
 
 export interface ParseXmlOptions {
@@ -36,7 +32,6 @@ export interface ParsedXmlRoot {
 
 interface ElementFrame {
   name: string;
-  uri: string;
   children: XmlRecord;
   hasChildren: boolean;
   text: string;
@@ -54,14 +49,9 @@ export function parseXmlRoot(
     throw new Error("Empty XML response");
   }
 
-  const root: ElementFrame = {
-    name: "",
-    uri: "",
-    children: {},
-    hasChildren: false,
-    text: "",
-  };
-  const stack: ElementFrame[] = [root];
+  const stack: ElementFrame[] = [
+    { name: "", children: {}, hasChildren: false, text: "" },
+  ];
   let rootName = "";
   let rootUri = "";
   let rootValue: XmlRecord | string | undefined;
@@ -72,9 +62,7 @@ export function parseXmlRoot(
   const parser = new SaxesParser({ xmlns: true });
 
   parser.on("error", (err) => {
-    if (!parseError) {
-      parseError = err;
-    }
+    if (!parseError) parseError = err;
   });
 
   parser.on("opentag", (tag) => {
@@ -84,34 +72,30 @@ export function parseXmlRoot(
     }
 
     const isRoot = stack.length === 1;
-    const localName = tag.local.toLowerCase();
     const uri = tag.uri ?? "";
 
-    if (!isRoot && options.namespaceFilter && !options.namespaceFilter(uri)) {
+    if (isRoot) {
+      rootUri = uri;
+    } else if (options.namespaceFilter && !options.namespaceFilter(uri)) {
       skipDepth = 1;
       return;
     }
 
     stack.push({
-      name: localName,
-      uri,
+      name: tag.local.toLowerCase(),
       children: {},
       hasChildren: false,
       text: "",
     });
   });
 
-  parser.on("text", (text) => {
+  const appendText = (text: string): void => {
     if (skipDepth === 0 && stack.length > 1) {
       stack[stack.length - 1].text += text;
     }
-  });
-
-  parser.on("cdata", (cdata) => {
-    if (skipDepth === 0 && stack.length > 1) {
-      stack[stack.length - 1].text += cdata;
-    }
-  });
+  };
+  parser.on("text", appendText);
+  parser.on("cdata", appendText);
 
   parser.on("closetag", () => {
     if (skipDepth > 0) {
@@ -131,7 +115,6 @@ export function parseXmlRoot(
     if (stack.length === 1) {
       rootCount++;
       rootName = frame.name;
-      rootUri = frame.uri;
       rootValue = value;
       return;
     }
@@ -148,9 +131,7 @@ export function parseXmlRoot(
 
   parser.write(xmlText).close();
 
-  if (parseError) {
-    throw parseError;
-  }
+  if (parseError) throw parseError;
   if (
     skipDepth !== 0 ||
     stack.length !== 1 ||
@@ -161,22 +142,5 @@ export function parseXmlRoot(
     throw new Error("Invalid XML response");
   }
 
-  return {
-    rootName,
-    rootUri,
-    value: rootValue,
-  };
-}
-
-/**
- * Strictly parses XML in a single pass via `saxes` into a namespace-aware,
- * lowercase-keyed plain object, preserving text whitespace and handling entities,
- * CDATA, comments, and unclosed/malformed tag validation.
- */
-export function parseXmlDocument(
-  xmlText: string,
-  options: ParseXmlOptions = {},
-): XmlRecord {
-  const parsed = parseXmlRoot(xmlText, options);
-  return { [parsed.rootName]: parsed.value };
+  return { rootName, rootUri, value: rootValue };
 }

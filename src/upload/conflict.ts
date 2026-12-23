@@ -1,5 +1,8 @@
-import { buildRemoteUrlForRule, normalizeFolder } from "../rules";
-import type { FolderRule } from "../types";
+import { TFile, type App } from "obsidian";
+import { buildRemoteUrlForRule, normalizeFolder } from "../core/rules";
+import type { UploadQueueStore } from "../storage";
+import type { FolderRule } from "../core/types";
+import type { InternalWriteSuppressor } from "../core/write-suppressor";
 import type { PendingUploadRecord } from "./types";
 
 let lastCollisionTimestampMs = 0;
@@ -102,4 +105,114 @@ export function buildCollisionRenameTarget(
   }
 
   return { vaultPath, relativePath, remoteUrl };
+}
+
+export interface LocalCollisionRenameContext {
+  app: App;
+  queueStore: UploadQueueStore;
+  suppressor: InternalWriteSuppressor;
+  activeUploads: ReadonlyMap<string, unknown>;
+  now?: () => number;
+  log: (msg: string, ...args: unknown[]) => void;
+  onActivePathAdded: (newPath: string) => void;
+  onFileRenamed?: (oldPath: string, newPath: string) => void;
+}
+
+export interface LocalCollisionRenameResult {
+  oldPath: string;
+  newPath: string;
+  relativePath: string;
+  remoteUrl: string;
+  file: TFile;
+}
+
+async function pickFreeCollisionTarget(
+  currentPath: string,
+  rule: FolderRule,
+  ctx: LocalCollisionRenameContext,
+): Promise<CollisionRenameTarget> {
+  const isOccupied = async (candidatePath: string): Promise<boolean> =>
+    ctx.queueStore.has(candidatePath) ||
+    ctx.activeUploads.has(candidatePath) ||
+    (await ctx.app.vault.adapter.exists(candidatePath));
+
+  const initial = buildCollisionRenameTarget(currentPath, rule, ctx.now?.());
+  if (!(await isOccupied(initial.vaultPath))) {
+    return initial;
+  }
+
+  const baseNow = ctx.now?.();
+  for (let attempt = 1; attempt <= 10; attempt++) {
+    const candidate = buildCollisionRenameTarget(
+      currentPath,
+      rule,
+      baseNow !== undefined ? baseNow + attempt : undefined,
+    );
+    if (!(await isOccupied(candidate.vaultPath))) {
+      return candidate;
+    }
+  }
+
+  throw new Error(
+    `Collision rename target already occupied locally: ${initial.vaultPath}`,
+  );
+}
+
+/**
+ * Resolves a remote name collision locally by renaming the file with a millisecond
+ * timestamp (`fileManager.renameFile`, preserving note links), migrating its upload
+ * queue record atomically (with rollback on error), and restoring a 0-byte placeholder
+ * at the original path for the existing remote object.
+ */
+export async function resolveLocalCollisionRename(
+  currentFile: TFile,
+  rule: FolderRule,
+  ctx: LocalCollisionRenameContext,
+): Promise<LocalCollisionRenameResult> {
+  const oldPath = currentFile.path;
+  const target = await pickFreeCollisionTarget(oldPath, rule, ctx);
+  const newPath = target.vaultPath;
+
+  ctx.suppressor.begin(oldPath);
+  ctx.suppressor.begin(newPath);
+  let renamedLocally = false;
+  try {
+    // Migrate queue record BEFORE rename so newPath is immediately protected.
+    ctx.queueStore.rename(oldPath, newPath, rule.id);
+    ctx.queueStore.patch(newPath, { inFlight: false });
+    ctx.onActivePathAdded(newPath);
+
+    await ctx.app.fileManager.renameFile(currentFile, newPath);
+    renamedLocally = true;
+    ctx.onFileRenamed?.(oldPath, newPath);
+
+    // Restore 0-byte placeholder at the old path representing the existing remote object.
+    if (!(await ctx.app.vault.adapter.exists(oldPath))) {
+      await ctx.app.vault.createBinary(oldPath, new ArrayBuffer(0));
+    }
+  } catch (renameErr) {
+    // Roll back queue path if local rename did not complete.
+    if (!renamedLocally && ctx.queueStore.has(newPath)) {
+      ctx.queueStore.rename(newPath, oldPath, rule.id);
+    }
+    throw renameErr;
+  } finally {
+    ctx.suppressor.end(oldPath);
+    ctx.suppressor.end(newPath);
+  }
+
+  const movedAbstract = ctx.app.vault.getAbstractFileByPath(newPath);
+  const movedFile = movedAbstract instanceof TFile ? movedAbstract : currentFile;
+
+  ctx.log(
+    `Resolved remote name collision: renamed "${oldPath}" -> "${newPath}" and restored 0-byte placeholder`,
+  );
+
+  return {
+    oldPath,
+    newPath,
+    relativePath: target.relativePath,
+    remoteUrl: target.remoteUrl,
+    file: movedFile,
+  };
 }

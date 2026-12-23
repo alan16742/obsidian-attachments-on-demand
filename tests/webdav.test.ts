@@ -1,20 +1,21 @@
 import { describe, expect, it } from "vitest";
 import type { RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile } from "./mocks/obsidian";
-import type { FolderRule } from "../src/types";
+import type { FolderRule } from "../src/core/types";
 import {
   dehydrateRuleFolder,
   enforceLocalCacheLimit,
   getCacheUsage,
+  previewDehydrateCandidates,
 } from "../src/download";
 import {
   extractRelativePathFromHref,
   parsePropfindXml,
   webDavProvider,
 } from "../src/providers/webdav";
-import { createMapSecretResolver } from "../src/secrets";
+import { createMapSecretResolver } from "../src/core/secrets";
 import type { LruManagedEntry } from "../src/storage";
-import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
+import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
 
 const sampleSecrets = createMapSecretResolver({
   "webdav-pass": "secret",
@@ -204,7 +205,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(summary.created).toBe(1);
     expect(summary.skippedExisting).toBe(1);
     expect(summary.removedPlaceholders).toBe(0);
-    expect(summary.removedLocalFiles).toBe(0);
+    expect(summary.localOnlyFiles).toBe(0);
 
     // Existing hydrated file was NOT overwritten!
     expect(files.get("_ignore/assets/pics/existing.jpg")?.byteLength).toBe(
@@ -319,7 +320,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
 
     // Managed usage excludes disabled rules, unmanaged local-only files, and locally modified files
     expect(
-      getCacheUsage(vault, rules, exts, undefined, undefined, managedEntries),
+      getCacheUsage(vault, rules, exts, undefined, managedEntries),
     ).toEqual({
       hydratedFiles: 4,
       totalBytes: 17000,
@@ -359,7 +360,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(fDisabled.stat.size).toBe(9000); // disabled rule untouched
   });
 
-  it("deletes stale 0-byte placeholders directly, removes local-only non-empty files via trashFile, and preserves nested-rule/protected/non-allowed files", async () => {
+  it("deletes stale 0-byte placeholders directly, keeps local-only non-empty files untouched with callback, and preserves nested-rule/protected/non-allowed files", async () => {
     const childRule: FolderRule = {
       id: "r-child",
       provider: "webdav",
@@ -395,7 +396,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     ]);
 
     const deletedPaths: string[] = [];
-    const trashedPaths: string[] = [];
+    const localOnlyPaths: string[] = [];
 
     const vault = {
       adapter: {
@@ -437,24 +438,19 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
         requestFn,
         secrets: sampleSecrets,
         allRules: [sampleRule, childRule],
-        protectedPaths: new Set(["_ignore/assets/hydrating.png"]),
-        deletePolicy: {
-          deletePlaceholder: (file) => vault.delete(file),
-          removeLocalFile: async (file) => {
-            trashedPaths.push(file.path);
-            tfiles.delete(file.path);
-          },
-        },
+        isProtected: (p) => p === "_ignore/assets/hydrating.png",
+        onLocalOnlyFile: (p) => localOnlyPaths.push(p),
       },
     );
 
     expect(summary.errors).toEqual([]);
     expect(summary.removedPlaceholders).toBe(1);
-    expect(summary.removedLocalFiles).toBe(1);
+    expect(summary.localOnlyFiles).toBe(1);
     expect(deletedPaths).toEqual(["_ignore/assets/stale-placeholder.png"]);
-    expect(trashedPaths).toEqual(["_ignore/assets/local-only.jpg"]);
+    expect(localOnlyPaths).toEqual(["_ignore/assets/local-only.jpg"]);
 
-    // Preserved files remain intact
+    // Local-only non-empty file and preserved files remain intact
+    expect(tfiles.has("_ignore/assets/local-only.jpg")).toBe(true);
     expect(tfiles.has("_ignore/assets/keep.jpg")).toBe(true);
     expect(tfiles.has("_ignore/assets/hydrating.png")).toBe(true);
     expect(tfiles.has("_ignore/assets/notes.md")).toBe(true);
@@ -474,7 +470,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     ]);
 
     const deletedPaths: string[] = [];
-    const trashedPaths: string[] = [];
+    const localOnlyPaths: string[] = [];
 
     const vault = {
       adapter: {
@@ -527,20 +523,17 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
         requestFn,
         secrets: sampleSecrets,
         retryDelayBaseMs: 0,
-        deletePolicy: {
-          deletePlaceholder: (file) => vault.delete(file),
-          removeLocalFile: async (file) => {
-            trashedPaths.push(file.path);
-          },
+        onLocalOnlyFile: (path) => {
+          localOnlyPaths.push(path);
         },
       },
     );
 
     expect(summary.errors.length).toBe(1);
     expect(summary.removedPlaceholders).toBe(0);
-    expect(summary.removedLocalFiles).toBe(0);
+    expect(summary.localOnlyFiles).toBe(0);
     expect(deletedPaths).toEqual([]);
-    expect(trashedPaths).toEqual([]);
+    expect(localOnlyPaths).toEqual([]);
     expect(tfiles.size).toBe(2);
   });
 
@@ -571,6 +564,76 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(lockedFile.stat.size).toBe(4000);
     expect(normalFile.stat.size).toBe(0);
     expect(logged.length).toBe(1);
+  });
+
+  it("previewDehydrateCandidates and dehydrateRuleFolder separate managed cache from unmanaged local files", async () => {
+    const managedFile = new TFile("_ignore/assets/managed.jpg", 4000, 100);
+    const modifiedManaged = new TFile("_ignore/assets/modified.jpg", 4500, 200);
+    const unmanagedFile = new TFile("_ignore/assets/local-only.jpg", 3000, 300);
+    const pendingFile = new TFile("_ignore/assets/pending.jpg", 2000, 400);
+    const allFiles = [managedFile, modifiedManaged, unmanagedFile, pendingFile];
+
+    const managedEntries = new Map<string, LruManagedEntry>([
+      [
+        managedFile.path,
+        {
+          accessedAt: 100,
+          size: 4000,
+          mtime: 100,
+          remoteUrl: "https://example.com/dav/assets/managed.jpg",
+        },
+      ],
+      [
+        modifiedManaged.path,
+        {
+          accessedAt: 100,
+          size: 4000,
+          mtime: 100,
+          remoteUrl: "https://example.com/dav/assets/modified.jpg",
+        },
+      ],
+    ]);
+
+    const vault = {
+      getFiles: () => allFiles,
+      async modifyBinary(file: TFile, buf: ArrayBuffer) {
+        file.stat.size = buf.byteLength;
+      },
+    } as unknown as Vault;
+
+    const preview = previewDehydrateCandidates(vault, [sampleRule], ["jpg"], {
+      isProtected: (p) => p === pendingFile.path,
+      managedEntries,
+    });
+    expect(preview).toEqual({
+      managedFiles: 1,
+      managedBytes: 4000,
+      unmanagedFiles: 2,
+      unmanagedBytes: 7500,
+    });
+
+    // Safe default: includeUnmanaged=false only dehydrates managed cache.
+    const managedOnly = await dehydrateRuleFolder(vault, sampleRule, ["jpg"], {
+      isProtected: (p) => p === pendingFile.path,
+      managedEntries,
+      includeUnmanaged: false,
+    });
+    expect(managedOnly).toEqual({ dehydratedFiles: 1, reclaimedBytes: 4000 });
+    expect(managedFile.stat.size).toBe(0);
+    expect(modifiedManaged.stat.size).toBe(4500);
+    expect(unmanagedFile.stat.size).toBe(3000);
+    expect(pendingFile.stat.size).toBe(2000);
+
+    // Explicit opt-in: includeUnmanaged=true dehydrates remaining unmanaged files while still protecting pending.
+    const withUnmanaged = await dehydrateRuleFolder(vault, sampleRule, ["jpg"], {
+      isProtected: (p) => p === pendingFile.path,
+      managedEntries,
+      includeUnmanaged: true,
+    });
+    expect(withUnmanaged).toEqual({ dehydratedFiles: 2, reclaimedBytes: 7500 });
+    expect(modifiedManaged.stat.size).toBe(0);
+    expect(unmanagedFile.stat.size).toBe(0);
+    expect(pendingFile.stat.size).toBe(2000);
   });
 
   it("enforceLocalCacheLimit re-checks live protection and fingerprint mid-loop and continues after per-file errors", async () => {
@@ -631,7 +694,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(logged.length).toBe(1);
   });
 
-  it("skips removing non-empty local-only files when deletePolicy omits removeLocalFile while still cleaning stale 0-byte placeholders", async () => {
+  it("never deletes non-empty local-only files while still cleaning stale 0-byte placeholders", async () => {
     const stalePlaceholder = new TFile("_ignore/assets/stale.png", 0);
     const localKeep = new TFile("_ignore/assets/local-only.jpg", 2048);
     const tfiles = new Map<string, TFile>([
@@ -640,7 +703,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     ]);
 
     const deletedPaths: string[] = [];
-    const trashedPaths: string[] = [];
+    const localOnlyPaths: string[] = [];
     const vault = {
       adapter: {
         async exists(p: string) {
@@ -678,16 +741,14 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
         requestFn,
         secrets: sampleSecrets,
         retryDelayBaseMs: 0,
-        deletePolicy: {
-          deletePlaceholder: (file) => vault.delete(file),
-        },
+        onLocalOnlyFile: (path) => localOnlyPaths.push(path),
       },
     );
 
     expect(summary.removedPlaceholders).toBe(1);
-    expect(summary.removedLocalFiles).toBe(0);
+    expect(summary.localOnlyFiles).toBe(1);
     expect(deletedPaths).toEqual([stalePlaceholder.path]);
-    expect(trashedPaths).toEqual([]);
+    expect(localOnlyPaths).toEqual([localKeep.path]);
     expect(tfiles.has(localKeep.path)).toBe(true);
   });
 
@@ -778,9 +839,8 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
             json: null,
           }),
           secrets: sampleSecrets,
-          deletePolicy: {
-            deletePlaceholder: (f) => vault.delete(f),
-            removeLocalFile: (f) => vault.delete(f),
+          onLocalOnlyFile: () => {
+            throw new Error("must not report local-only on malformed XML");
           },
         },
       );
@@ -788,7 +848,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       expect(summary.errors.length).toBeGreaterThan(0);
       expect(summary.scannedDirs).toBe(0);
       expect(summary.removedPlaceholders).toBe(0);
-      expect(summary.removedLocalFiles).toBe(0);
+      expect(summary.localOnlyFiles).toBe(0);
       expect(deleteCalls).toBe(0);
       expect(tfiles.has(stalePlaceholder.path)).toBe(true);
       expect(tfiles.has(localFile.path)).toBe(true);

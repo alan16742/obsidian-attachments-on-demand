@@ -1,13 +1,10 @@
 export {
-  buildCollisionRenameTarget,
   buildTimestampCandidatePath,
   formatCollisionTimestamp,
-  isCrashRecoveryMatch,
-  type CollisionRenameTarget,
 } from "./conflict";
-export type { PendingUploadRecord, UploadOutcome, UploadStats } from "./types";
 export {
-  AttachmentUploader,
-  type AttachmentUploaderOptions,
-  type UploadedFileMetadata,
-} from "./uploader";
+  computeBatchListThreshold,
+  RemoteExistenceResolver,
+} from "./remote-existence";
+export type { UploadStats } from "./types";
+export { AttachmentUploader } from "./uploader";

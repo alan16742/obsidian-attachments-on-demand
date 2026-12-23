@@ -1,14 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { validateDownloadPayload } from "../src/download";
-import { buildRuleAuthHeaders, parseContentRange } from "../src/providers";
+import {
+  buildRuleAuthHeaders,
+  parseContentRange,
+} from "../src/providers";
 import {
   encodePathSegments,
   isExtensionAllowed,
-  isRuleConfigured,
   resolveRemoteTarget,
-} from "../src/rules";
-import { createMapSecretResolver, redactRuleSecrets } from "../src/secrets";
-import type { S3Rule, WebDavRule } from "../src/types";
+} from "../src/core/rules";
+import {
+  createMapSecretResolver,
+  redactRuleSecrets,
+  resolveS3Credentials,
+} from "../src/core/secrets";
+import type { S3Rule, WebDavRule } from "../src/core/types";
 
 const sampleSecrets = createMapSecretResolver({
   "webdav-pass": "secret",
@@ -151,6 +157,24 @@ describe("folder rule mapping & validation", () => {
         sampleSecrets,
       ),
     ).toThrow(/missing-secret/);
+
+    // Basic Auth enabled with neither username nor password secret throws instead of silently going anonymous
+    expect(() =>
+      buildRuleAuthHeaders(
+        { ...cfRule, username: "", passwordSecretId: "" },
+        sampleSecrets,
+      ),
+    ).toThrow(/Basic Auth/);
+
+    // Username-only Basic Auth (e.g. token-only auth) still works
+    expect(
+      buildRuleAuthHeaders(
+        { ...cfRule, username: "token-only", passwordSecretId: "" },
+        sampleSecrets,
+      ),
+    ).toMatchObject({
+      Authorization: `Basic ${Buffer.from("token-only:").toString("base64")}`,
+    });
   });
 
   it("resolves S3 rules (path-style & virtual-host style), validates SecretStorage presence, and redacts resolved secrets", () => {
@@ -180,20 +204,24 @@ describe("folder rule mapping & validation", () => {
       pathStyle: false,
     };
 
-    expect(isRuleConfigured(s3PathRule)).toBe(true);
-    expect(isRuleConfigured(s3PathRule, sampleSecrets)).toBe(true);
-    expect(
-      isRuleConfigured({ ...s3PathRule, secretAccessKeySecretId: "" }),
-    ).toBe(false);
-    // Missing secret in SecretStorage marks rule unconfigured when resolver is supplied
-    expect(
-      isRuleConfigured(s3PathRule, createMapSecretResolver({})),
-    ).toBe(false);
+    expect(resolveS3Credentials(s3PathRule, sampleSecrets)).toEqual({
+      accessKeyId: "AKIA_TEST_KEY",
+      secretAccessKey: "SUPER_SECRET_KEY",
+      sessionToken: "TEMP_SESSION_TOK",
+    });
+    expect(() =>
+      resolveS3Credentials(
+        { ...s3PathRule, secretAccessKeySecretId: "" },
+        sampleSecrets,
+      ),
+    ).toThrow(/Access Key/);
+    expect(() =>
+      resolveS3Credentials(s3PathRule, createMapSecretResolver({})),
+    ).toThrow(/s3-secret/);
 
     const t1 = resolveRemoteTarget(
       "_ignore/s3/pics/photo (1) + 12月.jpg",
       [s3PathRule, s3VhostRule],
-      sampleSecrets,
     );
     expect(t1?.rule.id).toBe("s3-path");
     expect(t1?.remoteUrl).toBe(
@@ -203,7 +231,6 @@ describe("folder rule mapping & validation", () => {
     const t2 = resolveRemoteTarget(
       "_ignore/s3/sub/doc.pdf",
       [s3PathRule, s3VhostRule],
-      sampleSecrets,
     );
     expect(t2?.rule.id).toBe("s3-vhost");
     expect(t2?.remoteUrl).toBe(
@@ -218,6 +245,19 @@ describe("folder rule mapping & validation", () => {
     expect(redacted).not.toContain("AKIA_TEST_KEY");
     expect(redacted).not.toContain("SUPER_SECRET_KEY");
     expect(redacted).not.toContain("TEMP_SESSION_TOK");
+
+    expect(() =>
+      resolveS3Credentials(
+        { ...s3PathRule, sessionTokenSecretId: "missing-session" },
+        sampleSecrets,
+      ),
+    ).toThrow(/missing-session/);
+    expect(
+      resolveS3Credentials(
+        { ...s3PathRule, sessionTokenSecretId: "" },
+        sampleSecrets,
+      ).sessionToken,
+    ).toBeUndefined();
   });
 
   it("parses Content-Range headers strictly", () => {

@@ -18,10 +18,10 @@ import {
   PlaceholderHydrator,
 } from "../src/download";
 import { s3Provider } from "../src/providers/s3";
-import { createMapSecretResolver } from "../src/secrets";
+import { createMapSecretResolver } from "../src/core/secrets";
 import { DEFAULT_SETTINGS } from "../src/ui/settings";
-import { syncPlaceholdersForRule } from "../src/sync/placeholder-sync";
-import type { AttachmentsOnDemandSettings, S3Rule } from "../src/types";
+import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
+import type { AttachmentsOnDemandSettings, S3Rule } from "../src/core/types";
 
 function supportsServeS3(binPath: string): boolean {
   try {
@@ -418,14 +418,14 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
     }
   });
 
-  it("syncs placeholders with multi-page ListObjectsV2, Unicode/special chars, prefix isolation, and safe local cleanup", async () => {
-    const { vault, files, tfiles } = createMemoryVault({
+  it("syncs placeholders with multi-page ListObjectsV2, Unicode/special chars, prefix isolation, and stale placeholder cleanup without deleting local files", async () => {
+    const { vault, files } = createMemoryVault({
       "_ignore/s3/stale.png": new Uint8Array(0),
       "_ignore/s3/local-only.jpg": new Uint8Array(1024),
     });
 
-    // Quiet mode first: creates placeholders and cleans stale 0-byte placeholder, preserves local-only non-empty file
-    const quietSummary = await syncPlaceholdersForRule(
+    const localOnly: string[] = [];
+    const summary = await syncPlaceholdersForRule(
       vault,
       s3Rule,
       ["jpg", "png", "m4a", "mp4"],
@@ -433,18 +433,17 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
         requestFn: fetchAsRequestUrl,
         secrets: s3Secrets,
         maxKeysPerPage: 2, // force real multi-page ContinuationToken pagination!
-        deletePolicy: {
-          deletePlaceholder: (file) => vault.delete(file),
-        },
+        onLocalOnlyFile: (path) => localOnly.push(path),
       },
     );
 
-    expect(quietSummary.errors).toEqual([]);
-    expect(quietSummary.scannedDirs).toBeGreaterThanOrEqual(2);
-    expect(quietSummary.remoteMatchedFiles).toBe(3);
-    expect(quietSummary.created).toBe(3);
-    expect(quietSummary.removedPlaceholders).toBe(1);
-    expect(quietSummary.removedLocalFiles).toBe(0);
+    expect(summary.errors).toEqual([]);
+    expect(summary.scannedDirs).toBeGreaterThanOrEqual(2);
+    expect(summary.remoteMatchedFiles).toBe(3);
+    expect(summary.created).toBe(3);
+    expect(summary.removedPlaceholders).toBe(1);
+    expect(summary.localOnlyFiles).toBe(1);
+    expect(localOnly).toEqual(["_ignore/s3/local-only.jpg"]);
 
     expect(files.get("_ignore/s3/pics/photo + (1) #a.jpg")?.byteLength).toBe(0);
     expect(
@@ -454,11 +453,10 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
     expect(files.has("_ignore/s3/notes.txt")).toBe(false);
     expect(files.has("_ignore/s3/outside.jpg")).toBe(false);
     expect(files.has("_ignore/s3/stale.png")).toBe(false);
-    expect(files.has("_ignore/s3/local-only.jpg")).toBe(true);
+    expect(files.get("_ignore/s3/local-only.jpg")?.byteLength).toBe(1024);
 
-    // Manual mode with explicit deletePolicy.removeLocalFile removes the local-only non-empty file
-    const trashed: string[] = [];
-    const manualSummary = await syncPlaceholdersForRule(
+    // Second run skips existing placeholders and still keeps local-only non-empty file untouched
+    const secondSummary = await syncPlaceholdersForRule(
       vault,
       s3Rule,
       ["jpg", "png", "m4a", "mp4"],
@@ -466,21 +464,14 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
         requestFn: fetchAsRequestUrl,
         secrets: s3Secrets,
         maxKeysPerPage: 2,
-        deletePolicy: {
-          deletePlaceholder: (file) => vault.delete(file),
-          removeLocalFile: async (f) => {
-            trashed.push(f.path);
-            files.delete(f.path);
-            tfiles.delete(f.path);
-          },
-        },
       },
     );
 
-    expect(manualSummary.errors).toEqual([]);
-    expect(manualSummary.skippedExisting).toBe(3);
-    expect(manualSummary.removedLocalFiles).toBe(1);
-    expect(trashed).toEqual(["_ignore/s3/local-only.jpg"]);
+    expect(secondSummary.errors).toEqual([]);
+    expect(secondSummary.skippedExisting).toBe(3);
+    expect(secondSummary.removedPlaceholders).toBe(0);
+    expect(secondSummary.localOnlyFiles).toBe(1);
+    expect(files.get("_ignore/s3/local-only.jpg")?.byteLength).toBe(1024);
   });
 
   it("rejects bad credentials cleanly without leaking secrets or pruning local files", async () => {
@@ -501,11 +492,8 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
       {
         requestFn: fetchAsRequestUrl,
         secrets: s3Secrets,
-        deletePolicy: {
-          deletePlaceholder: (file) => vault.delete(file),
-          removeLocalFile: async () => {
-            throw new Error("must not prune on auth error");
-          },
+        onLocalOnlyFile: () => {
+          throw new Error("must not report local-only on auth error");
         },
       },
     );
@@ -515,7 +503,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
     expect(summary.errors.join("\n")).not.toContain(badRule.accessKeyId);
     expect(summary.errors.join("\n")).not.toContain("WRONG_SECRET_KEY_VALUE");
     expect(summary.removedPlaceholders).toBe(0);
-    expect(summary.removedLocalFiles).toBe(0);
+    expect(summary.localOnlyFiles).toBe(0);
     expect(tfiles.size).toBe(2);
   });
 
@@ -658,9 +646,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
     ).toBe(0);
 
     // Dehydrate back to 0-byte placeholder -> immediately becomes a hydration candidate again
-    const deh = await dehydrateRuleFolder(vault, s3Rule, ["jpg"], {
-      secrets: s3Secrets,
-    });
+    const deh = await dehydrateRuleFolder(vault, s3Rule, ["jpg"]);
     expect(deh).toEqual({
       dehydratedFiles: 1,
       reclaimedBytes: smallImageBytes.byteLength,

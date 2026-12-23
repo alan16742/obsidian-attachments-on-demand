@@ -108,6 +108,15 @@
   border-left-color: var(--text-error);
 }
 
+.aod-confirm-checkbox {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 14px;
+  font-size: var(--font-ui-small);
+  cursor: pointer;
+}
+
 .aod-confirm-actions {
   display: flex;
   justify-content: flex-end;

@@ -87,10 +87,6 @@ export interface AttachmentUploaderOptions {
   onFileUploaded?: (info: UploadedFileMetadata) => void;
 }
 
-export function isRuleAutoUploadEnabled(rule: FolderRule): boolean {
-  return rule.autoUpload !== false;
-}
-
 export class AttachmentUploader {
   private readonly app: App;
   private settings: AttachmentsOnDemandSettings;
@@ -122,6 +118,7 @@ export class AttachmentUploader {
   >();
   private providerCacheScope: object = {};
   private readonly waitQueue: Array<() => void> = [];
+  private wasUploadAllowed: boolean;
 
   private activeSlots = 0;
   private destroyed = false;
@@ -149,6 +146,7 @@ export class AttachmentUploader {
     this.onQueueChange = options.onQueueChange;
     this.onFileRenamedCb = options.onFileRenamed;
     this.onFileUploadedCb = options.onFileUploaded;
+    this.wasUploadAllowed = settings.allowUpload;
   }
 
   getSuppressor(): InternalWriteSuppressor {
@@ -156,10 +154,26 @@ export class AttachmentUploader {
   }
 
   updateSettings(settings: AttachmentsOnDemandSettings): void {
+    const wasAllowed = this.wasUploadAllowed;
     this.settings = settings;
+    this.wasUploadAllowed = settings.allowUpload;
     // Replacing the opaque cache scope resets any provider-internal session caches cleanly.
     this.providerCacheScope = {};
     this.dirSnapshots.clear();
+
+    if (!settings.allowUpload) {
+      for (const path of Array.from(this.settleTimers.keys())) {
+        this.cancelSettleTimer(path);
+      }
+    } else if (!wasAllowed && !this.destroyed) {
+      for (const rec of this.queueStore.list()) {
+        if (!rec.blocked && !this.activeUploads.has(rec.path)) {
+          this.scheduleSettle(rec.path, 0);
+        }
+      }
+    }
+
+    this.emitQueueChange();
   }
 
   isPathPending(path: string): boolean {
@@ -198,24 +212,19 @@ export class AttachmentUploader {
     this.onQueueChange?.(this.getStats());
   }
 
-  private isEligibleForAutoUpload(filePath: string): FolderRule | null {
+  private matchRule(filePath: string): FolderRule | null {
     if (!isExtensionAllowed(filePath, this.settings.extensions)) return null;
-    const target = resolveRemoteTarget(
-      filePath,
-      this.settings.rules,
-      this.secrets,
+    return (
+      resolveRemoteTarget(filePath, this.settings.rules, this.secrets)?.rule ??
+      null
     );
-    if (!target) return null;
-    if (!isRuleAutoUploadEnabled(target.rule)) return null;
-    return target.rule;
   }
 
   onFileCreated(file: TAbstractFile): void {
-    if (this.destroyed || !(file instanceof TFile)) return;
+    if (this.destroyed || !this.settings.allowUpload || !(file instanceof TFile))
+      return;
     if (this.suppressor.isSuppressed(file.path)) return;
-
-    const rule = this.isEligibleForAutoUpload(file.path);
-    if (!rule) return;
+    if (!this.matchRule(file.path)) return;
 
     if (file.stat.size <= 0) {
       // External apps may create a 0-byte file first and write bytes moments later.
@@ -239,8 +248,7 @@ export class AttachmentUploader {
     if (watchUntil !== undefined) {
       if (now <= watchUntil && file.stat.size > 0) {
         this.recentZeroByteCreates.delete(file.path);
-        const rule = this.isEligibleForAutoUpload(file.path);
-        if (rule) {
+        if (this.settings.allowUpload && this.matchRule(file.path)) {
           this.enqueueFile(file);
         }
         return;
@@ -250,7 +258,7 @@ export class AttachmentUploader {
       }
     }
 
-    // If a previously blocked/pending file changed locally, refresh its snapshot and retry.
+    // If a previously blocked/pending file changed locally, refresh its snapshot and retry when uploads are enabled.
     const existing = this.queueStore.get(file.path);
     if (existing && file.stat.size > 0) {
       this.queueStore.patch(file.path, {
@@ -259,7 +267,9 @@ export class AttachmentUploader {
         inFlight: false,
         blocked: undefined,
       });
-      this.scheduleSettle(file.path, 0);
+      if (this.settings.allowUpload) {
+        this.scheduleSettle(file.path, 0);
+      }
       this.emitQueueChange();
     }
   }
@@ -287,7 +297,7 @@ export class AttachmentUploader {
     const hadPending = this.queueStore.has(oldPath);
     this.cancelSettleTimer(oldPath);
 
-    const newRule = this.isEligibleForAutoUpload(file.path);
+    const newRule = this.matchRule(file.path);
 
     if (hadPending) {
       if (newRule) {
@@ -298,7 +308,9 @@ export class AttachmentUploader {
           inFlight: false,
           blocked: undefined,
         });
-        this.scheduleSettle(file.path, 0);
+        if (this.settings.allowUpload) {
+          this.scheduleSettle(file.path, 0);
+        }
       } else {
         this.queueStore.delete(oldPath);
       }
@@ -306,8 +318,9 @@ export class AttachmentUploader {
       return;
     }
 
-    // Moved from outside any rule folder (or from a different rule) into an auto-upload rule folder.
+    // Moved from outside any rule folder (or from a different rule) into a rule folder while uploads are allowed.
     if (
+      this.settings.allowUpload &&
       newRule &&
       file.stat.size > 0 &&
       !this.suppressor.isSuppressed(file.path)
@@ -327,20 +340,15 @@ export class AttachmentUploader {
     file: TFile,
     options: { immediate?: boolean; skipRemoteCheck?: boolean } = {},
   ): boolean {
-    if (this.destroyed || file.stat.size <= 0) return false;
-    if (!isExtensionAllowed(file.path, this.settings.extensions)) return false;
-
-    const target = resolveRemoteTarget(
-      file.path,
-      this.settings.rules,
-      this.secrets,
-    );
-    if (!target) return false;
+    if (this.destroyed || !this.settings.allowUpload || file.stat.size <= 0)
+      return false;
+    const rule = this.matchRule(file.path);
+    if (!rule) return false;
 
     const existing = this.queueStore.get(file.path);
     if (existing) {
       this.queueStore.patch(file.path, {
-        ruleId: target.rule.id,
+        ruleId: rule.id,
         size: file.stat.size,
         mtime: file.stat.mtime,
         inFlight: false,
@@ -349,7 +357,7 @@ export class AttachmentUploader {
     } else {
       this.queueStore.upsert({
         path: file.path,
-        ruleId: target.rule.id,
+        ruleId: rule.id,
         createdAt: Date.now(),
         size: file.stat.size,
         mtime: file.stat.mtime,
@@ -401,6 +409,10 @@ export class AttachmentUploader {
       }
 
       if (abstract.stat.size <= 0) {
+        return;
+      }
+
+      if (!this.settings.allowUpload) {
         return;
       }
 
@@ -470,7 +482,12 @@ export class AttachmentUploader {
         }
       }
       this.emitQueueChange();
-      if (requeuePath && !this.destroyed && this.queueStore.has(requeuePath)) {
+      if (
+        requeuePath &&
+        !this.destroyed &&
+        this.settings.allowUpload &&
+        this.queueStore.has(requeuePath)
+      ) {
         this.scheduleSettle(requeuePath, 0);
       } else if (
         this.activeUploads.size === 0 &&
@@ -492,6 +509,10 @@ export class AttachmentUploader {
     if (this.queueStore.isDirty()) {
       await this.queueStore.flush();
       this.emitQueueChange();
+    }
+
+    if (!this.settings.allowUpload) {
+      return { attempted: 0, uploaded: 0, failed: 0 };
     }
 
     const includeBlocked = Boolean(options.includeBlocked);
@@ -522,8 +543,8 @@ export class AttachmentUploader {
   }
 
   /**
-   * Scans enabled rules (where autoUpload is enabled) against remote listings and
-   * enqueues non-empty local-only files that do not yet exist on remote.
+   * Scans enabled rules against remote listings and enqueues non-empty
+   * local-only files that do not yet exist on remote when allowUpload is enabled.
    */
   async scanAndEnqueueLocalOnlyFiles(): Promise<{
     enqueued: number;
@@ -534,11 +555,12 @@ export class AttachmentUploader {
     let skippedRemoteExisting = 0;
     const errors: string[] = [];
 
+    if (!this.settings.allowUpload) {
+      return { enqueued, skippedRemoteExisting, errors };
+    }
+
     const enabledRules = this.settings.rules.filter(
-      (r) =>
-        r.enabled &&
-        isRuleAutoUploadEnabled(r) &&
-        isRuleConfigured(r, this.secrets),
+      (r) => r.enabled && isRuleConfigured(r, this.secrets),
     );
 
     const tasks: Array<Promise<UploadOutcome>> = [];
@@ -768,6 +790,13 @@ export class AttachmentUploader {
       if (this.destroyed) {
         return { status: "cancelled", path: currentPath };
       }
+      if (!this.settings.allowUpload) {
+        return {
+          status: "skipped",
+          path: currentPath,
+          reason: "Uploads disabled",
+        };
+      }
 
       let record = this.queueStore.get(currentPath);
       if (!record) {
@@ -908,6 +937,14 @@ export class AttachmentUploader {
             };
           }
 
+          if (!this.settings.allowUpload) {
+            return {
+              status: "skipped",
+              path: currentPath,
+              reason: "Uploads disabled",
+            };
+          }
+
           // Remote name collision: rename local file with millisecond timestamp
           // (0 extra remote RTTs), restore 0-byte placeholder at old path, and upload under new name.
           let renamed = buildCollisionRenameTarget(
@@ -1025,6 +1062,14 @@ export class AttachmentUploader {
       await this.queueStore.whenPersisted();
       if (this.destroyed) {
         return { status: "cancelled", path: currentPath };
+      }
+      if (!this.settings.allowUpload) {
+        this.queueStore.patch(currentPath, { inFlight: false });
+        return {
+          status: "skipped",
+          path: currentPath,
+          reason: "Uploads disabled",
+        };
       }
 
       this.logFn(

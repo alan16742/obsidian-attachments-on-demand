@@ -161,13 +161,17 @@ function createMockEnv(initialFiles: Record<string, Uint8Array> = {}) {
   return { app, vault, storage, tfiles, setFile, renamedViaFileManager };
 }
 
+const UPLOAD_ENABLED_SETTINGS = {
+  ...DEFAULT_SETTINGS,
+  allowUpload: true,
+};
+
 const webDavRule: WebDavRule = {
   id: "dav-1",
   provider: "webdav",
   localFolder: "_ignore/assets",
   remoteBaseUrl: "https://dav.example.com/root",
   enabled: true,
-  autoUpload: true,
   useBasicAuth: false,
   customHeaders: {},
 };
@@ -177,7 +181,6 @@ const s3Rule: S3Rule = {
   provider: "s3",
   localFolder: "_ignore/s3",
   enabled: true,
-  autoUpload: true,
   endpoint: "https://s3.us-east-1.amazonaws.com",
   region: "us-east-1",
   bucket: "my-bucket",
@@ -276,7 +279,7 @@ describe("AttachmentUploader", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, rules: [webDavRule] },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
       queueStore,
       { requestFn, settleDelayMs: 0, retryDelayBaseMs: 0 },
     );
@@ -370,7 +373,7 @@ describe("AttachmentUploader", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, rules: [webDavRule] },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
       queueStore,
       { requestFn, settleDelayMs: 0, retryDelayBaseMs: 0, now: () => fixedNow },
     );
@@ -442,7 +445,7 @@ describe("AttachmentUploader", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, rules: [webDavRule] },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
       queueStore,
       { requestFn, settleDelayMs: 0, retryDelayBaseMs: 0 },
     );
@@ -473,7 +476,7 @@ describe("AttachmentUploader", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, overwriteExisting: true, rules: [webDavRule] },
+      { ...UPLOAD_ENABLED_SETTINGS, overwriteExisting: true, rules: [webDavRule] },
       queueStore,
       {
         requestFn,
@@ -502,7 +505,7 @@ describe("AttachmentUploader", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, maxUploadSizeMB: 1, rules: [webDavRule] },
+      { ...UPLOAD_ENABLED_SETTINGS, maxUploadSizeMB: 1, rules: [webDavRule] },
       queueStore,
       {
         requestFn: async () => {
@@ -550,7 +553,7 @@ describe("AttachmentUploader", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, rules: [webDavRule] },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
       queueStore,
       { requestFn, suppressor, settleDelayMs: 0, retryDelayBaseMs: 0 },
     );
@@ -622,7 +625,7 @@ describe("AttachmentUploader", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, rules: [webDavRule] },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
       queueStore,
       { requestFn, settleDelayMs: 0, retryDelayBaseMs: 0 },
     );
@@ -779,7 +782,7 @@ describe("Protection & persistent LRU integration", () => {
     await lruStore1.load();
     const hydrator1 = new PlaceholderHydrator(
       env.app,
-      { ...DEFAULT_SETTINGS, rules, maxLocalCacheMB: 1 },
+      { ...UPLOAD_ENABLED_SETTINGS, rules, maxLocalCacheMB: 1 },
       undefined,
       undefined,
       { lruStore: lruStore1 },
@@ -810,7 +813,7 @@ describe("Protection & persistent LRU integration", () => {
     await lruStore2.load();
     const hydrator2 = new PlaceholderHydrator(
       env.app,
-      { ...DEFAULT_SETTINGS, rules, maxLocalCacheMB: 1 },
+      { ...UPLOAD_ENABLED_SETTINGS, rules, maxLocalCacheMB: 1 },
       undefined,
       undefined,
       { lruStore: lruStore2 },
@@ -898,7 +901,7 @@ describe("Protection & persistent LRU integration", () => {
     const fixedNow = new Date(2026, 11, 22, 18, 4, 16, 123).getTime();
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, rules: [webDavRule], overwriteExisting: false },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule], overwriteExisting: false },
       queueStore,
       {
         requestFn,
@@ -982,7 +985,7 @@ describe("Protection & persistent LRU integration", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, rules: [webDavRule], overwriteExisting: true },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule], overwriteExisting: true },
       queueStore,
       { requestFn, settleDelayMs: 0, retryDelayBaseMs: 0 },
     );
@@ -1034,7 +1037,7 @@ describe("Protection & persistent LRU integration", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, rules: [webDavRule], overwriteExisting: false },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule], overwriteExisting: false },
       queueStore,
       { requestFn, settleDelayMs: 0, retryDelayBaseMs: 0 },
     );
@@ -1110,7 +1113,7 @@ describe("Protection & persistent LRU integration", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, rules: [webDavRule], maxConcurrentFiles: 4 },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule], maxConcurrentFiles: 4 },
       queueStore,
       { requestFn, settleDelayMs: 20, retryDelayBaseMs: 0, now: () => fixedNow },
     );
@@ -1202,7 +1205,7 @@ describe("Protection & persistent LRU integration", () => {
 
     const uploaderA = new AttachmentUploader(
       envA.app,
-      { ...DEFAULT_SETTINGS, rules: [s3Rule], maxConcurrentFiles: 4 },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [s3Rule], maxConcurrentFiles: 4 },
       queueA,
       {
         secrets,
@@ -1255,7 +1258,7 @@ describe("Protection & persistent LRU integration", () => {
 
     const uploaderB = new AttachmentUploader(
       envB.app,
-      { ...DEFAULT_SETTINGS, rules: [s3Rule], maxConcurrentFiles: 3 },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [s3Rule], maxConcurrentFiles: 3 },
       queueB,
       {
         secrets,
@@ -1319,7 +1322,7 @@ describe("Protection & persistent LRU integration", () => {
     const lruStore = new LruAccessStore(lruTable, { debounceMs: 0 });
     const hydrator = new PlaceholderHydrator(
       env.app,
-      { ...DEFAULT_SETTINGS, rules: [webDavRule], maxLocalCacheMB: 1 },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule], maxLocalCacheMB: 1 },
       undefined,
       undefined,
       { lruStore },
@@ -1353,7 +1356,7 @@ describe("Protection & persistent LRU integration", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, overwriteExisting: false, rules: [webDavRule] },
+      { ...UPLOAD_ENABLED_SETTINGS, overwriteExisting: false, rules: [webDavRule] },
       queueStore,
       {
         settleDelayMs: 0,
@@ -1504,7 +1507,7 @@ describe("Protection & persistent LRU integration", () => {
     const putUrls: string[] = [];
     const uploader = new AttachmentUploader(
       env.app,
-      { ...DEFAULT_SETTINGS, rules: [webDavRule], showErrorNotices: false },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule], showErrorNotices: false },
       queueStore,
       {
         settleDelayMs: 0,
@@ -1550,5 +1553,226 @@ describe("Protection & persistent LRU integration", () => {
     expect(env.storage.get(occupiedPath)?.byteLength).toBe(300);
     expect(env.storage.get(bumpedPath)?.byteLength).toBe(200);
     expect(env.storage.get("_ignore/assets/pic.png")?.byteLength).toBe(0);
+  });
+
+  it("pauses queued uploads without dropping protection when allowUpload is disabled, and resumes when re-enabled", async () => {
+    const payload = makeBytes(300, 11);
+    const env = createMockEnv({
+      "_ignore/assets/queued.png": payload,
+      "_ignore/assets/new-while-paused.png": payload,
+    });
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+
+    const calls: Array<{ method: string; url: string }> = [];
+    const requestFn = async (
+      req: RequestUrlParam,
+    ): Promise<RequestUrlResponse> => {
+      calls.push({ method: req.method ?? "GET", url: req.url });
+      if (req.method === "PROPFIND") {
+        return {
+          status: 404,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
+      }
+      if (req.method === "PUT") {
+        return {
+          status: 201,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
+      }
+      return {
+        status: 500,
+        headers: {},
+        text: "",
+        json: null,
+        arrayBuffer: new ArrayBuffer(0),
+      };
+    };
+
+    const uploader = new AttachmentUploader(
+      env.app,
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
+      queueStore,
+      { requestFn, settleDelayMs: 40, retryDelayBaseMs: 0 },
+    );
+
+    // 1. Enqueue while allowUpload is true (enters settle timer), then immediately disable allowUpload.
+    uploader.onFileCreated(env.tfiles.get("_ignore/assets/queued.png")!);
+    expect(uploader.isPathPending("_ignore/assets/queued.png")).toBe(true);
+
+    uploader.updateSettings({
+      ...DEFAULT_SETTINGS,
+      allowUpload: false,
+      rules: [webDavRule],
+    });
+
+    // Wait past settleDelayMs — settle timer was cancelled, so zero network calls occur.
+    await new Promise((r) => setTimeout(r, 80));
+    expect(calls).toHaveLength(0);
+    expect(uploader.isPathPending("_ignore/assets/queued.png")).toBe(true);
+    expect(uploader.getStats()).toMatchObject({
+      pending: 1,
+      active: 0,
+      failed: 0,
+      blocked: 0,
+    });
+
+    // 2. While paused: new file creation, manual retry, local-only scan, modify, and in-folder rename do NOT upload,
+    //    and queued record stays protected across modify & rename.
+    uploader.onFileCreated(
+      env.tfiles.get("_ignore/assets/new-while-paused.png")!,
+    );
+    expect(uploader.isPathPending("_ignore/assets/new-while-paused.png")).toBe(
+      false,
+    );
+
+    const retryRes = await uploader.retryAllPending({ includeBlocked: true });
+    expect(retryRes).toEqual({ attempted: 0, uploaded: 0, failed: 0 });
+
+    const scanRes = await uploader.scanAndEnqueueLocalOnlyFiles();
+    expect(scanRes).toEqual({
+      enqueued: 0,
+      skippedRemoteExisting: 0,
+      errors: [],
+    });
+
+    // Modify paused file -> updates snapshot, stays paused without uploading.
+    env.setFile("_ignore/assets/queued.png", makeBytes(350, 12));
+    uploader.onFileModified(env.tfiles.get("_ignore/assets/queued.png")!);
+
+    // Rename paused file within same folder -> migrates paused record, stays protected!
+    const queuedFile = env.tfiles.get("_ignore/assets/queued.png")!;
+    await env.vault.rename(queuedFile, "_ignore/assets/renamed-paused.png");
+    uploader.onFileRenamed(queuedFile, "_ignore/assets/queued.png");
+    expect(uploader.isPathPending("_ignore/assets/queued.png")).toBe(false);
+    expect(uploader.isPathPending("_ignore/assets/renamed-paused.png")).toBe(
+      true,
+    );
+
+    await new Promise((r) => setTimeout(r, 80));
+    expect(calls).toHaveLength(0);
+
+    // Paused record still protects local file from dehydration.
+    const dehydrateRes = await dehydrateRuleFolder(
+      env.vault,
+      webDavRule,
+      DEFAULT_SETTINGS.extensions,
+      { isProtected: (p) => uploader.isPathPending(p) },
+    );
+    expect(dehydrateRes.dehydratedFiles).toBe(1); // only new-while-paused.png dehydrated
+    expect(
+      env.storage.get("_ignore/assets/renamed-paused.png")?.byteLength,
+    ).toBe(350);
+
+    // 3. Re-enabling allowUpload resumes the paused queued file automatically!
+    uploader.updateSettings({ ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] });
+    await waitUntil(
+      () => !uploader.isPathPending("_ignore/assets/renamed-paused.png"),
+    );
+
+    expect(calls).toEqual([
+      {
+        method: "PROPFIND",
+        url: "https://dav.example.com/root/renamed-paused.png",
+      },
+      {
+        method: "PUT",
+        url: "https://dav.example.com/root/renamed-paused.png",
+      },
+    ]);
+    expect(uploader.getStats()).toMatchObject({
+      pending: 0,
+      active: 0,
+    });
+  });
+
+  it("stops before collision rename or PUT when allowUpload is turned off during remote existence check", async () => {
+    const env = createMockEnv({
+      "_ignore/assets/collide.png": makeBytes(200, 3),
+    });
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+
+    let releaseStat!: () => void;
+    const statStarted = new Promise<void>((resolve) => {
+      releaseStat = resolve;
+    });
+    let resolveStat!: () => void;
+    const statGate = new Promise<void>((resolve) => {
+      resolveStat = resolve;
+    });
+
+    const putUrls: string[] = [];
+    const uploader = new AttachmentUploader(
+      env.app,
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
+      queueStore,
+      {
+        settleDelayMs: 0,
+        retryDelayBaseMs: 0,
+        requestFn: async (req) => {
+          if (req.method === "PROPFIND") {
+            releaseStat();
+            await statGate;
+            return {
+              status: 207,
+              headers: {},
+              text: `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/root/collide.png</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>999</D:getcontentlength></D:prop></D:propstat></D:response></D:multistatus>`,
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
+          }
+          if (req.method === "PUT") {
+            putUrls.push(req.url);
+            return {
+              status: 201,
+              headers: {},
+              text: "",
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
+          }
+          return {
+            status: 500,
+            headers: {},
+            text: "",
+            json: null,
+            arrayBuffer: new ArrayBuffer(0),
+          };
+        },
+      },
+    );
+
+    uploader.onFileCreated(env.tfiles.get("_ignore/assets/collide.png")!);
+    await statStarted;
+
+    // Disable allowUpload while PROPFIND is in flight.
+    uploader.updateSettings({
+      ...DEFAULT_SETTINGS,
+      allowUpload: false,
+      rules: [webDavRule],
+    });
+    resolveStat();
+
+    await waitUntil(() => uploader.getStats().active === 0);
+
+    // Must not have renamed or dispatched PUT, and queue record remains preserved & paused.
+    expect(putUrls).toEqual([]);
+    expect(env.renamedViaFileManager).toEqual([]);
+    expect(env.storage.get("_ignore/assets/collide.png")?.byteLength).toBe(200);
+    expect(uploader.isPathPending("_ignore/assets/collide.png")).toBe(true);
+    expect(uploader.getStats()).toMatchObject({
+      pending: 1,
+      failed: 0,
+    });
   });
 });

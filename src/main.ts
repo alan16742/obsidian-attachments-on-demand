@@ -212,6 +212,12 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         "title",
         `Attachments On-Demand: failed to save upload queue (${stats.persistError}). Click to retry.`,
       );
+    } else if (!this.settings.allowUpload && stats.active === 0) {
+      this.statusBarEl.setText(`AOD ↑ ${stats.pending} (paused)`);
+      this.statusBarEl.setAttribute(
+        "title",
+        "Attachments On-Demand: uploads paused (enable Allow uploads or clear pending queue)",
+      );
     } else if (failedTotal > 0) {
       this.statusBarEl.setText(
         `AOD ↑ ${stats.pending} (${failedTotal} failed)`,
@@ -241,7 +247,9 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       new Notice(
         statsAfter.persistError
           ? `Attachments On-Demand: upload queue still failed to save (${statsAfter.persistError}).`
-          : "Attachments On-Demand: upload queue state saved.",
+          : !this.settings.allowUpload
+            ? `Attachments On-Demand: ${statsAfter.pending} pending upload(s) paused (Allow uploads is disabled).`
+            : "Attachments On-Demand: upload queue state saved.",
       );
       return;
     }
@@ -520,6 +528,12 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       id: "upload-local-only-files",
       name: "Upload local-only files",
       callback: async () => {
+        if (!this.settings.allowUpload) {
+          new Notice(
+            "Attachments On-Demand: uploads are disabled. Enable Allow uploads in settings first.",
+          );
+          return;
+        }
         new Notice(
           "Attachments On-Demand: scanning for local-only attachments to upload...",
         );

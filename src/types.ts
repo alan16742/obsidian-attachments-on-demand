@@ -9,8 +9,6 @@ export interface BaseRule {
   localFolder: string;
   /** Whether this rule participates in hydration and batch scanning. */
   enabled: boolean;
-  /** Automatically upload newly created/moved non-empty attachments in this folder (default: true). */
-  autoUpload?: boolean;
   /** Optional custom HTTP headers sent with every request. */
   customHeaders: Record<string, string>;
 }
@@ -65,6 +63,8 @@ export interface AttachmentsOnDemandSettings {
   maxLocalCacheMB: number;
   /** Max single file size in MiB allowed for upload (loaded into memory for requestUrl). */
   maxUploadSizeMB: number;
+  /** Allow uploading attachments across enabled rules (auto-upload, manual upload, and queue execution; default: false). */
+  allowUpload: boolean;
   /** Overwrite remote object on name collision instead of auto-renaming local file (default: false). */
   overwriteExisting: boolean;
   /** Delay in seconds after startup before automatically running placeholder update once (0 = disabled). */

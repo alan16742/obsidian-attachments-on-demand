@@ -56,6 +56,7 @@ export const DEFAULT_SETTINGS: AttachmentsOnDemandSettings = {
   maxNonRangeFallbackMB: 32,
   maxLocalCacheMB: 0,
   maxUploadSizeMB: 100,
+  allowUpload: false,
   overwriteExisting: false,
   autoUpdateDelaySeconds: 10,
   failureCooldownSeconds: 15,
@@ -103,7 +104,6 @@ function sanitizeRule(
       ? normalizeFolder(raw.localFolder)
       : "";
   const enabled = raw.enabled !== false;
-  const autoUpload = raw.autoUpload !== false;
   const customHeaders = sanitizeCustomHeaders(raw.customHeaders);
 
   if (raw.provider === "s3") {
@@ -135,7 +135,6 @@ function sanitizeRule(
       provider: "s3",
       localFolder,
       enabled,
-      autoUpload,
       endpoint,
       region,
       bucket,
@@ -158,7 +157,6 @@ function sanitizeRule(
         ? normalizeBaseUrl(raw.remoteBaseUrl) || raw.remoteBaseUrl.trim()
         : "",
     enabled,
-    autoUpload,
     useBasicAuth: Boolean(raw.useBasicAuth),
     username: typeof raw.username === "string" ? raw.username : "",
     passwordSecretId:
@@ -203,6 +201,7 @@ export function sanitizeSettings(
     maxNonRangeFallbackMB: clampInt(merged.maxNonRangeFallbackMB, 32, 1, 256),
     maxLocalCacheMB: clampInt(merged.maxLocalCacheMB, 0, 0, 102400),
     maxUploadSizeMB: clampInt(merged.maxUploadSizeMB, 100, 1, 512),
+    allowUpload: Boolean(merged.allowUpload),
     overwriteExisting: Boolean(merged.overwriteExisting),
     autoUpdateDelaySeconds: clampInt(
       merged.autoUpdateDelaySeconds,
@@ -236,7 +235,6 @@ function switchRuleProvider(
       provider: "s3",
       localFolder: rule.localFolder,
       enabled: rule.enabled,
-      autoUpload: rule.autoUpload !== false,
       endpoint: "",
       region: "us-east-1",
       bucket: "",
@@ -254,7 +252,6 @@ function switchRuleProvider(
     localFolder: rule.localFolder,
     remoteBaseUrl: "",
     enabled: rule.enabled,
-    autoUpload: rule.autoUpload !== false,
     useBasicAuth: false,
     username: "",
     passwordSecretId: "",
@@ -298,7 +295,6 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               localFolder: "_ignore/assets",
               remoteBaseUrl: "",
               enabled: true,
-              autoUpload: true,
               useBasicAuth: false,
               username: "",
               passwordSecretId: "",
@@ -487,6 +483,20 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("Allow uploads")
+      .setDesc(
+        "Upload newly added or moved non-empty attachments in enabled rule folders, and allow manual uploads and retries. Disable to pause uploads while keeping queued files protected.",
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.allowUpload)
+          .onChange(async (value) => {
+            this.plugin.settings.allowUpload = value;
+            await this.plugin.saveSettings();
+          }),
+      );
+
+    new Setting(containerEl)
       .setName("Overwrite existing remote files")
       .setDesc(
         "When disabled (default), remote name collisions automatically rename the local file with a millisecond timestamp (e.g. photo_20261222175537123.png), update note links, and restore a 0-byte placeholder at the original path.",
@@ -638,19 +648,6 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               r.localFolder = normalized;
             });
           }),
-      );
-
-    new Setting(card)
-      .setName("Auto-upload new files")
-      .setDesc(
-        "Automatically upload newly added or moved non-empty attachments in this folder.",
-      )
-      .addToggle((toggle) =>
-        toggle.setValue(rule.autoUpload !== false).onChange(async (val) => {
-          await this.updateRule(ruleId, (r) => {
-            r.autoUpload = val;
-          });
-        }),
       );
 
     new Setting(card)
@@ -941,7 +938,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     new Setting(card)
       .setName("Access Key ID")
       .setDesc(
-        "Credentials with list, object read, and (if auto-upload is enabled) object write permissions.",
+        "Credentials with list, object read, and (if uploads are allowed) object write permissions.",
       )
       .addText((text) =>
         text

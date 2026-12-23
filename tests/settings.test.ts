@@ -41,6 +41,8 @@ describe("settings sanitization", () => {
     });
 
     expect(sanitized.maxUploadSizeMB).toBe(100);
+    expect(sanitized.allowUpload).toBe(false);
+    expect(sanitizeSettings({ allowUpload: true }).allowUpload).toBe(true);
     expect(sanitized.overwriteExisting).toBe(false);
     expect(sanitizeSettings({ overwriteExisting: true }).overwriteExisting).toBe(
       true,
@@ -59,7 +61,6 @@ describe("settings sanitization", () => {
       expect(rule.useBasicAuth).toBe(true);
       expect(rule.username).toBe("u");
       expect(rule.passwordSecretId).toBe("webdav-pass");
-      expect(rule.autoUpload).toBe(true);
     }
     expect(rule.customHeaders).toEqual({
       "CF-Access-Client-Id": "id-1",
@@ -103,7 +104,6 @@ describe("settings sanitization", () => {
       provider: "s3",
       localFolder: "_ignore/s3-media",
       enabled: true,
-      autoUpload: true,
       endpoint: "https://s3.us-east-1.amazonaws.com",
       region: "us-east-1",
       bucket: "my-bucket",
@@ -120,7 +120,6 @@ describe("settings sanitization", () => {
       provider: "s3",
       localFolder: "_ignore/minio",
       enabled: true,
-      autoUpload: true,
       endpoint: "http://127.0.0.1:9000",
       region: "us-east-1",
       bucket: "bkt",

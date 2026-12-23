@@ -19,7 +19,7 @@ Configure one or more **Folder Mapping Rules** linking a vault folder (e.g. `_ig
   - Stale 0-byte placeholders are deleted directly.
   - Non-empty local-only files are only removed on manual updates after confirmation (following your Obsidian deletion setting) and are never touched during quiet startup updates.
   - Files waiting to be uploaded are always protected.
-- **Auto-upload**: When enabled on a rule (default), newly added or moved non-empty attachments upload automatically and stay cached locally after upload. Pending uploads survive restarts and are protected from cleanup, dehydration, and cache eviction.
+- **Allow uploads**: Disabled globally by default. When enabled, newly added or moved non-empty attachments in enabled rule folders upload automatically and stay cached locally after upload; manual **Upload local-only files** and pending retries also run. When disabled, all uploads stop and any already-queued uploads pause while remaining protected from cleanup, dehydration, and cache eviction (re-enabling resumes them).
   - On remote name collisions, the default mode renames the local file with a millisecond timestamp (`name_YYYYMMDDHHmmssSSS.ext`), updates note links automatically, restores a 0-byte placeholder at the original path for the existing remote file, and uploads the renamed file. Enable **Overwrite existing remote files** to overwrite instead.
 - **Space reclamation**:
   - **Max local cache size (MiB)** automatically truncates least-recently-used **managed** cache files (files downloaded or uploaded by the plugin whose local copy has not been modified) back to 0-byte placeholders; unmanaged local-only files are never automatically evicted.
@@ -29,7 +29,7 @@ Configure one or more **Folder Mapping Rules** linking a vault folder (e.g. `_ig
 
 - **Update all placeholders** — Sync placeholders from remote and prune removed files after confirmation.
 - **Dehydrate all folders** — Truncate hydrated files in all enabled rules back to 0-byte placeholders.
-- **Upload local-only files** — Queue non-empty local files in auto-upload rules that do not exist on remote.
+- **Upload local-only files** — Queue non-empty local files in enabled rules that do not exist on remote (requires **Allow uploads**).
 - **Retry pending uploads** — Retry all queued or failed uploads immediately.
 - **Clear pending upload queue** — Drop pending upload records without deleting local files.
 

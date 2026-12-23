@@ -411,12 +411,13 @@ describe("AttachmentUploader", () => {
     });
     const kv = createMemoryTable<PendingUploadRecord>();
     const queueStore = new UploadQueueStore(kv);
+    const crashedFile = env.tfiles.get("_ignore/assets/crashed.png")!;
     queueStore.upsert({
-      path: "_ignore/assets/crashed.png",
+      path: crashedFile.path,
       ruleId: webDavRule.id,
       createdAt: 100,
-      size: 412,
-      mtime: 100,
+      size: crashedFile.stat.size,
+      mtime: crashedFile.stat.mtime,
       inFlight: true,
       attempts: 0,
       lastError: null,

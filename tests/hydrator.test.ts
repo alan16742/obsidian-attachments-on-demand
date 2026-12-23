@@ -70,8 +70,14 @@ function createTestEnv(initialSizes: Record<string, number>) {
     async rename() {},
     async stat(p: string) {
       const b = storage.get(p);
+      const tf = tfiles.get(p);
       return b
-        ? { type: "file" as const, size: b.byteLength, mtime, ctime: 1000 }
+        ? {
+            type: "file" as const,
+            size: b.byteLength,
+            mtime: tf ? tf.stat.mtime : mtime,
+            ctime: 1000,
+          }
         : null;
     },
     async list(dir: string) {

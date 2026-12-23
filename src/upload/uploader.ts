@@ -870,6 +870,7 @@ export class AttachmentUploader {
       };
 
       let targetRelativePath = resolved.relativePath;
+      let uploadedRemoteUrl = resolved.remoteUrl;
 
       // Default mode (overwriteExisting === false): check remote existence first (unless freshly verified absent by list()).
       if (!this.settings.overwriteExisting && !options.skipRemoteCheck) {
@@ -880,13 +881,19 @@ export class AttachmentUploader {
           transferCtx,
         );
         if (remoteStat.exists) {
-          if (isCrashRecoveryMatch(record, currentFile.stat.size, remoteStat)) {
+          if (
+            isCrashRecoveryMatch(
+              record,
+              { size: currentFile.stat.size, mtime: currentFile.stat.mtime },
+              remoteStat,
+            )
+          ) {
             this.queueStore.delete(currentPath);
             this.onFileUploadedCb?.({
               path: currentPath,
               size: currentFile.stat.size,
               mtime: currentFile.stat.mtime,
-              remoteUrl: resolved.remoteUrl,
+              remoteUrl: uploadedRemoteUrl,
             });
             this.logFn(
               "Crash recovery: remote object already matches uploaded size, clearing pending mark:",
@@ -942,6 +949,7 @@ export class AttachmentUploader {
           renamedFrom = oldPath;
           currentPath = newPath;
           targetRelativePath = renamed.relativePath;
+          uploadedRemoteUrl = renamed.remoteUrl;
 
           const movedAbstract = this.app.vault.getAbstractFileByPath(newPath);
           if (movedAbstract instanceof TFile) {
@@ -1057,21 +1065,15 @@ export class AttachmentUploader {
         latestFile !== null &&
         latestFile.stat.size > 0 &&
         latestFile.stat.size === bytes.byteLength &&
-        latestFile.stat.mtime === snapshotMtime
+        latestFile.stat.mtime === snapshotMtime &&
+        uploadedRemoteUrl
       ) {
-        const finalResolved = resolveRemoteTarget(
-          currentPath,
-          this.settings.rules,
-          this.secrets,
-        );
-        if (finalResolved) {
-          this.onFileUploadedCb?.({
-            path: currentPath,
-            size: latestFile.stat.size,
-            mtime: latestFile.stat.mtime,
-            remoteUrl: finalResolved.remoteUrl,
-          });
-        }
+        this.onFileUploadedCb?.({
+          path: currentPath,
+          size: latestFile.stat.size,
+          mtime: latestFile.stat.mtime,
+          remoteUrl: uploadedRemoteUrl,
+        });
       }
       this.logFn(
         `Uploaded ${currentPath} (${bytes.byteLength} bytes${renamedFrom ? `, renamed from ${renamedFrom}` : ""})`,

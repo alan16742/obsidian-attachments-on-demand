@@ -483,16 +483,14 @@ export class PlaceholderHydrator {
 
         let managedSize = latestFile.stat.size;
         let managedMtime = latestFile.stat.mtime;
-        if (managedSize !== result.bytesWritten) {
-          try {
-            const diskStat = await this.app.vault.adapter.stat(latestFile.path);
-            if (diskStat && diskStat.size === result.bytesWritten) {
-              managedSize = diskStat.size;
-              managedMtime = diskStat.mtime;
-            }
-          } catch {
-            // Fall back to leaving unmanaged if stat cannot confirm written size.
+        try {
+          const diskStat = await this.app.vault.adapter.stat(latestFile.path);
+          if (diskStat && diskStat.size === result.bytesWritten) {
+            managedSize = diskStat.size;
+            managedMtime = diskStat.mtime;
           }
+        } catch {
+          // Fall back to latestFile.stat if adapter.stat is unavailable.
         }
 
         const now = Date.now();

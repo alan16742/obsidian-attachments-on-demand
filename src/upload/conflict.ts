@@ -42,18 +42,22 @@ export function buildTimestampCandidatePath(
 }
 
 /**
- * Returns true if a previous PUT was already in flight before a crash and the
- * remote object now exists with the exact same byte length.
+ * Returns true if a previous PUT was already in flight before a crash, the local
+ * file's size and mtime still match the in-flight upload snapshot, and the remote
+ * object now exists with the exact same byte length.
  */
 export function isCrashRecoveryMatch(
   record: PendingUploadRecord,
-  localSize: number,
+  localStat: { size: number; mtime: number },
   remoteStat: { exists: true; contentLength?: number },
 ): boolean {
   return (
     record.inFlight &&
+    localStat.size > 0 &&
+    record.size === localStat.size &&
+    Math.round(record.mtime) === Math.round(localStat.mtime) &&
     remoteStat.contentLength !== undefined &&
-    remoteStat.contentLength === localSize
+    remoteStat.contentLength === localStat.size
   );
 }
 

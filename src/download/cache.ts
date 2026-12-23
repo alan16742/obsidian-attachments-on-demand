@@ -94,28 +94,6 @@ export interface CacheUsageStats {
   totalBytes: number;
 }
 
-export function getHydratedFilesForRules(
-  vault: Vault,
-  rules: FolderRule[],
-  extensions: string[],
-  secrets?: SecretResolver,
-): TFile[] {
-  const hasValidRule = rules.some(
-    (r) => r.enabled && isRuleConfigured(r, secrets),
-  );
-  if (!hasValidRule) return [];
-
-  const result: TFile[] = [];
-  for (const file of vault.getFiles()) {
-    if (file.stat.size <= 0) continue;
-    if (!isExtensionAllowed(file.path, extensions)) continue;
-    if (resolveRemoteTarget(file.path, rules, secrets)) {
-      result.push(file);
-    }
-  }
-  return result;
-}
-
 export function getCacheUsage(
   vault: Vault,
   rules: FolderRule[],

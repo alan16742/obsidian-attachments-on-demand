@@ -555,6 +555,7 @@ export class AttachmentUploader {
         secrets: this.secrets,
         isCancelled: () => this.destroyed,
         log: this.logFn,
+        retryDelayBaseMs: this.retryDelayBaseMs,
       });
 
       if (!listResult.complete) {
@@ -908,24 +909,56 @@ export class AttachmentUploader {
           }
 
           // Remote name collision: rename local file with millisecond timestamp
-          // (0 extra HEAD RTTs), restore 0-byte placeholder at old path, and upload under new name.
-          const renamed = buildCollisionRenameTarget(
+          // (0 extra remote RTTs), restore 0-byte placeholder at old path, and upload under new name.
+          let renamed = buildCollisionRenameTarget(
             currentPath,
             rule,
             this.now?.(),
           );
+          if (
+            this.queueStore.has(renamed.vaultPath) ||
+            this.activeUploads.has(renamed.vaultPath) ||
+            (await this.app.vault.adapter.exists(renamed.vaultPath))
+          ) {
+            let foundFree = false;
+            const baseNow = this.now?.();
+            for (let attempt = 1; attempt <= 10; attempt++) {
+              const candidate = buildCollisionRenameTarget(
+                currentPath,
+                rule,
+                baseNow !== undefined ? baseNow + attempt : undefined,
+              );
+              if (
+                !this.queueStore.has(candidate.vaultPath) &&
+                !this.activeUploads.has(candidate.vaultPath) &&
+                !(await this.app.vault.adapter.exists(candidate.vaultPath))
+              ) {
+                renamed = candidate;
+                foundFree = true;
+                break;
+              }
+            }
+            if (!foundFree) {
+              throw new Error(
+                `Collision rename target already occupied locally: ${renamed.vaultPath}`,
+              );
+            }
+          }
           const oldPath = currentPath;
           const newPath = renamed.vaultPath;
 
           this.suppressor.begin(oldPath);
           this.suppressor.begin(newPath);
+          let renamedLocally = false;
           try {
             // Migrate queue record BEFORE rename so newPath is immediately protected.
+            // newPath was verified unoccupied in queueStore above.
             this.queueStore.rename(oldPath, newPath, rule.id);
             this.queueStore.patch(newPath, { inFlight: false });
             hooks.onActivePathAdded(newPath);
 
             await this.renameLocalFileWithLinkUpdate(currentFile, newPath);
+            renamedLocally = true;
             this.onFileRenamedCb?.(oldPath, newPath);
 
             // Restore 0-byte placeholder at the old path representing the existing remote object.
@@ -933,11 +966,8 @@ export class AttachmentUploader {
               await this.app.vault.createBinary(oldPath, new ArrayBuffer(0));
             }
           } catch (renameErr) {
-            // Roll back queue path if local rename did not move the file.
-            if (
-              this.app.vault.getAbstractFileByPath(oldPath) &&
-              !this.app.vault.getAbstractFileByPath(newPath)
-            ) {
+            // Roll back queue path if local rename did not complete.
+            if (!renamedLocally && this.queueStore.has(newPath)) {
               this.queueStore.rename(newPath, oldPath, rule.id);
             }
             throw renameErr;

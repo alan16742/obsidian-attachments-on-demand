@@ -1453,4 +1453,102 @@ describe("Protection & persistent LRU integration", () => {
 
     await hydrator.destroy();
   });
+
+  it("avoids overwriting occupied collision-rename targets and rolls back queue cleanly when local rename fails", async () => {
+    const fixedNow = new Date(2026, 11, 22, 18, 0, 0, 100).getTime();
+    const ts0 = formatCollisionTimestamp(fixedNow);
+    const ts1 = formatCollisionTimestamp(fixedNow + 1);
+    const occupiedPath = `_ignore/assets/pic_${ts0}.png`;
+    const bumpedPath = `_ignore/assets/pic_${ts1}.png`;
+
+    const env = createMockEnv({
+      "_ignore/assets/pic.png": makeBytes(200, 1),
+      [occupiedPath]: makeBytes(300, 2),
+    });
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+    // Pre-existing queued record at occupiedPath must never be overwritten!
+    queueStore.upsert({
+      path: occupiedPath,
+      ruleId: webDavRule.id,
+      createdAt: 50,
+      size: 300,
+      mtime: env.tfiles.get(occupiedPath)!.stat.mtime,
+      inFlight: false,
+      attempts: 0,
+      lastError: null,
+      blocked: true,
+    });
+
+    const remoteStat207: RequestUrlResponse = {
+      status: 207,
+      headers: {},
+      text: `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/root/pic.png</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>999</D:getcontentlength></D:prop></D:propstat></D:response></D:multistatus>`,
+      json: null,
+      arrayBuffer: new ArrayBuffer(0),
+    };
+
+    // 1. When renameFile fails, queue rolls back cleanly to oldPath while occupiedPath record stays intact.
+    let failRename = true;
+    const origRenameFile = env.app.fileManager.renameFile.bind(
+      env.app.fileManager,
+    );
+    env.app.fileManager.renameFile = async (file, newPath) => {
+      if (failRename) {
+        throw new Error("EACCES rename failed");
+      }
+      await origRenameFile(file, newPath);
+    };
+
+    const putUrls: string[] = [];
+    const uploader = new AttachmentUploader(
+      env.app,
+      { ...DEFAULT_SETTINGS, rules: [webDavRule], showErrorNotices: false },
+      queueStore,
+      {
+        settleDelayMs: 0,
+        retryDelayBaseMs: 0,
+        now: () => fixedNow,
+        requestFn: async (req) => {
+          if (req.method === "PROPFIND") return remoteStat207;
+          if (req.method === "PUT") {
+            putUrls.push(req.url);
+            return {
+              status: 201,
+              headers: {},
+              text: "",
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
+          }
+          return {
+            status: 500,
+            headers: {},
+            text: "",
+            json: null,
+            arrayBuffer: new ArrayBuffer(0),
+          };
+        },
+      },
+    );
+
+    uploader.onFileCreated(env.tfiles.get("_ignore/assets/pic.png")!);
+    await waitUntil(() => uploader.getStats().active === 0 && uploader.getStats().failed === 1);
+
+    // Rolled back cleanly to original path; occupied target's blocked record untouched.
+    expect(queueStore.has("_ignore/assets/pic.png")).toBe(true);
+    expect(queueStore.has(bumpedPath)).toBe(false);
+    expect(queueStore.get(occupiedPath)?.blocked).toBe(true);
+
+    // 2. Retry once rename succeeds -> picks bumpedPath (ts+1), leaves occupiedPath untouched, uploads bumpedPath.
+    failRename = false;
+    await uploader.retryAllPending({ includeBlocked: false });
+    expect(putUrls).toEqual([`https://dav.example.com/root/pic_${ts1}.png`]);
+    expect(queueStore.has("_ignore/assets/pic.png")).toBe(false);
+    expect(queueStore.get(occupiedPath)?.blocked).toBe(true);
+    expect(env.storage.get(occupiedPath)?.byteLength).toBe(300);
+    expect(env.storage.get(bumpedPath)?.byteLength).toBe(200);
+    expect(env.storage.get("_ignore/assets/pic.png")?.byteLength).toBe(0);
+  });
 });

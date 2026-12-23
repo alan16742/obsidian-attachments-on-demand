@@ -204,6 +204,10 @@ export function extractRelativePathFromHref(
     return null;
   }
 
+  if (resolved.origin !== base.origin) {
+    return null;
+  }
+
   const baseSegs = decodePathnameSegments(base.pathname);
   const itemSegs = decodePathnameSegments(resolved.pathname);
 
@@ -222,6 +226,7 @@ export function extractRelativePathFromHref(
       !seg ||
       seg === "." ||
       seg === ".." ||
+      seg.includes("/") ||
       seg.includes("\\") ||
       seg.includes("\0")
     ) {
@@ -603,21 +608,31 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
         : `${remoteBaseUrl}/`;
 
       ctx.log("PROPFIND Depth: 1", url);
-      const prepared = await this.prepareRequest(
-        rule,
-        {
-          url,
-          method: "PROPFIND",
-          headers: { Depth: "1" },
+      const res = await requestWithRetry({
+        doRequest: ctx.requestFn,
+        buildParam: async () => {
+          const prepared = await this.prepareRequest(
+            rule,
+            {
+              url,
+              method: "PROPFIND",
+              headers: { Depth: "1" },
+            },
+            ctx.secrets,
+          );
+          return {
+            url: prepared.url,
+            method: "PROPFIND",
+            headers: prepared.headers,
+            throw: false,
+          };
         },
-        ctx.secrets,
-      );
-
-      const res = await ctx.requestFn({
-        url: prepared.url,
-        method: "PROPFIND",
-        headers: prepared.headers,
-        throw: false,
+        rule,
+        secrets: ctx.secrets,
+        isCancelled: ctx.isCancelled,
+        log: ctx.log,
+        label: `PROPFIND Depth: 1 ${relDir || "/"}`,
+        retryDelayBaseMs: ctx.retryDelayBaseMs,
       });
 
       if (res.status !== 207 && (res.status < 200 || res.status >= 300)) {
@@ -670,6 +685,9 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
           inFlight++;
           void scanDir(nextDir)
             .catch((err) => {
+              if (err instanceof TransferCancelledError || ctx.isCancelled()) {
+                return;
+              }
               const rawMsg = err instanceof Error ? err.message : String(err);
               errors.push(
                 `PROPFIND ${nextDir || "/"} error: ${redactRuleSecrets(rawMsg, rule, ctx.secrets)}`,

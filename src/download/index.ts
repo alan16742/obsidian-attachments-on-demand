@@ -4,7 +4,6 @@ export {
   dehydrateRuleFolder,
   enforceLocalCacheLimit,
   getCacheUsage,
-  getHydratedFilesForRules,
   type CacheUsageStats,
   type DehydrateRuleOptions,
   type EnforceCacheLimitOptions,

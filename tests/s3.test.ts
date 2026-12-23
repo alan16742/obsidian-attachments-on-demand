@@ -612,6 +612,7 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
     const s2 = await syncPlaceholdersForRule(vault, baseS3Rule, ["jpg", "png"], {
       requestFn: failPage2Fn,
       secrets: baseS3Secrets,
+      retryDelayBaseMs: 0,
       deletePolicy: {
         deletePlaceholder: (file) => vault.delete(file),
         removeLocalFile: async () => {
@@ -946,5 +947,44 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
     });
     expect(budgetCalls).toBe(1);
     expect(exceeded).toBeNull();
+  });
+
+  it("retries transient 503 errors during S3 list()", async () => {
+    let attempts = 0;
+    const res = await s3Provider.list(baseS3Rule, {
+      extensions: ["jpg"],
+      secrets: baseS3Secrets,
+      isCancelled: () => false,
+      log: () => {},
+      retryDelayBaseMs: 0,
+      requestFn: async () => {
+        attempts++;
+        if (attempts === 1) {
+          return {
+            status: 503,
+            headers: {},
+            text: "Transient 503",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        }
+        return {
+          status: 200,
+          headers: {},
+          text: `<?xml version="1.0" encoding="UTF-8"?>
+            <ListBucketResult>
+              <IsTruncated>false</IsTruncated>
+              <Contents><Key>vault/assets/ok.jpg</Key><Size>456</Size></Contents>
+            </ListBucketResult>`,
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(attempts).toBe(2);
+    expect(res.complete).toBe(true);
+    expect(res.entries).toEqual([
+      { relativePath: "ok.jpg", size: 456, etag: undefined },
+    ]);
   });
 });

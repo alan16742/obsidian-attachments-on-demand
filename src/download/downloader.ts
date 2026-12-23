@@ -447,6 +447,21 @@ export async function downloadAndHydrateFile(
               `HTTP ${res.status} on chunk ${job.index} (${job.start}-${job.end})`,
             );
           }
+          const chunkRangeHeader = getHeaderIgnoreCase(
+            res.headers,
+            "content-range",
+          );
+          const chunkRange = parseContentRange(chunkRangeHeader);
+          if (
+            !chunkRange ||
+            chunkRange.start !== job.start ||
+            chunkRange.end !== job.end ||
+            chunkRange.total !== totalSize
+          ) {
+            throw new Error(
+              `Chunk ${job.index} Content-Range mismatch: expected bytes ${job.start}-${job.end}/${totalSize}, got ${chunkRangeHeader ?? "(none)"}`,
+            );
+          }
           const expectedLen = job.end - job.start + 1;
           if (res.arrayBuffer.byteLength !== expectedLen) {
             throw new Error(

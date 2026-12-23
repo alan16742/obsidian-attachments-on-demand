@@ -463,4 +463,63 @@ describe("downloadAndHydrateFile", () => {
     await cleanupTempDir(vault, ruleTmpDir, activeTempPaths);
     expect(dirs.has(ruleTmpDir)).toBe(false);
   });
+
+  it("rejects subsequent 206 chunks with mismatched Content-Range offset or total and keeps placeholder 0 bytes", async () => {
+    const { vault, files, tfiles } = createFakeVault({
+      "_ignore/assets/bad-range.mp4": new Uint8Array(0),
+    });
+    const chunkLen = 256 * 1024;
+    const total = chunkLen * 2;
+    const chunkBuf = new Uint8Array(chunkLen);
+
+    const badRangeServer = async (
+      req: RequestUrlParam,
+    ): Promise<RequestUrlResponse> => {
+      const range = req.headers?.Range ?? "";
+      if (range.startsWith("bytes=0-")) {
+        return {
+          status: 206,
+          headers: {
+            "content-type": "video/mp4",
+            "content-range": `bytes 0-${chunkLen - 1}/${total}`,
+          },
+          arrayBuffer: chunkBuf.slice(0).buffer,
+          json: null,
+          text: "",
+        };
+      }
+      // Same length, but wrong offset (0-based again instead of chunkLen..total-1)!
+      return {
+        status: 206,
+        headers: {
+          "content-type": "video/mp4",
+          "content-range": `bytes 0-${chunkLen - 1}/${total}`,
+        },
+        arrayBuffer: chunkBuf.slice(0).buffer,
+        json: null,
+        text: "",
+      };
+    };
+
+    await expect(
+      downloadAndHydrateFile(
+        tfiles.get("_ignore/assets/bad-range.mp4")!,
+        "https://example.com/dav/assets/bad-range.mp4",
+        testRule,
+        {
+          vault,
+          settings: { ...DEFAULT_SETTINGS, chunkSizeMB: 0.25, chunkConcurrency: 2 },
+          isCancelled: () => false,
+          log: () => {},
+          requestFn: badRangeServer,
+          secrets: testSecrets,
+        },
+      ),
+    ).rejects.toThrow(/Content-Range mismatch/);
+
+    expect(files.get("_ignore/assets/bad-range.mp4")?.byteLength).toBe(0);
+    expect(Array.from(files.keys()).filter((k) => k.endsWith(".part"))).toEqual(
+      [],
+    );
+  });
 });

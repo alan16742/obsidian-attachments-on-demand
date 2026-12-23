@@ -1,6 +1,6 @@
 {
   "name": "attachments-on-demand",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "description": "On-demand hydration for 0-byte placeholder attachment files in Obsidian.",
   "main": "main.js",
   "scripts": {

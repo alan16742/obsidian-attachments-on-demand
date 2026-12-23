@@ -19,6 +19,7 @@ import {
   requestWithRetry,
   sendPutObject,
   setHeaderIgnoreCase,
+  TransferCancelledError,
 } from "./http";
 import type {
   DirectoryListContext,
@@ -646,34 +647,38 @@ export class S3Provider implements RemoteProvider<S3Rule> {
 
       ctx.log(`S3 ListObjectsV2 page ${scannedPages + 1}`, listUrl);
 
-      let prepared: PreparedRequest;
-      try {
-        prepared = await this.prepareRequest(
-          rule,
-          {
-            url: listUrl,
-            method: "GET",
-            headers: {},
-          },
-          ctx.secrets,
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        errors.push(
-          `S3 signing failed: ${redactRuleSecrets(msg, rule, ctx.secrets)}`,
-        );
-        break;
-      }
-
       let res;
       try {
-        res = await ctx.requestFn({
-          url: prepared.url,
-          method: "GET",
-          headers: prepared.headers,
-          throw: false,
+        res = await requestWithRetry({
+          doRequest: ctx.requestFn,
+          buildParam: async () => {
+            const prepared = await this.prepareRequest(
+              rule,
+              {
+                url: listUrl,
+                method: "GET",
+                headers: {},
+              },
+              ctx.secrets,
+            );
+            return {
+              url: prepared.url,
+              method: "GET",
+              headers: prepared.headers,
+              throw: false,
+            };
+          },
+          rule,
+          secrets: ctx.secrets,
+          isCancelled: ctx.isCancelled,
+          log: ctx.log,
+          label: `S3 ListObjectsV2 page ${scannedPages + 1}`,
+          retryDelayBaseMs: ctx.retryDelayBaseMs,
         });
       } catch (err) {
+        if (err instanceof TransferCancelledError || ctx.isCancelled()) {
+          break;
+        }
         const msg = err instanceof Error ? err.message : String(err);
         errors.push(
           `S3 ListObjectsV2 page ${scannedPages + 1} error: ${redactRuleSecrets(msg, rule, ctx.secrets)}`,

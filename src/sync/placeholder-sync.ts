@@ -44,6 +44,7 @@ export interface SyncRuleOptions {
   dirConcurrency?: number;
   maxKeysPerPage?: number;
   maxPages?: number;
+  retryDelayBaseMs?: number;
   provider?: RemoteProvider;
   secrets?: SecretResolver;
   isCancelled?: () => boolean;
@@ -116,6 +117,7 @@ export async function syncPlaceholdersForRule(
       dirConcurrency: options.dirConcurrency,
       maxKeysPerPage: options.maxKeysPerPage,
       maxPages: options.maxPages,
+      retryDelayBaseMs: options.retryDelayBaseMs,
     });
 
     summary.scannedDirs = listResult.scannedDirs;

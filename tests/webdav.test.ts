@@ -104,6 +104,19 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(
       extractRelativePathFromHref("/dav/other/secret.jpg", base),
     ).toBeNull();
+    // Reject encoded path separators/traversal and cross-origin hrefs
+    expect(
+      extractRelativePathFromHref("/dav/assets/%2e%2e%2foutside.jpg", base),
+    ).toBeNull();
+    expect(
+      extractRelativePathFromHref("/dav/assets/sub%2fpic.jpg", base),
+    ).toBeNull();
+    expect(
+      extractRelativePathFromHref(
+        "https://evil.example.com/dav/assets/pics/1.png",
+        base,
+      ),
+    ).toBeNull();
   });
 
   it("recursively creates 0-byte placeholders without overwriting existing hydrated files", async () => {
@@ -513,6 +526,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       {
         requestFn,
         secrets: sampleSecrets,
+        retryDelayBaseMs: 0,
         deletePolicy: {
           deletePlaceholder: (file) => vault.delete(file),
           removeLocalFile: async (file) => {
@@ -663,6 +677,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       {
         requestFn,
         secrets: sampleSecrets,
+        retryDelayBaseMs: 0,
         deletePolicy: {
           deletePlaceholder: (file) => vault.delete(file),
         },
@@ -883,5 +898,42 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(Array.from(dirMap.entries())).toEqual([
       ["pics/direct.jpg", { exists: true, contentLength: 321, etag: '"e1"' }],
     ]);
+  });
+
+  it("retries transient 503 errors during WebDAV list()", async () => {
+    let attempts = 0;
+    const result = await webDavProvider.list(sampleRule, {
+      extensions: ["jpg"],
+      secrets: sampleSecrets,
+      isCancelled: () => false,
+      log: () => {},
+      retryDelayBaseMs: 0,
+      requestFn: async () => {
+        attempts++;
+        if (attempts === 1) {
+          return {
+            status: 503,
+            headers: {},
+            text: "Transient 503",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        }
+        return {
+          status: 207,
+          headers: {},
+          text: `<?xml version="1.0" encoding="UTF-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response><D:href>/dav/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+              <D:response><D:href>/dav/assets/ok.jpg</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>123</D:getcontentlength></D:prop></D:propstat></D:response>
+            </D:multistatus>`,
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(attempts).toBe(2);
+    expect(result.complete).toBe(true);
+    expect(result.entries).toEqual([{ relativePath: "ok.jpg", size: 123 }]);
   });
 });

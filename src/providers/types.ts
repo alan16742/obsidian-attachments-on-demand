@@ -36,6 +36,8 @@ export interface ListContext {
   maxKeysPerPage?: number;
   /** Safety limit on maximum pages fetched in paginated listings. */
   maxPages?: number;
+  /** Base retry delay in ms (default 400). */
+  retryDelayBaseMs?: number;
 }
 
 export interface RemoteListResult {

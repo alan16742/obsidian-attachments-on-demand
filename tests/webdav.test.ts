@@ -612,27 +612,15 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       unmanagedBytes: 7500,
     });
 
-    // Safe default: includeUnmanaged=false only dehydrates managed cache.
+    // Dehydrate with managedEntries only truncates managed cache and always keeps unmanaged/modified/pending files untouched.
     const managedOnly = await dehydrateRuleFolder(vault, sampleRule, ["jpg"], {
       isProtected: (p) => p === pendingFile.path,
       managedEntries,
-      includeUnmanaged: false,
     });
     expect(managedOnly).toEqual({ dehydratedFiles: 1, reclaimedBytes: 4000 });
     expect(managedFile.stat.size).toBe(0);
     expect(modifiedManaged.stat.size).toBe(4500);
     expect(unmanagedFile.stat.size).toBe(3000);
-    expect(pendingFile.stat.size).toBe(2000);
-
-    // Explicit opt-in: includeUnmanaged=true dehydrates remaining unmanaged files while still protecting pending.
-    const withUnmanaged = await dehydrateRuleFolder(vault, sampleRule, ["jpg"], {
-      isProtected: (p) => p === pendingFile.path,
-      managedEntries,
-      includeUnmanaged: true,
-    });
-    expect(withUnmanaged).toEqual({ dehydratedFiles: 2, reclaimedBytes: 7500 });
-    expect(modifiedManaged.stat.size).toBe(0);
-    expect(unmanagedFile.stat.size).toBe(0);
     expect(pendingFile.stat.size).toBe(2000);
   });
 

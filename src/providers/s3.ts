@@ -14,20 +14,25 @@ import {
 } from "../core/secrets";
 import type { S3Rule } from "../core/types";
 import {
+  deleteObjectsIndividually,
   formatProviderError,
   getHeaderIgnoreCase,
   isOkStatus,
   providerRequest,
+  sendDeleteObject,
   sendPutObject,
   setHeaderIgnoreCase,
   TransferCancelledError,
 } from "./http";
+import { computeMd5Base64 } from "./md5";
 import type {
+  DeleteObjectsOptions,
   DirectoryListContext,
   ListContext,
   ObjectTransferContext,
   PreparedRequest,
   PrepareRequestInput,
+  RemoteDeleteBatchResult,
   RemoteEntry,
   RemoteListResult,
   RemoteObjectStat,
@@ -68,6 +73,7 @@ const RESERVED_S3_CUSTOM_HEADERS = new Set([
 
 const CANONICAL_S3_HEADERS: Record<string, string> = {
   authorization: "Authorization",
+  "content-md5": "Content-MD5",
   "x-amz-date": "X-Amz-Date",
   "x-amz-content-sha256": "X-Amz-Content-Sha256",
   "x-amz-security-token": "X-Amz-Security-Token",
@@ -75,6 +81,82 @@ const CANONICAL_S3_HEADERS: Record<string, string> = {
 };
 
 const DEFAULT_MAX_PAGES = 10_000;
+const S3_DELETE_BATCH_LIMIT = 1000;
+
+function escapeXmlText(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+export function buildS3DeleteObjectsXml(keys: string[]): string {
+  const objects = keys
+    .map((key) => `<Object><Key>${escapeXmlText(key)}</Key></Object>`)
+    .join("");
+  return `<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>false</Quiet>${objects}</Delete>`;
+}
+
+export interface ParsedS3DeleteResult {
+  deletedKeys: string[];
+  errors: Array<{ key: string; code: string; message: string }>;
+}
+
+/**
+ * Strictly parses an S3 DeleteObjects `<DeleteResult>` XML response.
+ * Throws on malformed/non-DeleteResult XML or top-level S3 `<Error>` payloads.
+ */
+export function parseDeleteObjectsXml(xmlText: string): ParsedS3DeleteResult {
+  if (!xmlText || !xmlText.trim()) {
+    throw new Error("Empty S3 DeleteObjects XML response");
+  }
+
+  let parsedRoot;
+  try {
+    parsedRoot = parseXmlRoot(xmlText);
+  } catch {
+    throw new Error("Invalid S3 DeleteObjects XML response");
+  }
+
+  if (parsedRoot.rootName === "error") {
+    const code = isXmlRecord(parsedRoot.value)
+      ? asXmlText(parsedRoot.value.code)?.trim() || "Unknown"
+      : "Unknown";
+    throw new Error(`S3 error response: ${code}`);
+  }
+
+  if (parsedRoot.rootName !== "deleteresult") {
+    throw new Error("Invalid S3 DeleteObjects XML response");
+  }
+
+  if (typeof parsedRoot.value === "string") {
+    if (parsedRoot.value.trim() === "") {
+      return { deletedKeys: [], errors: [] };
+    }
+    throw new Error("Invalid S3 DeleteObjects XML response");
+  }
+
+  const root = parsedRoot.value;
+  const deletedKeys: string[] = [];
+  for (const item of asXmlArray(root.deleted)) {
+    if (!isXmlRecord(item)) continue;
+    const key = asXmlText(item.key);
+    if (key) deletedKeys.push(key);
+  }
+
+  const errors: Array<{ key: string; code: string; message: string }> = [];
+  for (const item of asXmlArray(root.error)) {
+    if (!isXmlRecord(item)) continue;
+    const key = asXmlText(item.key) ?? "";
+    const code = asXmlText(item.code)?.trim() || "Error";
+    const message = asXmlText(item.message)?.trim() || code;
+    errors.push({ key, code, message });
+  }
+
+  return { deletedKeys, errors };
+}
 
 export interface S3ObjectEntry {
   key: string;
@@ -284,6 +366,9 @@ export async function signS3Request(
   const rangeHeader = getHeaderIgnoreCase(mergedHeaders, "range");
   if (rangeHeader) headersToSign["range"] = rangeHeader;
 
+  const contentMd5Header = getHeaderIgnoreCase(mergedHeaders, "content-md5");
+  if (contentMd5Header) headersToSign["content-md5"] = contentMd5Header;
+
   for (const [k, v] of Object.entries(mergedHeaders)) {
     const lower = k.toLowerCase();
     if (
@@ -465,6 +550,156 @@ export class S3Provider implements RemoteProvider<S3Rule> {
         ctx.secrets,
       );
     }
+  }
+
+  async deleteObject(
+    rule: S3Rule,
+    relativePath: string,
+    ctx: ObjectTransferContext = {},
+  ): Promise<void> {
+    const url = this.buildObjectUrl(rule, relativePath);
+    if (!url) throw new Error(S3_URL_ERROR);
+    await sendDeleteObject(this, rule, url, relativePath, ctx);
+  }
+
+  /**
+   * Deletes one or more S3 objects. Uses single DELETE for 1 object, and S3 batch
+   * `POST ?delete` (`DeleteObjects`, up to 1000 keys / 1 RTT) for multiple objects,
+   * falling back to concurrent single DELETEs if a gateway returns 405/501.
+   */
+  async deleteObjects(
+    rule: S3Rule,
+    relativePaths: string[],
+    ctx: DeleteObjectsOptions = {},
+  ): Promise<RemoteDeleteBatchResult> {
+    const uniquePaths = Array.from(new Set(relativePaths.filter(Boolean)));
+    if (uniquePaths.length === 0) return { deleted: [], failed: [] };
+    if (uniquePaths.length === 1) {
+      return deleteObjectsIndividually(this, rule, uniquePaths, ctx);
+    }
+
+    const bucketBase = buildS3BucketBaseUrl(rule);
+    if (!bucketBase) {
+      const err = S3_URL_ERROR;
+      return {
+        deleted: [],
+        failed: uniquePaths.map((relativePath) => ({ relativePath, error: err })),
+      };
+    }
+
+    const baseForQuery = rule.pathStyle
+      ? bucketBase
+      : bucketBase.endsWith("/")
+        ? bucketBase
+        : `${bucketBase}/`;
+    const deleteUrl = `${baseForQuery}?delete`;
+
+    const deleted: string[] = [];
+    const failed: Array<{ relativePath: string; error: string }> = [];
+
+    for (let offset = 0; offset < uniquePaths.length; offset += S3_DELETE_BATCH_LIMIT) {
+      if (ctx.isCancelled?.()) break;
+      const chunk = uniquePaths.slice(offset, offset + S3_DELETE_BATCH_LIMIT);
+      const keyToRel = new Map<string, string>();
+      const keys: string[] = [];
+
+      for (const rel of chunk) {
+        const fullKey = buildS3FullKey(rule, rel);
+        if (!fullKey) {
+          failed.push({ relativePath: rel, error: "Invalid S3 object key" });
+          continue;
+        }
+        keyToRel.set(fullKey, rel);
+        keys.push(fullKey);
+      }
+      if (keys.length === 0) continue;
+
+      const xml = buildS3DeleteObjectsXml(keys);
+      const bytes = new TextEncoder().encode(xml);
+      const body = bytes.buffer.slice(
+        bytes.byteOffset,
+        bytes.byteOffset + bytes.byteLength,
+      );
+      const contentMd5 = computeMd5Base64(bytes);
+
+      try {
+        const res = await providerRequest(this, rule, ctx, {
+          url: deleteUrl,
+          method: "POST",
+          headers: { "Content-MD5": contentMd5 },
+          body,
+          contentType: "application/xml",
+          label: `S3 DeleteObjects (${keys.length} keys)`,
+        });
+
+        if (res.status === 405 || res.status === 501) {
+          ctx.log?.(
+            `S3 DeleteObjects returned HTTP ${res.status}; falling back to per-file DELETE`,
+          );
+          const fallback = await deleteObjectsIndividually(
+            this,
+            rule,
+            keys.map((k) => keyToRel.get(k)!),
+            ctx,
+          );
+          deleted.push(...fallback.deleted);
+          failed.push(...fallback.failed);
+          continue;
+        }
+
+        if (!isOkStatus(res.status)) {
+          const msg = formatProviderError(
+            `S3 DeleteObjects failed with HTTP ${res.status}`,
+            rule,
+            ctx.secrets,
+          ).message;
+          for (const key of keys) {
+            failed.push({ relativePath: keyToRel.get(key)!, error: msg });
+          }
+          continue;
+        }
+
+        const parsed = parseDeleteObjectsXml(res.text);
+        const errorByRel = new Map<string, string>();
+        for (const errItem of parsed.errors) {
+          const rel = keyToRel.get(errItem.key);
+          if (rel) {
+            const detail =
+              errItem.message && errItem.message !== errItem.code
+                ? `${errItem.code}: ${errItem.message}`
+                : errItem.code;
+            errorByRel.set(
+              rel,
+              redactRuleSecrets(detail, rule, ctx.secrets),
+            );
+          }
+        }
+
+        for (const key of keys) {
+          const rel = keyToRel.get(key)!;
+          const errMsg = errorByRel.get(rel);
+          if (errMsg) {
+            failed.push({ relativePath: rel, error: errMsg });
+          } else {
+            deleted.push(rel);
+          }
+        }
+      } catch (err) {
+        if (err instanceof TransferCancelledError || ctx.isCancelled?.()) {
+          break;
+        }
+        const msg = formatProviderError(
+          err instanceof Error ? err.message : String(err),
+          rule,
+          ctx.secrets,
+        ).message;
+        for (const key of keys) {
+          failed.push({ relativePath: keyToRel.get(key)!, error: msg });
+        }
+      }
+    }
+
+    return { deleted, failed };
   }
 
   async list(rule: S3Rule, ctx: ListContext): Promise<RemoteListResult> {

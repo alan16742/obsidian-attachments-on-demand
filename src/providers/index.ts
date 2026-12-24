@@ -11,14 +11,19 @@ export {
   TransferCancelledError,
 } from "./http";
 export type {
+  DeleteObjectsOptions,
   ObjectTransferContext,
+  RemoteDeleteBatchResult,
   RemoteObjectStat,
   RemoteProvider,
   RequestUrlFn,
 } from "./types";
+export { computeMd5Base64, computeMd5Bytes } from "./md5";
 export {
+  buildS3DeleteObjectsXml,
   computePayloadSha256Hex,
   EMPTY_PAYLOAD_SHA256,
+  parseDeleteObjectsXml,
   signS3Request,
 } from "./s3";
 

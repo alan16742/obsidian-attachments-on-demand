@@ -12,7 +12,7 @@ import {
   requestWithRetry,
   type RequestUrlFn,
 } from "../providers";
-import { normalizeFolder } from "../core/rules";
+import { normalizeFolder, RULE_TMP_DIR_NAME } from "../core/rules";
 import type { SecretResolver } from "../core/secrets";
 import type {
   AttachmentsOnDemandSettings,
@@ -52,8 +52,6 @@ export class HydrationCancelledError extends Error {
     this.name = "HydrationCancelledError";
   }
 }
-
-export const RULE_TMP_DIR_NAME = ".aod-tmp";
 
 export function getRuleTempDir(ruleLocalFolder: string): string {
   const normalized = normalizeFolder(ruleLocalFolder);

@@ -68,6 +68,24 @@ export interface DirectoryListContext extends ObjectTransferContext {
   maxKeysPerPage?: number;
 }
 
+export interface RemoteDeleteBatchResult {
+  /** Rule-relative paths confirmed deleted (including 404 / already absent). */
+  deleted: string[];
+  /** Per-path failures with redacted error messages. */
+  failed: Array<{ relativePath: string; error: string }>;
+}
+
+export interface DeleteObjectsOptions extends ObjectTransferContext {
+  /**
+   * Optional rule-relative subfolder path (e.g. "2025-trip") when deleting a single
+   * subfolder. Providers such as WebDAV may verify remote contents first and issue a
+   * single collection DELETE when all remote entries belong to `relativePaths`.
+   */
+  folderRelativePath?: string;
+  /** Max concurrent per-file DELETE requests when deleting individually (default: 4). */
+  concurrency?: number;
+}
+
 export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
   /** Deterministically derives the remote object URL for a vault-relative file path under the rule. */
   buildObjectUrl(rule: TRule, relativePath: string): string;
@@ -100,6 +118,20 @@ export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
     body: ArrayBuffer,
     ctx?: ObjectTransferContext,
   ): Promise<void>;
+
+  /** Deletes a single remote object at relativePath (idempotent: 404 is treated as success). */
+  deleteObject(
+    rule: TRule,
+    relativePath: string,
+    ctx?: ObjectTransferContext,
+  ): Promise<void>;
+
+  /** Deletes one or more remote objects under the rule, using provider batch/folder optimizations when safe. */
+  deleteObjects(
+    rule: TRule,
+    relativePaths: string[],
+    ctx?: DeleteObjectsOptions,
+  ): Promise<RemoteDeleteBatchResult>;
 
   /** Prepares URL and auth/signed headers for an HTTP request (async for S3 SigV4). */
   prepareRequest(

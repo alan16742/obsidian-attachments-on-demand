@@ -4,6 +4,8 @@ import type {
   S3Rule,
 } from "./types";
 
+export const RULE_TMP_DIR_NAME = ".aod-tmp";
+
 export function normalizeFolder(folder: string): string {
   return folder
     .trim()

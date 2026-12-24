@@ -1,5 +1,12 @@
 import { around } from "monkey-around";
-import { Notice, Plugin, type TFile, type Vault } from "obsidian";
+import {
+  Notice,
+  Plugin,
+  type Menu,
+  type TAbstractFile,
+  type TFile,
+  type Vault,
+} from "obsidian";
 import { PluginActions, registerPluginCommands } from "./commands";
 import { PlaceholderHydrator } from "./download";
 import {
@@ -18,7 +25,10 @@ import {
   sanitizeSettings,
 } from "./ui/settings";
 import { UploadStatusBar } from "./ui/status-bar";
-import { AttachmentUploader } from "./upload";
+import {
+  AttachmentUploader,
+  resolveRemoteDeleteSelection,
+} from "./upload";
 import { InternalWriteSuppressor } from "./core/write-suppressor";
 
 export default class AttachmentsOnDemandPlugin extends Plugin {
@@ -218,6 +228,16 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         this.hydrator.onFileOpened(file);
       }),
     );
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu, file) => {
+        this.addRemoteDeleteMenuItem(menu, [file]);
+      }),
+    );
+    this.registerEvent(
+      this.app.workspace.on("files-menu", (menu, files) => {
+        this.addRemoteDeleteMenuItem(menu, files);
+      }),
+    );
     if (typeof window !== "undefined") {
       this.registerDomEvent(window, "online", () => {
         if (
@@ -229,6 +249,35 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         }
       });
     }
+  }
+
+  private addRemoteDeleteMenuItem(
+    menu: Menu,
+    items: TAbstractFile[],
+  ): void {
+    const selection = resolveRemoteDeleteSelection(
+      items,
+      this.app.vault,
+      this.settings,
+    );
+    if (!selection) return;
+
+    const title = selection.singleSubfolder
+      ? "AOD: Delete folder attachments (local & remote)"
+      : selection.targets.length > 1
+        ? `AOD: Delete ${selection.targets.length} files (local & remote)`
+        : "AOD: Delete local & remote";
+
+    menu.addItem((item) => {
+      item
+        .setTitle(title)
+        .setIcon("trash-2")
+        .setWarning(true)
+        .setSection("danger")
+        .onClick(() => {
+          void this.actions.deleteLocalAndRemote(selection);
+        });
+    });
   }
 
   private scheduleStartupTasks(): void {

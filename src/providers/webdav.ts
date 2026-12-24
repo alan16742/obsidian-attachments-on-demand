@@ -9,19 +9,23 @@ import { redactRuleSecrets, type SecretResolver } from "../core/secrets";
 import type { WebDavRule } from "../core/types";
 import {
   buildRuleAuthHeaders,
+  deleteObjectsIndividually,
   formatProviderError,
   isOkStatus,
   providerRequest,
+  sendDeleteObject,
   sendPutObject,
   setHeaderIgnoreCase,
   TransferCancelledError,
 } from "./http";
 import type {
+  DeleteObjectsOptions,
   DirectoryListContext,
   ListContext,
   ObjectTransferContext,
   PreparedRequest,
   PrepareRequestInput,
+  RemoteDeleteBatchResult,
   RemoteEntry,
   RemoteListResult,
   RemoteObjectStat,
@@ -430,6 +434,192 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     if (parentDirs.length > 0) {
       this.markDirsVerified(verifiedDirs, rule.id, parentDirs);
     }
+  }
+
+  private clearVerifiedDirsUnder(
+    verifiedDirs: Set<string> | undefined,
+    ruleId: string,
+    cleanDir: string,
+  ): void {
+    if (!verifiedDirs) return;
+    const exact = `${ruleId}:${cleanDir}`;
+    const nestedPrefix = `${exact}/`;
+    for (const key of Array.from(verifiedDirs)) {
+      if (key === exact || key.startsWith(nestedPrefix)) {
+        verifiedDirs.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Recursively checks a remote WebDAV subdirectory via PROPFIND Depth: 1 to confirm
+   * that every remote file inside it belongs to `targetSet` (no extra or un-synced files).
+   */
+  private async verifySubtreeMatchesTargets(
+    rule: WebDavRule,
+    remoteBaseUrl: string,
+    cleanDir: string,
+    targetSet: ReadonlySet<string>,
+    ctx: ObjectTransferContext,
+  ): Promise<"already_absent" | "verified_match" | "mismatch"> {
+    const queue: string[] = [cleanDir];
+    const visited = new Set<string>([cleanDir]);
+    const dirPrefix = `${cleanDir}/`;
+
+    while (queue.length > 0) {
+      if (ctx.isCancelled?.()) return "mismatch";
+      const currentDir = queue.shift()!;
+      const dirUrl = this.buildCollectionUrl(rule, currentDir);
+
+      const res = await providerRequest(this, rule, ctx, {
+        url: dirUrl,
+        method: "PROPFIND",
+        headers: { Depth: "1" },
+        label: `PROPFIND Depth: 1 (verify delete) ${currentDir}`,
+      });
+
+      if (res.status === 404) {
+        if (currentDir === cleanDir) return "already_absent";
+        continue;
+      }
+      if (!isOkStatus(res.status)) return "mismatch";
+
+      let entries: PropfindEntry[];
+      try {
+        entries = parsePropfindXml(res.text);
+      } catch {
+        return "mismatch";
+      }
+
+      for (const entry of entries) {
+        const rel = extractRelativePathFromHref(entry.href, remoteBaseUrl);
+        if (rel === null) return "mismatch";
+        if (rel === currentDir) continue;
+        if (!rel.startsWith(dirPrefix)) return "mismatch";
+
+        if (entry.isCollection) {
+          if (!visited.has(rel)) {
+            visited.add(rel);
+            queue.push(rel);
+          }
+        } else if (!targetSet.has(rel)) {
+          ctx.log?.(
+            `WebDAV fast folder delete skipped for "${cleanDir}": remote contains extra file "${rel}"`,
+          );
+          return "mismatch";
+        }
+      }
+    }
+
+    return "verified_match";
+  }
+
+  async deleteObject(
+    rule: WebDavRule,
+    relativePath: string,
+    ctx: ObjectTransferContext = {},
+  ): Promise<void> {
+    const url = this.buildObjectUrl(rule, relativePath);
+    if (!url) throw new Error(WEBDAV_URL_ERROR);
+    await sendDeleteObject(this, rule, url, relativePath, ctx);
+  }
+
+  /**
+   * Deletes one or more WebDAV objects. When deleting a single subfolder with >=2 files,
+   * verifies via PROPFIND that the remote subtree contains no extra files and issues a
+   * single collection DELETE (2 RTTs for a flat folder); otherwise falls back safely to
+   * concurrent per-file DELETEs.
+   */
+  async deleteObjects(
+    rule: WebDavRule,
+    relativePaths: string[],
+    ctx: DeleteObjectsOptions = {},
+  ): Promise<RemoteDeleteBatchResult> {
+    const uniquePaths = Array.from(new Set(relativePaths.filter(Boolean)));
+    if (uniquePaths.length === 0) return { deleted: [], failed: [] };
+    if (uniquePaths.length === 1) {
+      return deleteObjectsIndividually(this, rule, uniquePaths, ctx);
+    }
+
+    const remoteBaseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
+    if (!remoteBaseUrl) {
+      return {
+        deleted: [],
+        failed: uniquePaths.map((relativePath) => ({
+          relativePath,
+          error: WEBDAV_URL_ERROR,
+        })),
+      };
+    }
+
+    const cleanDir = ctx.folderRelativePath?.replace(/^\/+|\/+$/g, "") ?? "";
+    if (cleanDir) {
+      const targetSet = new Set(uniquePaths);
+      const verifiedDirs = this.getVerifiedDirSet(ctx.cacheScope);
+      let verification: "already_absent" | "verified_match" | "mismatch" =
+        "mismatch";
+      try {
+        verification = await this.verifySubtreeMatchesTargets(
+          rule,
+          remoteBaseUrl,
+          cleanDir,
+          targetSet,
+          ctx,
+        );
+      } catch (err) {
+        if (err instanceof TransferCancelledError || ctx.isCancelled?.()) {
+          return { deleted: [], failed: [] };
+        }
+        verification = "mismatch";
+      }
+
+      if (verification === "already_absent") {
+        this.clearVerifiedDirsUnder(verifiedDirs, rule.id, cleanDir);
+        return { deleted: uniquePaths, failed: [] };
+      }
+
+      if (verification === "verified_match") {
+        const dirUrl = this.buildCollectionUrl(rule, cleanDir);
+        ctx.log?.(`WebDAV fast collection DELETE ${cleanDir}/ (${uniquePaths.length} files)`);
+        try {
+          const res = await providerRequest(this, rule, ctx, {
+            url: dirUrl,
+            method: "DELETE",
+            label: `DELETE ${cleanDir}/`,
+          });
+          if (isOkStatus(res.status) || res.status === 404) {
+            this.clearVerifiedDirsUnder(verifiedDirs, rule.id, cleanDir);
+            return { deleted: uniquePaths, failed: [] };
+          }
+          if (res.status === 401 || res.status === 403) {
+            const msg = formatProviderError(
+              `HTTP ${res.status} while deleting ${cleanDir}/`,
+              rule,
+              ctx.secrets,
+            ).message;
+            return {
+              deleted: [],
+              failed: uniquePaths.map((relativePath) => ({
+                relativePath,
+                error: msg,
+              })),
+            };
+          }
+          ctx.log?.(
+            `WebDAV collection DELETE ${cleanDir}/ returned HTTP ${res.status}; falling back to per-file DELETE`,
+          );
+        } catch (err) {
+          if (err instanceof TransferCancelledError || ctx.isCancelled?.()) {
+            return { deleted: [], failed: [] };
+          }
+          ctx.log?.(
+            `WebDAV collection DELETE ${cleanDir}/ failed; falling back to per-file DELETE`,
+          );
+        }
+      }
+    }
+
+    return deleteObjectsIndividually(this, rule, uniquePaths, ctx);
   }
 
   async list(rule: WebDavRule, ctx: ListContext): Promise<RemoteListResult> {

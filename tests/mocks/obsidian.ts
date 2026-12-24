@@ -1,9 +1,28 @@
-import type { TFolder, Vault } from "obsidian";
+import type { TAbstractFile, Vault } from "obsidian";
 
 export const Platform = {
   isDesktop: false,
   isMobile: true,
 };
+
+export class TFolder {
+  path: string;
+  name: string;
+  vault: Vault;
+  parent: TFolder | null = null;
+  children: TAbstractFile[] = [];
+
+  constructor(path: string, children: TAbstractFile[] = []) {
+    this.path = path;
+    this.name = path.split("/").pop() ?? path;
+    this.vault = {} as Vault;
+    this.children = children;
+  }
+
+  isRoot(): boolean {
+    return this.path === "" || this.path === "/";
+  }
+}
 
 export class TFile {
   path: string;

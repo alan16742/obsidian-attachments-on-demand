@@ -19,10 +19,8 @@ export interface DehydrateRuleOptions {
   suppressor?: InternalWriteSuppressor;
   /** Optional callback invoked after each file is dehydrated (e.g. to prune LRU store). */
   onDehydrated?: (path: string) => void;
-  /** Optional managed-cache registry used to distinguish synced cache from unmanaged local files. */
+  /** Optional managed-cache registry; when supplied, unmanaged local files are always skipped. */
   managedEntries?: ReadonlyMap<string, LruManagedEntry>;
-  /** When `managedEntries` is supplied, set `false` to skip unmanaged local files (default: true). */
-  includeUnmanaged?: boolean;
   log?: (msg: string, ...args: unknown[]) => void;
 }
 
@@ -170,11 +168,12 @@ export async function dehydrateRuleFolder(
 ): Promise<DehydrateSummary> {
   let dehydratedFiles = 0;
   let reclaimedBytes = 0;
-  const skipUnmanaged =
-    Boolean(options.managedEntries) && options.includeUnmanaged === false;
 
   for (const { file, prefix } of iterDehydrateCandidates(vault.getFiles(), rule, extensions, options)) {
-    if (skipUnmanaged && !isFileManagedForRule(file, rule, prefix, options.managedEntries)) {
+    if (
+      options.managedEntries &&
+      !isFileManagedForRule(file, rule, prefix, options.managedEntries)
+    ) {
       continue;
     }
     const freed = await dehydrateOne(vault, file, options);

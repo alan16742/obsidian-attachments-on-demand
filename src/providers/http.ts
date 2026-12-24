@@ -3,6 +3,7 @@ import {
   type RequestUrlParam,
   type RequestUrlResponse,
 } from "obsidian";
+import { ConcurrencyLimiter } from "../core/concurrency-limiter";
 import {
   EMPTY_SECRET_RESOLVER,
   redactRuleSecrets,
@@ -11,7 +12,9 @@ import {
 } from "../core/secrets";
 import type { FolderRule, WebDavRule } from "../core/types";
 import type {
+  DeleteObjectsOptions,
   ObjectTransferContext,
+  RemoteDeleteBatchResult,
   RemoteProvider,
   RequestUrlFn,
 } from "./types";
@@ -258,4 +261,63 @@ export async function sendPutObject<TRule extends FolderRule>(
     contentType: "application/octet-stream",
     label: `PUT ${relativePath}`,
   });
+}
+
+export async function sendDeleteObject<TRule extends FolderRule>(
+  provider: RemoteProvider<TRule>,
+  rule: TRule,
+  url: string,
+  relativePath: string,
+  ctx: ObjectTransferContext = {},
+): Promise<void> {
+  const res = await providerRequest(provider, rule, ctx, {
+    url,
+    method: "DELETE",
+    label: `DELETE ${relativePath}`,
+  });
+  if (!isOkStatus(res.status) && res.status !== 404) {
+    throw formatProviderError(
+      `HTTP ${res.status} while deleting ${relativePath}`,
+      rule,
+      ctx.secrets,
+    );
+  }
+}
+
+export async function deleteObjectsIndividually<TRule extends FolderRule>(
+  provider: RemoteProvider<TRule>,
+  rule: TRule,
+  relativePaths: string[],
+  ctx: DeleteObjectsOptions = {},
+): Promise<RemoteDeleteBatchResult> {
+  const concurrency = Math.max(1, Math.floor(ctx.concurrency ?? 4));
+  const limiter = new ConcurrencyLimiter(() => concurrency);
+  const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
+  const deleted: string[] = [];
+  const failed: Array<{ relativePath: string; error: string }> = [];
+
+  await Promise.all(
+    relativePaths.map(async (relativePath) => {
+      if (ctx.isCancelled?.()) return;
+      await limiter.acquire();
+      try {
+        if (ctx.isCancelled?.()) return;
+        await provider.deleteObject(rule, relativePath, ctx);
+        deleted.push(relativePath);
+      } catch (err) {
+        if (err instanceof TransferCancelledError || ctx.isCancelled?.()) {
+          return;
+        }
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        failed.push({
+          relativePath,
+          error: redactRuleSecrets(rawMsg, rule, secrets),
+        });
+      } finally {
+        limiter.release();
+      }
+    }),
+  );
+
+  return { deleted, failed };
 }

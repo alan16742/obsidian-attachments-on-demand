@@ -21,13 +21,14 @@ Configure one or more **Folder Mapping Rules** linking a vault folder (e.g. `_ig
   - Active hydrations and pending uploads are always skipped during cleanup.
 - **Allow uploads**: Disabled globally by default. When enabled, newly added, moved, or renamed non-empty attachments in enabled rule folders upload automatically and stay cached locally after upload; manual **Upload local files missing on remote** and pending retries also run. When disabled, all uploads stop and any already-queued uploads pause while remaining protected from cleanup, dehydration, and cache eviction (re-enabling resumes them).
   - On remote name collisions, the default mode renames the local file with a millisecond timestamp (`name_YYYYMMDDHHmmssSSS.ext`), updates note links automatically, restores a 0-byte placeholder at the original path for the existing remote file, and uploads the renamed file. Enable **Overwrite existing remote files** to overwrite instead (this also re-uploads in-place edits to existing files).
+- **Explicit remote delete (context menu)**: When **Allow uploads** is enabled, right-clicking an attachment, multi-selected attachments, or a subfolder inside an enabled rule offers **Delete local & remote** (up to 100 files at a time, with confirmation and backlink warning). Remote objects are deleted first (using S3 batch `DeleteObjects` or WebDAV verified folder `DELETE` when safe), and local copies are only removed after remote deletion succeeds (0-byte placeholders via `vault.delete`, non-empty files via Trash).
 - **Space reclamation**:
   - **Max local cache size (MiB)** automatically truncates least-recently-used **managed** cache files (files downloaded or uploaded by the plugin whose local copy has not been modified) back to 0-byte placeholders; unmanaged local-only files are never automatically evicted.
-  - Manual **Dehydrate** / **Dehydrate all folders** opens a confirmation dialog showing managed cached files and any unmanaged local files; by default it only truncates managed cached files, with an explicit opt-in checkbox (warning that in-place truncation bypasses Trash) to also dehydrate unmanaged files.
+  - Manual **Dehydrate** / **Dehydrate all folders** opens a confirmation dialog showing the managed cached files to reclaim; unmanaged local files are always kept untouched.
 
 ## Boundaries
 
-- **No remote delete or rename**: Uploads only add objects (or overwrite if explicitly enabled). Deleting or renaming an already-uploaded local file does not modify remote storage.
+- **No automatic remote delete or rename**: Normal local deletions and renames never modify remote storage. Remote objects are only deleted when you explicitly choose **Delete local & remote** from the file/folder context menu (requires **Allow uploads**; S3 credentials need `s3:DeleteObject`).
 - **Exclude rule folders from sync**: Add all rule folders to your sync tool's ignore list (Obsidian Sync, Git, iCloud, etc.) so downloaded or newly created attachments are not synced twice.
 - **Standalone**: Works independently of any sync plugin.
 

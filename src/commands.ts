@@ -15,10 +15,13 @@ import type {
   SyncRuleSummary,
 } from "./core/types";
 import {
-  promptConfirmClearUploads,
-  promptConfirmDehydrate,
-} from "./ui/confirm-modal";
-import type { AttachmentUploader } from "./upload";
+  countReferencingNotes,
+  executeRemoteDelete,
+  MAX_REMOTE_DELETE_FILES,
+  type AttachmentUploader,
+  type RemoteDeleteSelection,
+} from "./upload";
+import { confirmDialog } from "./ui/confirm-modal";
 import type { InternalWriteSuppressor } from "./core/write-suppressor";
 
 export interface PluginActionsContext {
@@ -188,7 +191,6 @@ export class PluginActions {
         suppressor: InternalWriteSuppressor;
         onDehydrated: (path: string) => void;
         managedEntries: ReturnType<PlaceholderHydrator["getManagedEntries"]>;
-        includeUnmanaged: boolean;
         log: (m: string, ...a: unknown[]) => void;
       },
     ) => Promise<DehydrateSummary>,
@@ -204,19 +206,28 @@ export class PluginActions {
       settings.extensions,
       { allRules: settings.rules, isProtected, managedEntries },
     );
-    if (preview.managedFiles === 0 && preview.unmanagedFiles === 0) {
-      new Notice(`${noticePrefix}: no hydrated files to dehydrate.`);
+    if (preview.managedFiles === 0) {
+      new Notice(
+        preview.unmanagedFiles > 0
+          ? `${noticePrefix}: no managed cached files to dehydrate (${preview.unmanagedFiles} unmanaged local ${plural(preview.unmanagedFiles, "file")} kept untouched).`
+          : `${noticePrefix}: no hydrated files to dehydrate.`,
+      );
       return { dehydratedFiles: 0, reclaimedBytes: 0 };
     }
 
-    const choice = await promptConfirmDehydrate(app, {
-      label: confirmLabel,
-      managedFiles: preview.managedFiles,
-      managedBytesText: formatBytes(preview.managedBytes),
-      unmanagedFiles: preview.unmanagedFiles,
-      unmanagedBytesText: formatBytes(preview.unmanagedBytes),
+    const confirmed = await confirmDialog(app, {
+      title: `Dehydrate ${confirmLabel}`,
+      message: `${preview.managedFiles} managed cached ${plural(preview.managedFiles, "file")} (${formatBytes(preview.managedBytes)}) will be truncated to 0-byte placeholders and can be re-downloaded on demand.`,
+      notice:
+        preview.unmanagedFiles > 0
+          ? {
+              text: `${preview.unmanagedFiles} unmanaged local ${plural(preview.unmanagedFiles, "file")} (${formatBytes(preview.unmanagedBytes)}) will be kept untouched.`,
+            }
+          : undefined,
+      confirmText: "Dehydrate",
+      confirmClass: "mod-cta",
     });
-    if (!choice.confirmed || isUnloading()) {
+    if (!confirmed || isUnloading()) {
       return { dehydratedFiles: 0, reclaimedBytes: 0 };
     }
 
@@ -225,7 +236,6 @@ export class PluginActions {
       suppressor,
       onDehydrated: (path) => hydrator.onFileDehydrated(path),
       managedEntries,
-      includeUnmanaged: choice.includeUnmanaged,
       log: (m, ...a) => hydrator.log(m, ...a),
     });
     new Notice(
@@ -334,12 +344,137 @@ export class PluginActions {
       new Notice("Attachments On-Demand: pending upload queue is already empty.");
       return;
     }
-    const confirmed = await promptConfirmClearUploads(app, count);
+    const confirmed = await confirmDialog(app, {
+      title: "Clear pending upload queue",
+      message: `Clear ${count} pending upload ${plural(count, "record")}? Local files will NOT be deleted; they will simply stop being queued for upload or retry.`,
+      confirmText: "Clear queue",
+      confirmClass: "mod-warning",
+    });
     if (!confirmed || isUnloading()) return;
     const cleared = uploader.clearPendingQueue();
     new Notice(
       `Attachments On-Demand: cleared ${cleared} pending upload ${plural(cleared, "record")}.`,
     );
+  }
+
+  async deleteLocalAndRemote(selection: RemoteDeleteSelection): Promise<void> {
+    const { app, hydrator, secrets, isUnloading } = this.ctx;
+    const settings = this.ctx.getSettings();
+    if (!settings.allowUpload) {
+      new Notice(
+        'Attachments On-Demand: remote deletion requires "Allow uploads" to be enabled in settings.',
+      );
+      return;
+    }
+
+    const { targets, singleSubfolder } = selection;
+    if (targets.length === 0) return;
+
+    if (targets.length > MAX_REMOTE_DELETE_FILES) {
+      new Notice(
+        `Attachments On-Demand: cannot delete more than ${MAX_REMOTE_DELETE_FILES} files at once (found ${targets.length}). Delete smaller subfolders or use your remote storage client.`,
+      );
+      return;
+    }
+
+    const protectedCount = targets.filter((t) =>
+      this.isPathProtected(t.file.path),
+    ).length;
+    if (protectedCount > 0) {
+      new Notice(
+        `Attachments On-Demand: ${protectedCount} selected ${plural(protectedCount, "file")} currently uploading or downloading. Wait for transfers to finish and try again.`,
+      );
+      return;
+    }
+
+    const refNotes = countReferencingNotes(
+      app,
+      new Set(targets.map((t) => t.file.path)),
+    );
+    const dangerText =
+      refNotes > 0
+        ? `Remote deletion is permanent and cannot be undone. Warning: ${refNotes} ${plural(refNotes, "note")} currently ${refNotes === 1 ? "links" : "link"} to ${targets.length === 1 ? "this file" : "these files"}.`
+        : "Remote deletion is permanent and cannot be undone.";
+
+    let title: string;
+    let message: string;
+    if (singleSubfolder) {
+      title = `Delete folder "${singleSubfolder.folder.name}" (local & remote)`;
+      message = `Delete ${targets.length} attachment ${plural(targets.length, "file")} inside "${singleSubfolder.folder.name}" from remote storage and local vault? Non-empty local files will be moved to Trash per your Obsidian setting (non-attachment files are kept untouched).`;
+    } else if (targets.length === 1) {
+      const targetFile = targets[0].file;
+      title = "Delete local & remote";
+      message =
+        targetFile.stat.size > 0
+          ? `Delete "${targetFile.name}" from remote storage and move the local copy to Trash?`
+          : `Delete "${targetFile.name}" from remote storage and remove its local 0-byte placeholder?`;
+    } else {
+      title = "Delete local & remote";
+      message = `Delete ${targets.length} selected attachment ${plural(targets.length, "file")} from remote storage and local vault? Non-empty local files will be moved to Trash per your Obsidian setting.`;
+    }
+
+    const confirmed = await confirmDialog(app, {
+      title,
+      message,
+      notice: { text: dangerText, danger: true },
+      confirmText: "Delete",
+      confirmClass: "mod-warning",
+    });
+    if (!confirmed || isUnloading()) return;
+
+    let progressNotice: Notice | null = null;
+    if (targets.length > 1) {
+      progressNotice = new Notice(
+        `Attachments On-Demand: deleting ${targets.length} ${plural(targets.length, "file")} from remote and local...`,
+        0,
+      );
+    }
+
+    let summary;
+    try {
+      summary = await executeRemoteDelete(selection, {
+        app,
+        settings,
+        secrets,
+        isCancelled: isUnloading,
+        log: (m, ...a) => hydrator.log(m, ...a),
+      });
+    } finally {
+      if (progressNotice) {
+        try {
+          progressNotice.hide();
+        } catch {
+          // Ignore in tests.
+        }
+      }
+    }
+
+    const failedTotal =
+      summary.remoteFailed.length + summary.localFailed.length;
+    if (failedTotal === 0) {
+      new Notice(
+        `Attachments On-Demand: deleted ${summary.deleted} ${plural(summary.deleted, "file")} from local and remote.`,
+      );
+    } else {
+      const details: string[] = [];
+      if (summary.remoteFailed.length > 0) {
+        details.push(
+          `${summary.remoteFailed.length} remote ${plural(summary.remoteFailed.length, "failure")} (kept locally)`,
+        );
+      }
+      if (summary.localFailed.length > 0) {
+        details.push(
+          `${summary.localFailed.length} local ${plural(summary.localFailed.length, "failure")}`,
+        );
+      }
+      new Notice(
+        `Attachments On-Demand: deleted ${summary.deleted} ${plural(summary.deleted, "file")}, ${details.join(", ")}.`,
+      );
+      console.warn("[AttachmentsOnDemand] Remote delete errors:", {
+        remoteFailed: summary.remoteFailed,
+        localFailed: summary.localFailed,
+      });
+    }
   }
 }
 

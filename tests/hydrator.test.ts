@@ -819,10 +819,9 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     expect(trim.dehydratedFiles).toBe(0);
     expect(removedRemotely.stat.size).toBe(size700K);
 
-    // Default dehydrate (includeUnmanaged: false) dehydrates still-remote.jpg but keeps removed-remotely.jpg intact!
+    // Manual dehydrate with managedEntries dehydrates still-remote.jpg but keeps removed-remotely.jpg intact!
     const deh = await dehydrateRuleFolder(app.vault, sampleRule, ["jpg", "png"], {
       managedEntries: hydrator.getManagedEntries(),
-      includeUnmanaged: false,
       onDehydrated: (p) => hydrator.onFileDehydrated(p),
     });
     expect(deh.dehydratedFiles).toBe(1);

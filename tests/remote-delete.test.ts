@@ -1,0 +1,544 @@
+import { createHash } from "crypto";
+import { describe, expect, it } from "vitest";
+import type { App, RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
+import { TFile, TFolder } from "./mocks/obsidian";
+import { createMapSecretResolver } from "../src/core/secrets";
+import type {
+  AttachmentsOnDemandSettings,
+  S3Rule,
+  WebDavRule,
+} from "../src/core/types";
+import {
+  buildS3DeleteObjectsXml,
+  computeMd5Base64,
+  getProviderForRule,
+  parseDeleteObjectsXml,
+} from "../src/providers";
+import {
+  countReferencingNotes,
+  executeRemoteDelete,
+  findStrictSubfolderRule,
+  MAX_REMOTE_DELETE_FILES,
+  resolveRemoteDeleteSelection,
+} from "../src/upload";
+import { DEFAULT_SETTINGS } from "../src/ui/settings";
+
+const sampleSecrets = createMapSecretResolver({
+  "s3-secret": "SECRET_ACCESS_KEY_VALUE",
+  "dav-pass": "DAV_PASSWORD_VALUE",
+});
+
+const webDavRule: WebDavRule = {
+  id: "dav-1",
+  provider: "webdav",
+  localFolder: "_ignore/assets",
+  remoteBaseUrl: "https://example.com/dav/assets",
+  enabled: true,
+  useBasicAuth: true,
+  username: "alice",
+  passwordSecretId: "dav-pass",
+  customHeaders: {},
+};
+
+const s3Rule: S3Rule = {
+  id: "s3-1",
+  provider: "s3",
+  localFolder: "_ignore/s3",
+  enabled: true,
+  endpoint: "https://s3.example.com",
+  region: "us-east-1",
+  bucket: "media",
+  prefix: "vault/assets",
+  accessKeyId: "AKIA_TEST",
+  secretAccessKeySecretId: "s3-secret",
+  pathStyle: true,
+  customHeaders: {},
+};
+
+function makeSettings(
+  overrides: Partial<AttachmentsOnDemandSettings> = {},
+): AttachmentsOnDemandSettings {
+  return {
+    ...DEFAULT_SETTINGS,
+    allowUpload: true,
+    rules: [webDavRule, s3Rule],
+    extensions: ["png", "jpg", "mp4"],
+    ...overrides,
+  };
+}
+
+describe("MD5 RFC 1321 helper", () => {
+  it("matches Node crypto MD5 base64 across standard vectors and UTF-8 XML payloads", () => {
+    const samples = [
+      "",
+      "a",
+      "abc",
+      "message digest",
+      "abcdefghijklmnopqrstuvwxyz",
+      buildS3DeleteObjectsXml([
+        "vault/assets/a & b.png",
+        "vault/assets/中文 (1).jpg",
+      ]),
+    ];
+    for (const text of samples) {
+      const bytes = new TextEncoder().encode(text);
+      const expected = createHash("md5").update(bytes).digest("base64");
+      expect(computeMd5Base64(bytes)).toBe(expected);
+    }
+  });
+});
+
+describe("S3 DeleteObjects batch deletion", () => {
+  it("builds escaped DeleteObjects XML and parses DeleteResult with partial errors", () => {
+    const xml = buildS3DeleteObjectsXml([
+      `vault/assets/a&b<"c">'d'.png`,
+      "vault/assets/ok.jpg",
+    ]);
+    expect(xml).toContain(
+      "<Key>vault/assets/a&amp;b&lt;&quot;c&quot;&gt;&apos;d&apos;.png</Key>",
+    );
+
+    const parsed = parseDeleteObjectsXml(`<?xml version="1.0" encoding="UTF-8"?>
+      <DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+        <Deleted><Key>vault/assets/ok.jpg</Key></Deleted>
+        <Error>
+          <Key>vault/assets/locked.png</Key>
+          <Code>AccessDenied</Code>
+          <Message>Object Lock enabled</Message>
+        </Error>
+      </DeleteResult>`);
+    expect(parsed.deletedKeys).toEqual(["vault/assets/ok.jpg"]);
+    expect(parsed.errors).toEqual([
+      {
+        key: "vault/assets/locked.png",
+        code: "AccessDenied",
+        message: "Object Lock enabled",
+      },
+    ]);
+  });
+
+  it("uses 1-RTT POST ?delete with Content-MD5 for multiple files and handles partial errors", async () => {
+    const provider = getProviderForRule(s3Rule);
+    const requests: RequestUrlParam[] = [];
+
+    const res = await provider.deleteObjects(
+      s3Rule,
+      ["trip/a.png", "trip/b.jpg", "trip/locked.png"],
+      {
+        secrets: sampleSecrets,
+        retryDelayBaseMs: 0,
+        requestFn: async (req) => {
+          requests.push(req);
+          const bodyBytes = new Uint8Array(req.body as ArrayBuffer);
+          const expectedMd5 = createHash("md5")
+            .update(bodyBytes)
+            .digest("base64");
+          expect(req.headers?.["Content-MD5"]).toBe(expectedMd5);
+          expect(req.headers?.Authorization).toContain("content-md5");
+          return {
+            status: 200,
+            headers: {},
+            text: `<DeleteResult>
+              <Deleted><Key>vault/assets/trip/a.png</Key></Deleted>
+              <Deleted><Key>vault/assets/trip/b.jpg</Key></Deleted>
+              <Error>
+                <Key>vault/assets/trip/locked.png</Key>
+                <Code>AccessDenied</Code>
+                <Message>Denied</Message>
+              </Error>
+            </DeleteResult>`,
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        },
+      },
+    );
+
+    expect(requests).toHaveLength(1);
+    expect(requests[0].method).toBe("POST");
+    expect(requests[0].url).toBe("https://s3.example.com/media?delete");
+    expect(res.deleted).toEqual(["trip/a.png", "trip/b.jpg"]);
+    expect(res.failed).toEqual([
+      { relativePath: "trip/locked.png", error: "AccessDenied: Denied" },
+    ]);
+  });
+
+  it("uses single DELETE for 1 file and falls back to per-file DELETE on 405/501 (but not 403)", async () => {
+    const provider = getProviderForRule(s3Rule);
+    const methods: string[] = [];
+
+    const single = await provider.deleteObjects(s3Rule, ["only.png"], {
+      secrets: sampleSecrets,
+      retryDelayBaseMs: 0,
+      requestFn: async (req) => {
+        methods.push(req.method ?? "");
+        return {
+          status: 204,
+          headers: {},
+          text: "",
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(methods).toEqual(["DELETE"]);
+    expect(single).toEqual({ deleted: ["only.png"], failed: [] });
+
+    // 405 fallback -> per-file DELETE
+    const fallbackMethods: string[] = [];
+    const fallback = await provider.deleteObjects(s3Rule, ["a.png", "b.png"], {
+      secrets: sampleSecrets,
+      retryDelayBaseMs: 0,
+      requestFn: async (req) => {
+        fallbackMethods.push(req.method ?? "");
+        if (req.method === "POST") {
+          return {
+            status: 405,
+            headers: {},
+            text: "Method Not Allowed",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        }
+        return {
+          status: 204,
+          headers: {},
+          text: "",
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(fallbackMethods).toEqual(["POST", "DELETE", "DELETE"]);
+    expect(fallback.deleted.sort()).toEqual(["a.png", "b.png"]);
+    expect(fallback.failed).toEqual([]);
+
+    // 403 fails immediately without falling back to per-file DELETEs
+    const authMethods: string[] = [];
+    const denied = await provider.deleteObjects(s3Rule, ["a.png", "b.png"], {
+      secrets: sampleSecrets,
+      retryDelayBaseMs: 0,
+      requestFn: async (req) => {
+        authMethods.push(req.method ?? "");
+        return {
+          status: 403,
+          headers: {},
+          text: "AccessDenied",
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(authMethods).toEqual(["POST"]);
+    expect(denied.deleted).toEqual([]);
+    expect(denied.failed).toHaveLength(2);
+  });
+});
+
+describe("WebDAV 2-RTT verified folder DELETE & fallback", () => {
+  it("uses 2 RTTs (PROPFIND + collection DELETE) when remote subtree matches target files exactly", async () => {
+    const provider = getProviderForRule(webDavRule);
+    const calls: Array<{ method: string; url: string }> = [];
+
+    const res = await provider.deleteObjects(
+      webDavRule,
+      ["trip/a.png", "trip/b.jpg"],
+      {
+        secrets: sampleSecrets,
+        retryDelayBaseMs: 0,
+        folderRelativePath: "trip",
+        requestFn: async (req) => {
+          calls.push({ method: req.method ?? "", url: req.url });
+          if (req.method === "PROPFIND") {
+            return {
+              status: 207,
+              headers: {},
+              text: `<D:multistatus xmlns:D="DAV:">
+                <D:response><D:href>/dav/assets/trip/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+                <D:response><D:href>/dav/assets/trip/a.png</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+                <D:response><D:href>/dav/assets/trip/b.jpg</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+              </D:multistatus>`,
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          return {
+            status: 204,
+            headers: {},
+            text: "",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        },
+      },
+    );
+
+    expect(calls).toEqual([
+      { method: "PROPFIND", url: "https://example.com/dav/assets/trip/" },
+      { method: "DELETE", url: "https://example.com/dav/assets/trip/" },
+    ]);
+    expect(res).toEqual({ deleted: ["trip/a.png", "trip/b.jpg"], failed: [] });
+  });
+
+  it("falls back to per-file DELETE when remote folder contains an extra/unknown file", async () => {
+    const provider = getProviderForRule(webDavRule);
+    const deletedUrls: string[] = [];
+
+    const res = await provider.deleteObjects(
+      webDavRule,
+      ["trip/a.png", "trip/b.jpg"],
+      {
+        secrets: sampleSecrets,
+        retryDelayBaseMs: 0,
+        folderRelativePath: "trip",
+        requestFn: async (req) => {
+          if (req.method === "PROPFIND") {
+            return {
+              status: 207,
+              headers: {},
+              text: `<D:multistatus xmlns:D="DAV:">
+                <D:response><D:href>/dav/assets/trip/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+                <D:response><D:href>/dav/assets/trip/a.png</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+                <D:response><D:href>/dav/assets/trip/b.jpg</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+                <D:response><D:href>/dav/assets/trip/extra-archive.zip</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+              </D:multistatus>`,
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          deletedUrls.push(req.url);
+          return {
+            status: 204,
+            headers: {},
+            text: "",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        },
+      },
+    );
+
+    // Must NOT delete the collection URL or extra-archive.zip!
+    expect(deletedUrls.sort()).toEqual([
+      "https://example.com/dav/assets/trip/a.png",
+      "https://example.com/dav/assets/trip/b.jpg",
+    ]);
+    expect(res.deleted.sort()).toEqual(["trip/a.png", "trip/b.jpg"]);
+    expect(res.failed).toEqual([]);
+  });
+
+  it("treats 404 on remote folder PROPFIND as idempotently deleted in 1 RTT", async () => {
+    const provider = getProviderForRule(webDavRule);
+    let callCount = 0;
+
+    const res = await provider.deleteObjects(
+      webDavRule,
+      ["gone/a.png", "gone/b.png"],
+      {
+        secrets: sampleSecrets,
+        retryDelayBaseMs: 0,
+        folderRelativePath: "gone",
+        requestFn: async () => {
+          callCount++;
+          return {
+            status: 404,
+            headers: {},
+            text: "Not Found",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        },
+      },
+    );
+
+    expect(callCount).toBe(1);
+    expect(res).toEqual({ deleted: ["gone/a.png", "gone/b.png"], failed: [] });
+  });
+});
+
+describe("Selection resolution, backlinks, and remote-first local delete", () => {
+  it("enforces strict subfolder boundaries, rejects rule roots/nested rules/.aod-tmp, and respects allowUpload", () => {
+    const nestedRule: WebDavRule = {
+      ...webDavRule,
+      id: "dav-nested",
+      localFolder: "_ignore/assets/sub/private",
+      enabled: false,
+    };
+    const settings = makeSettings({ rules: [webDavRule, nestedRule] });
+
+    // Rule root itself and ancestor are rejected
+    expect(findStrictSubfolderRule("_ignore", settings.rules)).toBeNull();
+    expect(findStrictSubfolderRule("_ignore/assets", settings.rules)).toBeNull();
+    // Subfolder containing a nested rule (even disabled!) is rejected
+    expect(findStrictSubfolderRule("_ignore/assets/sub", settings.rules)).toBeNull();
+    // Temp directory is rejected
+    expect(findStrictSubfolderRule("_ignore/assets/.aod-tmp", settings.rules)).toBeNull();
+    // Clean strict subfolder is accepted
+    expect(findStrictSubfolderRule("_ignore/assets/trip", settings.rules)).toEqual({
+      rule: webDavRule,
+      relativePath: "trip",
+    });
+
+    const f1 = new TFile("_ignore/assets/trip/a.png", 0);
+    const f2 = new TFile("_ignore/assets/trip/b.jpg", 2048);
+    const fNote = new TFile("_ignore/assets/trip/readme.md", 128);
+    const fTmp = new TFile("_ignore/assets/.aod-tmp/temp.png", 500);
+    const tripFolder = new TFolder("_ignore/assets/trip", [f1, f2, fNote]);
+    const vault = { getFiles: () => [f1, f2, fNote, fTmp] } as unknown as Vault;
+
+    // allowUpload=false hides menu completely
+    expect(
+      resolveRemoteDeleteSelection(
+        [tripFolder],
+        vault,
+        makeSettings({ allowUpload: false }),
+      ),
+    ).toBeNull();
+
+    // Subfolder selection collects only allowed attachments and sets singleSubfolder
+    const sel = resolveRemoteDeleteSelection([tripFolder], vault, settings);
+    expect(sel?.targets.map((t) => t.file.path)).toEqual([f1.path, f2.path]);
+    expect(sel?.singleSubfolder?.relativePath).toBe("trip");
+
+    // Temp file inside .aod-tmp is ignored
+    expect(resolveRemoteDeleteSelection([fTmp], vault, settings)).toBeNull();
+    expect(MAX_REMOTE_DELETE_FILES).toBe(100);
+  });
+
+  it("counts distinct notes referencing any target path", () => {
+    const app = {
+      metadataCache: {
+        resolvedLinks: {
+          "notes/n1.md": {
+            "_ignore/assets/a.png": 1,
+            "_ignore/assets/b.jpg": 2,
+          },
+          "notes/n2.md": {
+            "_ignore/assets/b.jpg": 1,
+          },
+          "notes/n3.md": {
+            "_ignore/assets/other.png": 1,
+          },
+        },
+      },
+    } as unknown as App;
+
+    expect(
+      countReferencingNotes(
+        app,
+        new Set(["_ignore/assets/a.png", "_ignore/assets/b.jpg"]),
+      ),
+    ).toBe(2);
+  });
+
+  it("deletes remote first, preserves local files on remote failure, uses vault.delete for 0B and trashFile for non-empty, and cleans only truly empty folders", async () => {
+    const placeholder = new TFile("_ignore/s3/trip/p.png", 0);
+    const hydrated = new TFile("_ignore/s3/trip/h.jpg", 4096);
+    const locked = new TFile("_ignore/s3/trip/locked.png", 2048);
+    const tripFolder = new TFolder("_ignore/s3/trip", [
+      placeholder,
+      hydrated,
+      locked,
+    ]);
+
+    const tfiles = new Map<string, TFile | TFolder>([
+      [placeholder.path, placeholder],
+      [hydrated.path, hydrated],
+      [locked.path, locked],
+      [tripFolder.path, tripFolder],
+    ]);
+
+    const vaultDeleted: string[] = [];
+    const trashed: string[] = [];
+
+    const app = {
+      vault: {
+        adapter: {
+          async list(dir: string) {
+            const prefix = `${dir}/`;
+            const remaining = Array.from(tfiles.keys()).filter((p) =>
+              p.startsWith(prefix),
+            );
+            return { files: remaining, folders: [] };
+          },
+        },
+        getFiles: () =>
+          Array.from(tfiles.values()).filter(
+            (f): f is TFile => f instanceof TFile,
+          ),
+        getAbstractFileByPath: (p: string) => tfiles.get(p) ?? null,
+        async delete(f: TFile | TFolder) {
+          vaultDeleted.push(f.path);
+          tfiles.delete(f.path);
+        },
+      },
+      fileManager: {
+        async trashFile(f: TFile) {
+          trashed.push(f.path);
+          tfiles.delete(f.path);
+        },
+      },
+    } as unknown as App;
+
+    const settings = makeSettings();
+    const sel = resolveRemoteDeleteSelection([tripFolder], app.vault, settings)!;
+
+    // 1. Partial remote failure -> locked.png stays locally, folder NOT deleted
+    const partialRes = await executeRemoteDelete(sel, {
+      app,
+      settings,
+      secrets: sampleSecrets,
+      isCancelled: () => false,
+      log: () => {},
+      retryDelayBaseMs: 0,
+      requestFn: async (): Promise<RequestUrlResponse> => ({
+        status: 200,
+        headers: {},
+        text: `<DeleteResult>
+          <Deleted><Key>vault/assets/trip/p.png</Key></Deleted>
+          <Deleted><Key>vault/assets/trip/h.jpg</Key></Deleted>
+          <Error><Key>vault/assets/trip/locked.png</Key><Code>AccessDenied</Code><Message>Locked</Message></Error>
+        </DeleteResult>`,
+        arrayBuffer: new ArrayBuffer(0),
+        json: null,
+      }),
+    });
+
+    expect(partialRes.deleted).toBe(2);
+    expect(partialRes.remoteFailed).toHaveLength(1);
+    expect(vaultDeleted).toEqual(["_ignore/s3/trip/p.png"]);
+    expect(trashed).toEqual(["_ignore/s3/trip/h.jpg"]);
+    expect(tfiles.has("_ignore/s3/trip/locked.png")).toBe(true);
+    expect(tfiles.has("_ignore/s3/trip")).toBe(true);
+
+    // 2. Delete the remaining file inside tripFolder -> folder becomes empty and is removed
+    const sel2 = resolveRemoteDeleteSelection([tripFolder], app.vault, settings)!;
+    const finalRes = await executeRemoteDelete(sel2, {
+      app,
+      settings,
+      secrets: sampleSecrets,
+      isCancelled: () => false,
+      log: () => {},
+      retryDelayBaseMs: 0,
+      requestFn: async (): Promise<RequestUrlResponse> => ({
+        status: 204,
+        headers: {},
+        text: "",
+        arrayBuffer: new ArrayBuffer(0),
+        json: null,
+      }),
+    });
+
+    expect(finalRes.deleted).toBe(1);
+    expect(finalRes.remoteFailed).toEqual([]);
+    expect(trashed).toEqual([
+      "_ignore/s3/trip/h.jpg",
+      "_ignore/s3/trip/locked.png",
+    ]);
+    expect(vaultDeleted).toEqual([
+      "_ignore/s3/trip/p.png",
+      "_ignore/s3/trip",
+    ]);
+    expect(tfiles.has("_ignore/s3/trip")).toBe(false);
+  });
+});

@@ -362,7 +362,7 @@ describe("downloadAndHydrateFile", () => {
           secrets: testSecrets,
         },
       ),
-    ).rejects.toThrow(/exceeds maxNonRangeFallbackMB/);
+    ).rejects.toThrow(/exceeds Non-Range fallback limit/);
 
     expect(files.get("_ignore/assets/huge.mp4")?.byteLength).toBe(0);
   });

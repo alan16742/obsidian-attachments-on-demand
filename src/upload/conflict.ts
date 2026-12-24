@@ -72,7 +72,7 @@ export interface CollisionRenameTarget {
 
 /**
  * Builds a single millisecond-timestamp rename target (`stem_YYYYMMDDHHmmssSSS.ext`)
- * with zero extra candidate existence probes and no retry loop.
+ * without remote existence probes (caller checks local occupancy separately).
  * Uses a monotonic timestamp when called without an explicit clock override so
  * concurrent collisions on the same device within the same millisecond never clash.
  */

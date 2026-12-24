@@ -277,7 +277,7 @@ export async function downloadAndHydrateFile(
     }
     if (buf.byteLength > maxFallbackBytes) {
       throw new Error(
-        `Server ignored Range header and file (${(buf.byteLength / 1024 / 1024).toFixed(1)} MiB) exceeds maxNonRangeFallbackMB (${settings.maxNonRangeFallbackMB} MiB)`,
+        `Server ignored Range header and file (${(buf.byteLength / 1024 / 1024).toFixed(1)} MiB) exceeds Non-Range fallback limit (${settings.maxNonRangeFallbackMB} MiB)`,
       );
     }
     await runSuppressed(() => vault.modifyBinary(file, buf));
@@ -327,7 +327,7 @@ export async function downloadAndHydrateFile(
   // Multi-chunk streaming path: requires adapter.appendBinary.
   if (typeof adapter.appendBinary !== "function") {
     throw new Error(
-      "Large multi-chunk file requires vault.adapter.appendBinary (not available on this Obsidian version)",
+      "Large multi-chunk file download is not supported by this Obsidian version",
     );
   }
 

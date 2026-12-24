@@ -43,7 +43,7 @@ export interface SyncRuleOptions {
   /**
    * Optional callback invoked for each non-empty local file confirmed absent from remote
    * after a complete listing (e.g. to drop its managed-cache mark so LRU eviction or
-   * default dehydration will never truncate it).
+   * dehydration will never truncate it).
    */
   onLocalOnlyFile?: (path: string) => void;
 }
@@ -75,7 +75,7 @@ export async function syncPlaceholdersForRule(
   };
 
   if (!localFolder) {
-    summary.errors.push("Rule has empty localFolder");
+    summary.errors.push("Rule has an empty local folder");
     return summary;
   }
 

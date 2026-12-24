@@ -329,7 +329,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     containerEl
       .createDiv({ cls: "aod-warning-box" })
       .setText(
-        "Important: Exclude all configured rule folders from your sync plugins so hydrated files are never uploaded back.",
+        "Important: Exclude all configured rule folders from your sync tools so downloaded or newly created attachments are not synced twice.",
       );
 
     containerEl.createEl("h3", { text: "Folder Mapping Rules" });
@@ -379,7 +379,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     this.addNumericSetting(
       containerEl,
       "Max local cache size (MiB)",
-      `Soft cap across managed cache files in enabled rule folders (0 = unlimited). Excess LRU files are dehydrated back to 0-byte placeholders; unmanaged local-only files and files currently in use are not evicted. Currently using ${formatBytes(usage.totalBytes)} across ${usage.hydratedFiles} file(s).`,
+      `Soft cap across managed cache files in enabled rule folders (0 = unlimited). Excess LRU files are dehydrated back to 0-byte placeholders; unmanaged files, pending transfers, and files hydrated or uploaded within the last 10s are skipped. Currently using ${formatBytes(usage.totalBytes)} across ${usage.hydratedFiles} file(s).`,
       "maxLocalCacheMB",
       { emptyValue: 0 },
     ).addButton((btn) =>
@@ -414,7 +414,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Allowed extensions")
       .setDesc(
-        "Comma-separated file extensions (without dots) eligible for remote placeholder updates, on-demand hydration, and uploads.",
+        "File extensions (without dots, separated by commas or whitespace) eligible for placeholder sync, hydration, uploads, dehydration, and remote delete.",
       )
       .addTextArea((text) => {
         text
@@ -459,7 +459,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     this.addToggleSetting(
       containerEl,
       "Allow uploads",
-      "Upload newly added or moved non-empty attachments in enabled rule folders, and allow manual uploads and retries. Disable to pause uploads while keeping queued files protected.",
+      "Upload newly added, moved, or renamed non-empty attachments in enabled rule folders, and allow manual uploads, retries, and context-menu remote delete. Disable to pause uploads while keeping queued files protected.",
       "allowUpload",
       () => this.display(),
     );
@@ -475,7 +475,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       this.addToggleSetting(
         containerEl,
         "Overwrite existing remote files",
-        "When disabled (default), remote name collisions automatically rename the local file with a millisecond timestamp (e.g. photo_20261222175537123.png), update note links, and restore a 0-byte placeholder at the original path.",
+        "When enabled, uploads overwrite existing remote files on name collision and re-upload in-place edits. When disabled (default), collisions rename the local file with a timestamp (e.g. photo_20261222175537123.png), update note links, and restore a 0-byte placeholder at the original path.",
         "overwriteExisting",
       );
     }
@@ -499,7 +499,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     this.addToggleSetting(
       containerEl,
       "Show error notices",
-      "Display a notice when hydration, upload, or startup auto-update fails.",
+      "Display a notice when hydration, upload, or a quiet placeholder update fails.",
       "showErrorNotices",
     );
 
@@ -741,7 +741,6 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(card)
       .setName("Storage provider")
-      .setDesc("Choose a storage provider.")
       .addDropdown((dropdown) =>
         dropdown
           .addOption("webdav", "WebDAV")
@@ -926,7 +925,6 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   private renderS3Fields(card: HTMLElement, rule: S3Rule): void {
     this.addRuleTextField(card, rule, "endpoint", {
       name: "Endpoint URL",
-      desc: "Endpoint URL of the S3-compatible service.",
       placeholder: "https://s3.us-east-1.amazonaws.com",
       transform: (v) => v.trim().replace(/\/+$/, ""),
       fullWidth: true,
@@ -938,7 +936,6 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     });
     this.addRuleTextField(card, rule, "bucket", {
       name: "Bucket",
-      desc: "S3 bucket name.",
       placeholder: "my-attachments",
       transform: normalizeS3Bucket,
     });
@@ -950,7 +947,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     });
     this.addRuleTextField(card, rule, "accessKeyId", {
       name: "Access Key ID",
-      desc: "Credentials with list, object read, and (if uploads are allowed) object write permissions.",
+      desc: "Credentials with list and read permissions; add write and delete permissions if Allow uploads is enabled.",
       placeholder: "AKIA...",
     });
     this.addRuleSecretField(
@@ -972,7 +969,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       rule,
       "pathStyle",
       "Path-style addressing",
-      "Use endpoint/bucket/key instead of bucket.endpoint/key. Enable if your provider requires path-style addressing.",
+      "Use endpoint/bucket/key instead of bucket.endpoint/key.",
     );
   }
 }

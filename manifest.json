@@ -3,7 +3,7 @@
   "name": "Attachments On-Demand",
   "version": "0.6.0",
   "minAppVersion": "1.11.4",
-  "description": "Load placeholder attachments on demand from remote storage, auto-upload new files, and reclaim local space.",
+  "description": "Load placeholder attachments on demand from remote storage, optionally upload new files, and reclaim local space.",
   "author": "alan16742",
   "isDesktopOnly": false
 }

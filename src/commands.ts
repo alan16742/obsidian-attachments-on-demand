@@ -382,7 +382,7 @@ export class PluginActions {
     ).length;
     if (protectedCount > 0) {
       new Notice(
-        `Attachments On-Demand: ${protectedCount} selected ${plural(protectedCount, "file")} currently uploading or downloading. Wait for transfers to finish and try again.`,
+        `Attachments On-Demand: ${protectedCount} selected ${plural(protectedCount, "file")} ${protectedCount === 1 ? "is" : "are"} queued for upload or currently transferring. Wait for it to finish or clear the pending upload queue first.`,
       );
       return;
     }
@@ -400,17 +400,17 @@ export class PluginActions {
     let message: string;
     if (singleSubfolder) {
       title = `Delete folder "${singleSubfolder.folder.name}" (local & remote)`;
-      message = `Delete ${targets.length} attachment ${plural(targets.length, "file")} inside "${singleSubfolder.folder.name}" from remote storage and local vault? Non-empty local files will be moved to Trash per your Obsidian setting (non-attachment files are kept untouched).`;
+      message = `Delete ${targets.length} attachment ${plural(targets.length, "file")} inside "${singleSubfolder.folder.name}" from remote storage and local vault? Non-empty local files will be removed per your Obsidian deletion setting (non-attachment files are kept untouched).`;
     } else if (targets.length === 1) {
       const targetFile = targets[0].file;
       title = "Delete local & remote";
       message =
         targetFile.stat.size > 0
-          ? `Delete "${targetFile.name}" from remote storage and move the local copy to Trash?`
+          ? `Delete "${targetFile.name}" from remote storage and remove the local copy (per your Obsidian deletion setting)?`
           : `Delete "${targetFile.name}" from remote storage and remove its local 0-byte placeholder?`;
     } else {
       title = "Delete local & remote";
-      message = `Delete ${targets.length} selected attachment ${plural(targets.length, "file")} from remote storage and local vault? Non-empty local files will be moved to Trash per your Obsidian setting.`;
+      message = `Delete ${targets.length} selected attachment ${plural(targets.length, "file")} from remote storage and local vault? Non-empty local files will be removed per your Obsidian deletion setting.`;
     }
 
     const confirmed = await confirmDialog(app, {

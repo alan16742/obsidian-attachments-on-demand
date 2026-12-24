@@ -772,7 +772,7 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
           }),
         },
       ),
-    ).rejects.toThrow(/exceeds maxNonRangeFallbackMB/);
+    ).rejects.toThrow(/exceeds Non-Range fallback limit/);
     expect(files.get("_ignore/s3/huge.mp4")?.byteLength).toBe(0);
   });
 

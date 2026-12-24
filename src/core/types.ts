@@ -7,7 +7,7 @@ export interface BaseRule {
   provider: RemoteProviderId;
   /** Vault-relative folder path (e.g. "_ignore/assets"). */
   localFolder: string;
-  /** Whether this rule is active for hydration, sync, uploads, dehydration, and cache accounting. */
+  /** Whether this rule is active for hydration, sync, uploads, dehydration, cache accounting, and remote delete. */
   enabled: boolean;
   /** Optional custom HTTP headers sent with every request. */
   customHeaders: Record<string, string>;
@@ -49,17 +49,17 @@ export type FolderRule = WebDavRule | S3Rule;
 export interface AttachmentsOnDemandSettings {
   /** Local folder -> remote storage mapping rules. */
   rules: FolderRule[];
-  /** File extensions eligible for placeholder creation & hydration (lowercase, no leading dot). */
+  /** File extensions eligible for placeholder sync, hydration, uploads, dehydration, and remote delete (lowercase, no leading dot). */
   extensions: string[];
   /** Chunk size in MiB for HTTP Range streaming downloads. */
   chunkSizeMB: number;
   /** Max concurrent Range chunk requests per large file. */
   chunkConcurrency: number;
-  /** Max concurrent files being hydrated across the vault. */
+  /** Max concurrent files transferring (hydration, upload, or per-file remote delete) across the vault. */
   maxConcurrentFiles: number;
   /** Max file size in MiB accepted when a server ignores Range and returns 200 OK. */
   maxNonRangeFallbackMB: number;
-  /** Max total hydrated cache size in MiB across all enabled rule folders (0 = unlimited). */
+  /** Max total managed cache size in MiB across all enabled rule folders (0 = unlimited). */
   maxLocalCacheMB: number;
   /** Max single file size in MiB allowed for upload (loaded into memory for requestUrl). */
   maxUploadSizeMB: number;
@@ -71,7 +71,7 @@ export interface AttachmentsOnDemandSettings {
   autoUpdateDelaySeconds: number;
   /** Minimum cooldown in seconds before a failed hydration can be retried on next view. */
   failureCooldownSeconds: number;
-  /** Show Obsidian Notices when hydration fails. */
+  /** Show Obsidian Notices when hydration, upload, or a quiet placeholder update fails. */
   showErrorNotices: boolean;
   /** Emit debug logs to DevTools console. */
   debugLogging: boolean;

@@ -36,11 +36,17 @@ export class UploadStatusBar {
         "title",
         "Attachments On-Demand: click to retry pending uploads",
       );
+    } else if (stats.active > 0) {
+      this.el.setText(`AOD ↑ ${stats.pending}`);
+      this.el.setAttribute(
+        "title",
+        "Attachments On-Demand: uploading attachments",
+      );
     } else {
       this.el.setText(`AOD ↑ ${stats.pending}`);
       this.el.setAttribute(
         "title",
-        "Attachments On-Demand: uploading attachments (click to retry)",
+        "Attachments On-Demand: uploads queued (click to start now)",
       );
     }
   }

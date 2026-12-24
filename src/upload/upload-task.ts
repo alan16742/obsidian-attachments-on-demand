@@ -57,7 +57,7 @@ function blockForSizeLimit(
   mtime?: number,
 ): UploadStatus {
   const maxUploadSizeMB = ctx.getSettings().maxUploadSizeMB;
-  const msg = `File (${(byteSize / 1024 / 1024).toFixed(1)} MiB) exceeds maxUploadSizeMB (${maxUploadSizeMB} MiB)`;
+  const msg = `File (${(byteSize / 1024 / 1024).toFixed(1)} MiB) exceeds Max upload file size (${maxUploadSizeMB} MiB)`;
   ctx.queueStore.patch(path, {
     size: byteSize,
     ...(mtime !== undefined ? { mtime } : {}),

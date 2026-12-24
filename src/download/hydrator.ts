@@ -114,8 +114,8 @@ export class PlaceholderHydrator {
   }
 
   /**
-   * Synchronous check: a placeholder is strictly a 0-byte file inside an
-   * enabled FolderRule with an allowed extension.
+   * Synchronous check: true when file is a 0-byte placeholder in an enabled
+   * FolderRule with an allowed extension (and not destroyed or in cooldown).
    */
   isCandidate(file: TFile): boolean {
     return this.resolveCandidateTarget(file) !== null;
@@ -300,7 +300,7 @@ export class PlaceholderHydrator {
   /**
    * Drops a path's managed-cache record (e.g. after dehydration, local edit, or
    * when a complete remote listing confirms the remote object no longer exists)
-   * so automatic LRU eviction and default dehydration will never truncate it.
+   * so automatic LRU eviction and dehydration will never truncate it.
    */
   unmarkManaged(path: string): boolean {
     this.recentlyHydratedAt.delete(path);

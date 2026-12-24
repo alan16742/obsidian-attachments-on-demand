@@ -26,6 +26,6 @@ export interface UploadStats {
   active: number;
   failed: number;
   blocked: number;
-  /** Last localStorage persistence error if the upload queue failed to save, or null. */
+  /** Last IndexedDB persistence error if the upload queue failed to save, or null. */
   persistError: string | null;
 }

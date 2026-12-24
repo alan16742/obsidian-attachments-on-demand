@@ -445,7 +445,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
 
   /**
    * Queries single-object existence and metadata via `ListObjectsV2(prefix=fullKey, max-keys=1)`.
-   * Pure metadata query (0 bytes body, uniform across Desktop & Android, never hits HEAD 4xx bugs).
+   * Metadata query (avoids downloading object body, uniform across Desktop & Android, never hits HEAD 4xx bugs).
    * Lexicographical key ordering guarantees that if `fullKey` exists it is the first returned entry.
    */
   async statObject(

@@ -43,10 +43,6 @@ describe("settings sanitization", () => {
     expect(sanitized.maxUploadSizeMB).toBe(100);
     expect(sanitized.allowUpload).toBe(false);
     expect(sanitizeSettings({ allowUpload: true }).allowUpload).toBe(true);
-    expect(sanitized.overwriteExisting).toBe(false);
-    expect(sanitizeSettings({ overwriteExisting: true }).overwriteExisting).toBe(
-      true,
-    );
     expect(sanitizeSettings({ maxUploadSizeMB: 0 }).maxUploadSizeMB).toBe(1);
     expect(sanitizeSettings({ maxUploadSizeMB: 9999 }).maxUploadSizeMB).toBe(
       512,

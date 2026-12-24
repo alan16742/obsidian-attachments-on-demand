@@ -19,7 +19,34 @@ export interface PendingUploadRecord {
   blocked?: boolean;
 }
 
-export type UploadStatus = "uploaded" | "skipped" | "failed" | "cancelled";
+export type UploadStatus =
+  | "uploaded"
+  | "skipped"
+  | "failed"
+  | "cancelled"
+  | "conflict";
+
+export type ConflictKind =
+  | "both_modified"
+  | "unknown_remote"
+  | "weak_remote_version";
+
+export interface ConflictRecord {
+  /** Vault-relative file path currently in conflict. */
+  path: string;
+  /** Rule ID owning this file. */
+  ruleId: string;
+  /** Classification of the conflict. */
+  kind: ConflictKind;
+  /** Epoch ms when the conflict was detected. */
+  detectedAt: number;
+  /** Remote version observed when the conflict was detected (if available). */
+  remoteVersion?: string;
+  /** Local baseline's remoteVersion (if a baseline exists). */
+  baselineRemoteVersion?: string;
+  /** Optional short detail for display in the sidebar panel. */
+  reason?: string;
+}
 
 export interface UploadStats {
   pending: number;

@@ -21,6 +21,10 @@ import {
 } from "./storage";
 import type { AttachmentsOnDemandSettings } from "./core/types";
 import {
+  CONFLICTS_VIEW_TYPE,
+  ConflictsView,
+} from "./ui/conflicts-view";
+import {
   AttachmentsOnDemandSettingTab,
   sanitizeSettings,
 } from "./ui/settings";
@@ -89,6 +93,14 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         lruStore,
         suppressor: this.suppressor,
         isPendingUpload: (path) => this.uploader.isPathPending(path),
+        onDownloadsChange: (_downloads, listChanged) => {
+          this.renderStatusBar();
+          if (listChanged) {
+            this.refreshConflictsViews();
+          } else {
+            this.updateConflictsViewProgress();
+          }
+        },
       },
     );
 
@@ -100,7 +112,18 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         secrets: this.secrets,
         suppressor: this.suppressor,
         log: (m, ...a) => this.hydrator.log(m, ...a),
-        onQueueChange: () => this.renderStatusBar(),
+        getBaseline: (path) => this.hydrator.getBaseline(path),
+        onAdoptBaseline: (path, meta) =>
+          this.hydrator.markFileManaged(path, meta),
+        onQueueChange: () => {
+          this.renderStatusBar();
+          this.refreshConflictsViews();
+        },
+        onConflictsChange: () => this.refreshConflictsViews(),
+        onRemoteUpdatedFile: async (file) => {
+          const res = await this.hydrator.overwriteLocalFromRemote(file);
+          return res.ok;
+        },
         onFileRenamed: (oldPath, newPath) =>
           this.hydrator.onFileRenamed(oldPath, newPath),
         onFileUploaded: (info) =>
@@ -108,6 +131,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
             size: info.size,
             mtime: info.mtime,
             remoteUrl: info.remoteUrl,
+            remoteVersion: info.remoteVersion,
           }),
       },
     );
@@ -121,10 +145,29 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       suppressor: this.suppressor,
       isUnloading: () => this.unloading,
       onManualUpdateAll: () => this.clearStartupUpdateTimer(),
+      onOpenConflictsPanel: () => this.openConflictsPanel(),
     });
 
+    this.registerView(
+      CONFLICTS_VIEW_TYPE,
+      (leaf) =>
+        new ConflictsView(leaf, {
+          getConflicts: () => this.uploader.getConflicts(),
+          getUploadStats: () => this.uploader.getStats(),
+          getActiveDownloads: () => this.hydrator.getActiveDownloads(),
+          getActiveUploadPaths: () => this.uploader.getActiveUploadPaths(),
+          getAllowUpload: () => this.settings.allowUpload,
+          onDownloadAll: () => this.actions.resolveAllConflictsByDownload(),
+          onUploadAll: () => this.actions.resolveAllConflictsByUpload(),
+          onResolveDownload: (path) =>
+            this.actions.resolveConflictByDownload(path),
+          onResolveUpload: (path) =>
+            this.actions.resolveConflictByUpload(path),
+        }),
+    );
+
     this.statusBar = new UploadStatusBar(this.addStatusBarItem(), () => {
-      void this.actions.retryPendingUploads();
+      void this.openConflictsPanel();
     });
     this.renderStatusBar();
 
@@ -180,7 +223,37 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
 
   private renderStatusBar(): void {
     if (!this.statusBar || !this.uploader) return;
-    this.statusBar.render(this.uploader.getStats(), this.settings.allowUpload);
+    this.statusBar.render(
+      this.uploader.getStats(),
+      this.settings.allowUpload,
+      this.hydrator?.getActiveDownloads().length ?? 0,
+    );
+  }
+
+  private updateConflictsViewProgress(): void {
+    if (this.unloading) return;
+    for (const leaf of this.app.workspace.getLeavesOfType(CONFLICTS_VIEW_TYPE)) {
+      if (leaf.view instanceof ConflictsView) {
+        leaf.view.updateDownloadProgress();
+      }
+    }
+  }
+
+  private refreshConflictsViews(): void {
+    if (this.unloading) return;
+    for (const leaf of this.app.workspace.getLeavesOfType(CONFLICTS_VIEW_TYPE)) {
+      if (leaf.view instanceof ConflictsView) {
+        leaf.view.render();
+      }
+    }
+  }
+
+  async openConflictsPanel(): Promise<void> {
+    if (this.unloading) return;
+    await this.app.workspace.ensureSideLeaf(CONFLICTS_VIEW_TYPE, "right", {
+      reveal: true,
+    });
+    this.refreshConflictsViews();
   }
 
   private handleUploadQueuePersistError(err: Error): void {
@@ -324,7 +397,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         this.startupUpdateTimer = null;
         if (this.unloading) return;
         void this.hydrator.cleanupStaleTempFiles();
-        void this.actions.updateAllPlaceholders({ quiet: true });
+        void this.actions.refreshAllPlaceholders({ quiet: true });
       }, delay * 1000);
     });
   }

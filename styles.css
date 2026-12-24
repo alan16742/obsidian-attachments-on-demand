@@ -122,3 +122,130 @@
 .aod-status-bar:hover {
   color: var(--text-normal);
 }
+
+.aod-panel {
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.aod-panel-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.aod-panel-section h4 {
+  margin: 0 0 8px 0;
+  font-size: var(--font-ui-small);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.aod-panel-empty,
+.aod-panel-meta {
+  font-size: var(--font-ui-small);
+  color: var(--text-muted);
+}
+
+.aod-panel-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.aod-conflict-item {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--background-secondary);
+}
+
+.aod-conflict-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.aod-conflict-name {
+  font-weight: 600;
+  color: var(--text-normal);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aod-conflict-name:hover {
+  text-decoration: underline;
+}
+
+.aod-conflict-badge {
+  flex-shrink: 0;
+  font-size: var(--font-ui-smaller);
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--background-modifier-hover);
+  color: var(--text-warning);
+}
+
+.aod-conflict-path,
+.aod-conflict-reason {
+  margin-top: 3px;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  word-break: break-all;
+}
+
+.aod-conflict-actions {
+  margin-top: 8px;
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.aod-transfer-item {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: var(--background-secondary);
+}
+
+.aod-transfer-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--font-ui-small);
+}
+
+.aod-transfer-name {
+  font-weight: 500;
+  color: var(--text-normal);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aod-transfer-meta {
+  flex-shrink: 0;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}
+
+.aod-progress-bar {
+  margin-top: 6px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--background-modifier-border);
+  overflow: hidden;
+}
+
+.aod-progress-fill {
+  height: 100%;
+  background: var(--interactive-accent);
+  transition: width 120ms linear;
+}

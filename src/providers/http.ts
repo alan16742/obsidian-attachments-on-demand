@@ -3,6 +3,7 @@ import {
   type RequestUrlParam,
   type RequestUrlResponse,
 } from "obsidian";
+import { buildRemoteVersion } from "../core/rules";
 import { ConcurrencyLimiter } from "../core/concurrency-limiter";
 import {
   EMPTY_SECRET_RESOLVER,
@@ -14,10 +15,29 @@ import type { FolderRule, WebDavRule } from "../core/types";
 import type {
   DeleteObjectsOptions,
   ObjectTransferContext,
+  PutObjectResult,
   RemoteDeleteBatchResult,
   RemoteProvider,
   RequestUrlFn,
 } from "./types";
+
+export function toPutObjectResult(
+  headers: Record<string, string> | undefined,
+  byteLength: number,
+): PutObjectResult {
+  const etag = getHeaderIgnoreCase(headers, "etag")?.trim() || undefined;
+  const lastModified =
+    getHeaderIgnoreCase(headers, "last-modified")?.trim() || undefined;
+  return {
+    etag,
+    lastModified,
+    remoteVersion: buildRemoteVersion({
+      etag,
+      size: byteLength,
+      lastModified,
+    }),
+  };
+}
 
 function encodeBasicAuth(username: string, password: string): string {
   const bytes = new TextEncoder().encode(`${username}:${password}`);

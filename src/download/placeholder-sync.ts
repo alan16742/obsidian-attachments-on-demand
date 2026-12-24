@@ -1,5 +1,6 @@
 import { requestUrl, type Vault } from "obsidian";
 import { getProviderForRule, type RequestUrlFn } from "../providers";
+import type { RemoteEntry } from "../providers/types";
 import { iterRuleFiles, normalizeFolder } from "../core/rules";
 import {
   EMPTY_SECRET_RESOLVER,
@@ -46,6 +47,11 @@ export interface SyncRuleOptions {
    * dehydration will never truncate it).
    */
   onLocalOnlyFile?: (path: string) => void;
+  /**
+   * Optional callback invoked once the remote listing completes cleanly with the
+   * map of vault-relative paths -> remote entries (used for read-only conflict detection).
+   */
+  onCompleteRemoteEntries?: (entriesByPath: Map<string, RemoteEntry>) => void;
 }
 
 /**
@@ -86,6 +92,7 @@ export async function syncPlaceholdersForRule(
 
   let scanComplete = false;
   let remotePaths: string[] = [];
+  let remoteEntries: RemoteEntry[] = [];
 
   try {
     const listResult = await provider.list(rule, {
@@ -104,6 +111,7 @@ export async function syncPlaceholdersForRule(
     }
     scanComplete =
       !isCancelled() && listResult.complete && listResult.errors.length === 0;
+    remoteEntries = listResult.entries;
     remotePaths = listResult.entries.map((entry) => entry.relativePath);
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
@@ -151,9 +159,11 @@ export async function syncPlaceholdersForRule(
   }
 
   if (scanComplete && !isCancelled()) {
-    const remoteLocalPaths = new Set(
-      remotePaths.map((relPath) => `${localFolder}/${relPath}`),
-    );
+    const remoteByPath = new Map<string, RemoteEntry>();
+    for (const entry of remoteEntries) {
+      remoteByPath.set(`${localFolder}/${entry.relativePath}`, entry);
+    }
+    options.onCompleteRemoteEntries?.(remoteByPath);
 
     for (const { file } of iterRuleFiles(
       vault.getFiles(),
@@ -162,7 +172,7 @@ export async function syncPlaceholdersForRule(
       options.allRules,
     )) {
       if (isCancelled()) break;
-      if (remoteLocalPaths.has(file.path) || options.isProtected?.(file.path)) {
+      if (remoteByPath.has(file.path) || options.isProtected?.(file.path)) {
         continue;
       }
 

@@ -159,6 +159,52 @@ export function isS3Rule(rule: FolderRule): rule is S3Rule {
   return rule.provider === "s3";
 }
 
+export function normalizeEtag(etag: string | undefined): string | undefined {
+  if (!etag) return undefined;
+  const trimmed = etag
+    .trim()
+    .replace(/^W\//i, "")
+    .replace(/^"+|"+$/g, "")
+    .trim();
+  return trimmed || undefined;
+}
+
+/**
+ * Builds an opaque remote version token for comparing two snapshots returned
+ * by the same remote server (never compared directly against local mtime).
+ * Priority: `etag:<normalized>` > `lm:<size>:<lastModified>` > `size:<size>`.
+ */
+export function buildRemoteVersion(meta: {
+  etag?: string;
+  size?: number;
+  lastModified?: string;
+}): string | undefined {
+  const etag = normalizeEtag(meta.etag);
+  if (etag) return `etag:${etag}`;
+  const validSize =
+    meta.size !== undefined && Number.isFinite(meta.size) && meta.size >= 0
+      ? meta.size
+      : undefined;
+  const lastMod = meta.lastModified?.trim();
+  if (lastMod && validSize !== undefined) {
+    return `lm:${validSize}:${lastMod}`;
+  }
+  if (validSize !== undefined) {
+    return `size:${validSize}`;
+  }
+  return undefined;
+}
+
+/**
+ * True only for version tokens strong enough to allow fast-forward overwrites
+ * (`etag:` or `lm:`). Weak `size:` fallbacks must downgrade to manual conflict resolution.
+ */
+export function isStrongRemoteVersion(version: string | undefined): boolean {
+  return Boolean(
+    version && (version.startsWith("etag:") || version.startsWith("lm:")),
+  );
+}
+
 /**
  * Checks whether a file inside `rule`'s folder belongs to `rule` rather than
  * a more specific enabled nested rule in `allRules`.

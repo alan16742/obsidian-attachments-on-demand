@@ -160,7 +160,7 @@ describe("downloadAndHydrateFile", () => {
       },
     );
 
-    expect(res).toEqual({ bytesWritten: 2048, streamed: false });
+    expect(res).toMatchObject({ bytesWritten: 2048, streamed: false });
     expect(server.getRequests()).toBe(1);
     expect(server.getLastAuth()).toBe(
       `Basic ${Buffer.from("test:secret").toString("base64")}`,
@@ -200,7 +200,7 @@ describe("downloadAndHydrateFile", () => {
       },
     );
 
-    expect(res).toEqual({ bytesWritten: total, streamed: true });
+    expect(res).toMatchObject({ bytesWritten: total, streamed: true });
     const written = files.get("_ignore/assets/big.mp4")!;
     expect(written.byteLength).toBe(total);
     for (let i = 0; i < total; i += 997) {
@@ -335,7 +335,7 @@ describe("downloadAndHydrateFile", () => {
       },
     );
 
-    expect(res).toEqual({ bytesWritten: total, streamed: true });
+    expect(res).toMatchObject({ bytesWritten: total, streamed: true });
     expect(chunk1Calls).toBe(2);
     expect(progressEvents).toEqual([chunkLen, total]);
     expect(files.get("_ignore/assets/flaky.mp4")?.byteLength).toBe(total);
@@ -453,7 +453,7 @@ describe("downloadAndHydrateFile", () => {
 
     releaseChunk1();
     const res = await downloadPromise;
-    expect(res).toEqual({ bytesWritten: total, streamed: true });
+    expect(res).toMatchObject({ bytesWritten: total, streamed: true });
     expect(files.get("_ignore/assets/streaming.mp4")?.byteLength).toBe(total);
     expect(activeTempPaths.size).toBe(0);
     expect(files.has(activePart)).toBe(false);

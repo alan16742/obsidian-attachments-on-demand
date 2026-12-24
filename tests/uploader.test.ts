@@ -458,7 +458,7 @@ describe("AttachmentUploader", () => {
     expect(env.storage.get("_ignore/assets/crashed.png")?.byteLength).toBe(412);
   });
 
-  it("overwrites directly when global overwriteExisting is enabled and keeps local file hydrated", async () => {
+  it("fast-forward overwrites when remote version matches baseline and keeps local file hydrated", async () => {
     const payload = makeBytes(180, 9);
     const env = createMockEnv({
       "_ignore/assets/over.png": payload,
@@ -467,30 +467,49 @@ describe("AttachmentUploader", () => {
     const queueStore = new UploadQueueStore(kv);
 
     const methods: string[] = [];
+    const propfindXml = `<?xml version="1.0" encoding="utf-8"?>
+      <D:multistatus xmlns:D="DAV:">
+        <D:response>
+          <D:href>/root/over.png</D:href>
+          <D:propstat><D:prop><D:resourcetype/><D:getcontentlength>100</D:getcontentlength><D:getetag>"v1"</D:getetag></D:prop></D:propstat>
+        </D:response>
+      </D:multistatus>`;
     const requestFn = async (
       req: RequestUrlParam,
     ): Promise<RequestUrlResponse> => {
       methods.push(req.method ?? "GET");
-      return { status: 200, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+      if (req.method === "PROPFIND") {
+        return { status: 207, headers: {}, text: propfindXml, json: null, arrayBuffer: new ArrayBuffer(0) };
+      }
+      return { status: 200, headers: { ETag: '"v2"' }, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
     };
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...UPLOAD_ENABLED_SETTINGS, overwriteExisting: true, rules: [webDavRule] },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
       queueStore,
       {
         requestFn,
         settleDelayMs: 0,
         retryDelayBaseMs: 0,
+        getBaseline: (path) =>
+          path === "_ignore/assets/over.png"
+            ? {
+                accessedAt: 1,
+                size: 100,
+                mtime: 1,
+                remoteUrl: "https://dav.example.com/root/over.png",
+                remoteVersion: "etag:v1",
+              }
+            : undefined,
       },
     );
 
-    uploader.onFileCreated(env.tfiles.get("_ignore/assets/over.png")!);
+    uploader.onFileModified(env.tfiles.get("_ignore/assets/over.png")!);
     await waitUntil(() => queueStore.size() === 0 && uploader.getStats().active === 0);
 
-    // Skipped HEAD, went straight to PUT.
-    expect(methods).toEqual(["PUT"]);
-    // Local file stays intact as a hydrated cache file.
+    expect(methods).toEqual(["PROPFIND", "PUT"]);
+    expect(uploader.getConflicts()).toHaveLength(0);
     expect(env.storage.get("_ignore/assets/over.png")?.byteLength).toBe(180);
   });
 
@@ -623,11 +642,19 @@ describe("AttachmentUploader", () => {
       return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
     };
 
+    const adopted: Array<{ path: string; size: number; remoteVersion?: string }> = [];
     const uploader = new AttachmentUploader(
       env.app,
       { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
       queueStore,
-      { requestFn, settleDelayMs: 0, retryDelayBaseMs: 0 },
+      {
+        requestFn,
+        settleDelayMs: 0,
+        retryDelayBaseMs: 0,
+        onAdoptBaseline: (path, meta) => {
+          adopted.push({ path, size: meta.size, remoteVersion: meta.remoteVersion });
+        },
+      },
     );
 
     const result = await uploader.scanAndEnqueueLocalOnlyFiles();
@@ -635,13 +662,197 @@ describe("AttachmentUploader", () => {
       enqueued: 1,
       uploaded: 1,
       failed: 0,
+      refreshed: 0,
+      conflicts: 0,
       skippedRemoteExisting: 1,
+      skippedPending: 0,
       errors: [],
     });
     // Zero redundant HEAD requests after complete PROPFIND listing!
     expect(methods).toEqual(["PROPFIND", "PUT"]);
     expect(putUrls).toEqual(["https://dav.example.com/root/local-new.png"]);
     expect(env.renamedViaFileManager).toHaveLength(0);
+    // Same-size file with no baseline is adopted cleanly without conflict.
+    expect(adopted).toEqual([
+      {
+        path: "_ignore/assets/already-remote.png",
+        size: 100,
+        remoteVersion: "size:100",
+      },
+    ]);
+    expect(uploader.getConflicts()).toEqual([]);
+  });
+
+  it("reconcileConflictsForRule adopts same-size matches and flags mismatched sizes as unknown_remote conflicts", () => {
+    const env = createMockEnv({
+      "_ignore/assets/same.jpg": makeBytes(500, 1),
+      "_ignore/assets/diff.jpg": makeBytes(900, 2),
+    });
+    const adopted: string[] = [];
+    const uploader = new AttachmentUploader(
+      env.app,
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
+      new UploadQueueStore(createMemoryTable<PendingUploadRecord>()),
+      {
+        onAdoptBaseline: (path) => adopted.push(path),
+      },
+    );
+
+    const res = uploader.reconcileConflictsForRule(
+      webDavRule,
+      new Map([
+        [
+          "_ignore/assets/same.jpg",
+          { relativePath: "same.jpg", size: 500, etag: '"e1"' },
+        ],
+        [
+          "_ignore/assets/diff.jpg",
+          { relativePath: "diff.jpg", size: 400, etag: '"e2"' },
+        ],
+      ]),
+    );
+
+    expect(res).toEqual({ conflicts: 1, adopted: 1 });
+    expect(adopted).toEqual(["_ignore/assets/same.jpg"]);
+    expect(uploader.getConflicts().map((c) => [c.path, c.kind])).toEqual([
+      ["_ignore/assets/diff.jpg", "unknown_remote"],
+    ]);
+  });
+
+  it("fast-forwards offline edits, silently refreshes remote updates, and surfaces conflicts & weak versions", async () => {
+    const env = createMockEnv({
+      "_ignore/assets/ff.png": makeBytes(200, 1),
+      "_ignore/assets/remote-new.png": makeBytes(100, 2),
+      "_ignore/assets/both.png": makeBytes(220, 3),
+      "_ignore/assets/weak.png": makeBytes(250, 4),
+      "_ignore/assets/queued.png": makeBytes(300, 5),
+    });
+    const ffFile = env.tfiles.get("_ignore/assets/ff.png")!;
+    const remoteNewFile = env.tfiles.get("_ignore/assets/remote-new.png")!;
+    const bothFile = env.tfiles.get("_ignore/assets/both.png")!;
+    const weakFile = env.tfiles.get("_ignore/assets/weak.png")!;
+
+    const baselines = new Map<string, LruManagedEntry>([
+      [
+        ffFile.path,
+        {
+          accessedAt: 1,
+          size: 100,
+          mtime: ffFile.stat.mtime - 1000,
+          remoteUrl: "https://dav.example.com/root/ff.png",
+          remoteVersion: "etag:v1",
+        },
+      ],
+      [
+        remoteNewFile.path,
+        {
+          accessedAt: 1,
+          size: remoteNewFile.stat.size,
+          mtime: remoteNewFile.stat.mtime,
+          remoteUrl: "https://dav.example.com/root/remote-new.png",
+          remoteVersion: "etag:r1",
+        },
+      ],
+      [
+        bothFile.path,
+        {
+          accessedAt: 1,
+          size: 100,
+          mtime: bothFile.stat.mtime - 1000,
+          remoteUrl: "https://dav.example.com/root/both.png",
+          remoteVersion: "etag:b1",
+        },
+      ],
+      [
+        weakFile.path,
+        {
+          accessedAt: 1,
+          size: 100,
+          mtime: weakFile.stat.mtime - 1000,
+          remoteUrl: "https://dav.example.com/root/weak.png",
+          remoteVersion: "size:100",
+        },
+      ],
+    ]);
+
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+    queueStore.upsert({
+      path: "_ignore/assets/queued.png",
+      ruleId: webDavRule.id,
+      createdAt: Date.now(),
+      size: 300,
+      mtime: 1000,
+      inFlight: false,
+      attempts: 1,
+      lastError: "Timeout",
+    });
+
+    const propfindXml = `<?xml version="1.0" encoding="utf-8"?>
+      <D:multistatus xmlns:D="DAV:">
+        <D:response><D:href>/root/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+        <D:response><D:href>/root/ff.png</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>100</D:getcontentlength><D:getetag>"v1"</D:getetag></D:prop></D:propstat></D:response>
+        <D:response><D:href>/root/remote-new.png</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>120</D:getcontentlength><D:getetag>"r2"</D:getetag></D:prop></D:propstat></D:response>
+        <D:response><D:href>/root/both.png</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>150</D:getcontentlength><D:getetag>"b2"</D:getetag></D:prop></D:propstat></D:response>
+        <D:response><D:href>/root/weak.png</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>100</D:getcontentlength></D:prop></D:propstat></D:response>
+      </D:multistatus>`;
+
+    const putUrls: string[] = [];
+    const refreshedPaths: string[] = [];
+    const uploader = new AttachmentUploader(
+      env.app,
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
+      queueStore,
+      {
+        requestFn: async (req): Promise<RequestUrlResponse> => {
+          if (req.method === "PROPFIND") {
+            return { status: 207, headers: {}, text: propfindXml, json: null, arrayBuffer: new ArrayBuffer(0) };
+          }
+          if (req.method === "PUT") {
+            putUrls.push(req.url);
+            return { status: 200, headers: { ETag: '"v2"' }, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+          }
+          return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        },
+        getBaseline: (p) => baselines.get(p),
+        onRemoteUpdatedFile: async (f) => {
+          refreshedPaths.push(f.path);
+          return true;
+        },
+        settleDelayMs: 0,
+        retryDelayBaseMs: 0,
+      },
+    );
+
+    const res = await uploader.scanAndEnqueueLocalOnlyFiles();
+    expect(res).toEqual({
+      enqueued: 1,
+      uploaded: 1,
+      failed: 0,
+      refreshed: 1,
+      conflicts: 2,
+      skippedRemoteExisting: 0,
+      skippedPending: 1,
+      errors: [],
+    });
+    expect(putUrls).toEqual(["https://dav.example.com/root/ff.png"]);
+    expect(refreshedPaths).toEqual(["_ignore/assets/remote-new.png"]);
+    expect(uploader.getConflicts().map((c) => [c.path, c.kind])).toEqual([
+      ["_ignore/assets/both.png", "both_modified"],
+      ["_ignore/assets/weak.png", "weak_remote_version"],
+    ]);
+
+    // Explicit user override resolves conflict by force-overwriting remote.
+    const overrideStatus = await uploader.resolveConflictByUpload(bothFile.path);
+    expect(overrideStatus).toBe("uploaded");
+    expect(putUrls).toEqual([
+      "https://dav.example.com/root/ff.png",
+      "https://dav.example.com/root/both.png",
+    ]);
+    expect(uploader.getConflicts().map((c) => c.path)).toEqual([
+      "_ignore/assets/weak.png",
+    ]);
   });
 });
 
@@ -722,6 +933,7 @@ describe("Protection & persistent LRU integration", () => {
           size: cachedOld.stat.size,
           mtime: cachedOld.stat.mtime,
           remoteUrl: "https://dav.example.com/root/cached-old.png",
+          remoteVersion: "etag:old",
         },
       ],
       [
@@ -731,6 +943,7 @@ describe("Protection & persistent LRU integration", () => {
           size: cachedNew.stat.size,
           mtime: cachedNew.stat.mtime,
           remoteUrl: "https://dav.example.com/root/cached-new.png",
+          remoteVersion: "etag:new",
         },
       ],
     ]);
@@ -902,7 +1115,7 @@ describe("Protection & persistent LRU integration", () => {
     const fixedNow = new Date(2026, 11, 22, 18, 4, 16, 123).getTime();
     const uploader = new AttachmentUploader(
       env.app,
-      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule], overwriteExisting: false },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
       queueStore,
       {
         requestFn,
@@ -938,7 +1151,7 @@ describe("Protection & persistent LRU integration", () => {
     ).toBe(250);
   });
 
-  it("re-uploads newer version modified mid-flight under overwriteExisting: true with settleDelayMs: 0", async () => {
+  it("re-uploads newer version modified mid-flight with settleDelayMs: 0", async () => {
     const v1 = makeBytes(120, 1);
     const v2 = makeBytes(340, 2);
     const env = createMockEnv({
@@ -960,6 +1173,15 @@ describe("Protection & persistent LRU integration", () => {
     const requestFn = async (
       req: RequestUrlParam,
     ): Promise<RequestUrlResponse> => {
+      if (req.method === "PROPFIND") {
+        return {
+          status: 404,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
+      }
       if (req.method === "PUT") {
         const len = (req.body as ArrayBuffer).byteLength;
         if (putSizes.length === 0) {
@@ -969,7 +1191,7 @@ describe("Protection & persistent LRU integration", () => {
         putSizes.push(len);
         return {
           status: 201,
-          headers: {},
+          headers: { ETag: `"v${putSizes.length}"` },
           text: "",
           json: null,
           arrayBuffer: new ArrayBuffer(0),
@@ -986,7 +1208,7 @@ describe("Protection & persistent LRU integration", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule], overwriteExisting: true },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
       queueStore,
       { requestFn, settleDelayMs: 0, retryDelayBaseMs: 0 },
     );
@@ -1038,7 +1260,7 @@ describe("Protection & persistent LRU integration", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule], overwriteExisting: false },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
       queueStore,
       { requestFn, settleDelayMs: 0, retryDelayBaseMs: 0 },
     );
@@ -1212,7 +1434,7 @@ describe("Protection & persistent LRU integration", () => {
         secrets,
         settleDelayMs: 20,
         retryDelayBaseMs: 0,
-        requestFn: async (req) => {
+        requestFn: async (req): Promise<RequestUrlResponse> => {
           if (req.method === "GET") {
             const u = new URL(req.url);
             if (u.searchParams.get("delimiter") === "/") {
@@ -1265,7 +1487,7 @@ describe("Protection & persistent LRU integration", () => {
         secrets,
         settleDelayMs: 20,
         retryDelayBaseMs: 0,
-        requestFn: async (req) => {
+        requestFn: async (req): Promise<RequestUrlResponse> => {
           if (req.method === "GET") {
             const u = new URL(req.url);
             if (u.searchParams.get("delimiter") === "/") {
@@ -1357,7 +1579,7 @@ describe("Protection & persistent LRU integration", () => {
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...UPLOAD_ENABLED_SETTINGS, overwriteExisting: false, rules: [webDavRule] },
+      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
       queueStore,
       {
         settleDelayMs: 0,
@@ -1370,7 +1592,7 @@ describe("Protection & persistent LRU integration", () => {
             remoteUrl: info.remoteUrl,
           });
         },
-        requestFn: async (req) => {
+        requestFn: async (req): Promise<RequestUrlResponse> => {
           if (req.method === "PROPFIND") {
             if (req.url.endsWith("/crash-recovered.png")) {
               return {
@@ -1514,7 +1736,7 @@ describe("Protection & persistent LRU integration", () => {
         settleDelayMs: 0,
         retryDelayBaseMs: 0,
         now: () => fixedNow,
-        requestFn: async (req) => {
+        requestFn: async (req): Promise<RequestUrlResponse> => {
           if (req.method === "PROPFIND") return remoteStat207;
           if (req.method === "PUT") {
             putUrls.push(req.url);
@@ -1643,7 +1865,10 @@ describe("Protection & persistent LRU integration", () => {
       enqueued: 0,
       uploaded: 0,
       failed: 0,
+      refreshed: 0,
+      conflicts: 0,
       skippedRemoteExisting: 0,
+      skippedPending: 0,
       errors: [],
     });
 
@@ -1722,7 +1947,7 @@ describe("Protection & persistent LRU integration", () => {
       {
         settleDelayMs: 0,
         retryDelayBaseMs: 0,
-        requestFn: async (req) => {
+        requestFn: async (req): Promise<RequestUrlResponse> => {
           if (req.method === "PROPFIND") {
             releaseStat();
             await statGate;
@@ -1779,10 +2004,11 @@ describe("Protection & persistent LRU integration", () => {
     });
   });
 
-  it("uploads non-empty files renamed within the same rule folder and re-uploads in-place edits only when overwriteExisting is enabled", async () => {
+  it("uploads non-empty files renamed within the same rule folder and re-uploads in-place edits only when a baseline exists", async () => {
     const env = createMockEnv({
       "_ignore/assets/orig.png": makeBytes(150, 1),
       "_ignore/assets/edit-me.png": makeBytes(180, 2),
+      "_ignore/assets/unmanaged.png": makeBytes(180, 3),
     });
     const queueStore = new UploadQueueStore(
       createMemoryTable<PendingUploadRecord>(),
@@ -1805,7 +2031,7 @@ describe("Protection & persistent LRU integration", () => {
         putUrls.push(req.url);
         return {
           status: 201,
-          headers: {},
+          headers: { ETag: '"etag-1"' },
           text: "",
           json: null,
           arrayBuffer: new ArrayBuffer(0),
@@ -1824,11 +2050,24 @@ describe("Protection & persistent LRU integration", () => {
       env.app,
       {
         ...UPLOAD_ENABLED_SETTINGS,
-        overwriteExisting: false,
         rules: [webDavRule],
       },
       queueStore,
-      { requestFn, settleDelayMs: 0, retryDelayBaseMs: 0 },
+      {
+        requestFn,
+        settleDelayMs: 0,
+        retryDelayBaseMs: 0,
+        getBaseline: (path) =>
+          path === "_ignore/assets/edit-me.png"
+            ? {
+                accessedAt: 1,
+                size: 180,
+                mtime: 1,
+                remoteUrl: "https://dav.example.com/root/edit-me.png",
+                remoteVersion: "etag:v0",
+              }
+            : undefined,
+      },
     );
 
     // 1. Renaming a non-empty file within the same rule folder uploads under the new name.
@@ -1842,19 +2081,14 @@ describe("Protection & persistent LRU integration", () => {
       "https://dav.example.com/root/renamed-inside.png",
     ]);
 
-    // 2. With overwriteExisting=false, in-place modify on an existing non-queued file does NOT upload.
-    env.setFile("_ignore/assets/edit-me.png", makeBytes(220, 3));
-    uploader.onFileModified(env.tfiles.get("_ignore/assets/edit-me.png")!);
-    expect(uploader.isPathPending("_ignore/assets/edit-me.png")).toBe(false);
+    // 2. Unmanaged file without baseline does NOT auto-upload on modify.
+    env.setFile("_ignore/assets/unmanaged.png", makeBytes(220, 4));
+    uploader.onFileModified(env.tfiles.get("_ignore/assets/unmanaged.png")!);
+    expect(uploader.isPathPending("_ignore/assets/unmanaged.png")).toBe(false);
     expect(putUrls).toHaveLength(1);
 
-    // 3. With overwriteExisting=true, in-place modify re-uploads directly.
-    uploader.updateSettings({
-      ...UPLOAD_ENABLED_SETTINGS,
-      overwriteExisting: true,
-      rules: [webDavRule],
-    });
-    env.setFile("_ignore/assets/edit-me.png", makeBytes(260, 4));
+    // 3. Managed file with baseline IS enqueued on modify (and fast-forwards when remote matches or absent).
+    env.setFile("_ignore/assets/edit-me.png", makeBytes(260, 5));
     uploader.onFileModified(env.tfiles.get("_ignore/assets/edit-me.png")!);
     await waitUntil(
       () => !uploader.isPathPending("_ignore/assets/edit-me.png"),

@@ -18,11 +18,17 @@ import {
   redactRuleSecrets,
   type SecretResolver,
 } from "../core/secrets";
-import type { UploadQueueStore } from "../storage";
+import type {
+  LruManagedEntry,
+  ManagedFileFingerprint,
+  UploadQueueStore,
+} from "../storage";
 import type { AttachmentsOnDemandSettings, FolderRule } from "../core/types";
 import { InternalWriteSuppressor } from "../core/write-suppressor";
+import type { RemoteEntry } from "../providers/types";
+import { classifyExistingRemoteFile } from "./conflict";
 import { RemoteExistenceResolver } from "./remote-existence";
-import type { UploadStats, UploadStatus } from "./types";
+import type { ConflictRecord, UploadStats, UploadStatus } from "./types";
 import {
   executeUploadTask,
   type UploadedFileMetadata,
@@ -57,7 +63,11 @@ export interface AttachmentUploaderOptions {
   /** Optional clock override for deterministic conflict timestamp testing. */
   now?: () => number;
   log?: (msg: string, ...args: unknown[]) => void;
+  getBaseline?: (path: string) => LruManagedEntry | undefined;
+  onAdoptBaseline?: (path: string, meta: ManagedFileFingerprint) => void;
   onQueueChange?: (stats: UploadStats) => void;
+  onConflictsChange?: (conflicts: ConflictRecord[]) => void;
+  onRemoteUpdatedFile?: (file: TFile) => Promise<boolean>;
   onFileRenamed?: (oldPath: string, newPath: string) => void;
   onFileUploaded?: (info: UploadedFileMetadata) => void;
 }
@@ -73,13 +83,21 @@ export class AttachmentUploader {
   private readonly retryDelayBaseMs?: number;
   private readonly now?: () => number;
   private readonly logFn: (msg: string, ...args: unknown[]) => void;
+  private readonly getBaseline?: (path: string) => LruManagedEntry | undefined;
+  private readonly onAdoptBaseline?: (
+    path: string,
+    meta: ManagedFileFingerprint,
+  ) => void;
   private readonly onQueueChange?: (stats: UploadStats) => void;
+  private readonly onConflictsChange?: (conflicts: ConflictRecord[]) => void;
+  private readonly onRemoteUpdatedFile?: (file: TFile) => Promise<boolean>;
   private readonly onFileRenamedCb?: (oldPath: string, newPath: string) => void;
   private readonly onFileUploadedCb?: (info: UploadedFileMetadata) => void;
   private readonly existenceResolver: RemoteExistenceResolver;
   private readonly taskContext: UploadTaskContext;
 
   private readonly activeUploads = new Map<string, Promise<UploadStatus>>();
+  private readonly conflicts = new Map<string, ConflictRecord>();
   private readonly settleTimers = new Map<
     string,
     { timer: ReturnType<typeof setTimeout>; checks: number }
@@ -111,7 +129,11 @@ export class AttachmentUploader {
     this.retryDelayBaseMs = options.retryDelayBaseMs;
     this.now = options.now;
     this.logFn = options.log ?? (() => {});
+    this.getBaseline = options.getBaseline;
+    this.onAdoptBaseline = options.onAdoptBaseline;
     this.onQueueChange = options.onQueueChange;
+    this.onConflictsChange = options.onConflictsChange;
+    this.onRemoteUpdatedFile = options.onRemoteUpdatedFile;
     this.onFileRenamedCb = options.onFileRenamed;
     this.onFileUploadedCb = options.onFileUploaded;
     this.wasUploadAllowed = settings.allowUpload;
@@ -141,8 +163,11 @@ export class AttachmentUploader {
       now: this.now,
       isDestroyed: () => this.destroyed,
       log: this.logFn,
+      getBaseline: this.getBaseline,
       onFileRenamed: this.onFileRenamedCb,
       onFileUploaded: this.onFileUploadedCb,
+      onConflict: (conflict) => this.recordConflict(conflict),
+      onConflictResolved: (path) => this.clearConflict(path),
       onErrorNotice: (fileName, reason) =>
         this.maybeShowErrorNotice(fileName, reason),
     };
@@ -175,6 +200,10 @@ export class AttachmentUploader {
     return this.queueStore.has(path) || this.activeUploads.has(path);
   }
 
+  getActiveUploadPaths(): string[] {
+    return Array.from(this.activeUploads.keys()).sort();
+  }
+
   getStats(): UploadStats {
     const records = this.queueStore.list();
     let failed = 0;
@@ -197,6 +226,48 @@ export class AttachmentUploader {
 
   private emitQueueChange(): void {
     this.onQueueChange?.(this.getStats());
+  }
+
+  private emitConflictsChange(): void {
+    this.onConflictsChange?.(this.getConflicts());
+  }
+
+  getConflicts(): ConflictRecord[] {
+    return Array.from(this.conflicts.values()).sort((a, b) =>
+      a.path.localeCompare(b.path),
+    );
+  }
+
+  private recordConflict(conflict: ConflictRecord): void {
+    this.conflicts.set(conflict.path, conflict);
+    this.emitConflictsChange();
+  }
+
+  clearConflict(path: string): boolean {
+    if (!this.conflicts.delete(path)) return false;
+    this.emitConflictsChange();
+    return true;
+  }
+
+  async resolveConflictByUpload(path: string): Promise<UploadStatus> {
+    const abstract = this.app.vault.getAbstractFileByPath(path);
+    if (!(abstract instanceof TFile) || abstract.stat.size <= 0) {
+      this.clearConflict(path);
+      return "skipped";
+    }
+    const enqueued = this.enqueueFile(abstract, {
+      immediate: true,
+      skipRemoteCheck: true,
+      forceOverwrite: true,
+    });
+    if (!enqueued) return "skipped";
+    const task = this.activeUploads.get(path);
+    if (!task) return "skipped";
+    const status = await task;
+    if (status === "uploaded") {
+      this.clearConflict(path);
+    }
+    return status;
   }
 
   private matchRule(filePath: string): FolderRule | null {
@@ -258,13 +329,13 @@ export class AttachmentUploader {
       return;
     }
 
-    // When overwriteExisting is enabled, in-place edits (or overwriting a 0-byte placeholder)
-    // can safely overwrite the remote object without renaming the file under an open editor.
+    // For files with a known remote baseline, enqueue in-place edits so executeUploadTask
+    // can fast-forward when remoteVersion matches or surface a conflict otherwise.
     if (
       this.settings.allowUpload &&
-      this.settings.overwriteExisting &&
       file.stat.size > 0 &&
-      this.matchRule(file.path)
+      this.matchRule(file.path) &&
+      this.getBaseline?.(file.path)
     ) {
       this.enqueueFile(file);
     }
@@ -273,6 +344,7 @@ export class AttachmentUploader {
   onFileDeleted(path: string): void {
     this.recentZeroByteCreates.delete(path);
     this.cancelSettleTimer(path);
+    this.clearConflict(path);
     if (this.queueStore.delete(path)) {
       this.logFn("Removed pending upload record for deleted file:", path);
       this.emitQueueChange();
@@ -288,6 +360,8 @@ export class AttachmentUploader {
     ) {
       return;
     }
+    this.clearConflict(oldPath);
+    this.clearConflict(file.path);
     if (!(file instanceof TFile)) return;
 
     const hadPending = this.queueStore.has(oldPath);
@@ -328,7 +402,11 @@ export class AttachmentUploader {
 
   enqueueFile(
     file: TFile,
-    options: { immediate?: boolean; skipRemoteCheck?: boolean } = {},
+    options: {
+      immediate?: boolean;
+      skipRemoteCheck?: boolean;
+      forceOverwrite?: boolean;
+    } = {},
   ): boolean {
     if (this.destroyed || !this.settings.allowUpload || file.stat.size <= 0)
       return false;
@@ -362,6 +440,7 @@ export class AttachmentUploader {
     if (options.immediate || this.settleDelayMs === 0) {
       void this.triggerUploadForPath(file.path, {
         skipRemoteCheck: options.skipRemoteCheck,
+        forceOverwrite: options.forceOverwrite,
       });
     } else {
       this.scheduleSettle(file.path, 0);
@@ -423,7 +502,7 @@ export class AttachmentUploader {
 
   private triggerUploadForPath(
     path: string,
-    options: { skipRemoteCheck?: boolean } = {},
+    options: { skipRemoteCheck?: boolean; forceOverwrite?: boolean } = {},
   ): Promise<UploadStatus> {
     const existing = this.activeUploads.get(path);
     if (existing) return existing;
@@ -511,18 +590,86 @@ export class AttachmentUploader {
   }
 
   /**
-   * Scans enabled rules against remote listings and enqueues non-empty
-   * local-only files that do not yet exist on remote when allowUpload is enabled.
+   * Read-only conflict detection using a completed remote listing (e.g. from placeholder sync).
+   * Never uploads or overwrites files; adopts same-size baseline matches and refreshes conflicts.
+   */
+  reconcileConflictsForRule(
+    rule: FolderRule,
+    remoteByPath: ReadonlyMap<string, RemoteEntry>,
+  ): { conflicts: number; adopted: number } {
+    for (const [conflictPath, rec] of Array.from(this.conflicts.entries())) {
+      if (rec.ruleId === rule.id) {
+        this.conflicts.delete(conflictPath);
+      }
+    }
+
+    let conflicts = 0;
+    let adopted = 0;
+    for (const { file } of iterRuleFiles(
+      this.app.vault.getFiles(),
+      rule,
+      this.settings.extensions,
+      this.settings.rules,
+    )) {
+      if (this.destroyed || file.stat.size <= 0) continue;
+      if (this.isPathPending(file.path)) continue;
+
+      const remoteEntry = remoteByPath.get(file.path);
+      if (!remoteEntry) continue;
+
+      const target = resolveRemoteTarget(file.path, this.settings.rules);
+      if (!target) continue;
+
+      const classification = classifyExistingRemoteFile({
+        path: file.path,
+        ruleId: rule.id,
+        localStat: file.stat,
+        remoteUrl: target.remoteUrl,
+        remoteEntry,
+        baseline: this.getBaseline?.(file.path),
+        now: this.now ? this.now() : Date.now(),
+      });
+
+      if (classification.kind === "adopt_baseline") {
+        this.onAdoptBaseline?.(file.path, {
+          size: file.stat.size,
+          mtime: file.stat.mtime,
+          remoteUrl: target.remoteUrl,
+          remoteVersion: classification.remoteVersion,
+        });
+        adopted++;
+      } else if (classification.kind === "conflict") {
+        this.conflicts.set(file.path, classification.conflict);
+        conflicts++;
+      }
+    }
+
+    this.emitConflictsChange();
+    return { conflicts, adopted };
+  }
+
+  /**
+   * Scans enabled rules against remote listings:
+   * - Uploads local-only files missing on remote (without redundant stat RTT).
+   * - Adopts same-size matches when no local baseline exists yet.
+   * - Fast-forwards offline local edits when remoteVersion matches a strong baseline.
+   * - Silently refreshes local files when remote changed and local is untouched.
+   * - Records conflicts (both_modified, unknown_remote, weak_remote_version) without overwriting.
    */
   async scanAndEnqueueLocalOnlyFiles(): Promise<{
     enqueued: number;
     uploaded: number;
     failed: number;
+    refreshed: number;
+    conflicts: number;
     skippedRemoteExisting: number;
+    skippedPending: number;
     errors: string[];
   }> {
     let enqueued = 0;
+    let refreshed = 0;
     let skippedRemoteExisting = 0;
+    let skippedPending = 0;
     const errors: string[] = [];
 
     if (!this.settings.allowUpload) {
@@ -530,13 +677,17 @@ export class AttachmentUploader {
         enqueued,
         uploaded: 0,
         failed: 0,
+        refreshed,
+        conflicts: this.conflicts.size,
         skippedRemoteExisting,
+        skippedPending,
         errors,
       };
     }
 
     const enabledRules = this.settings.rules.filter((r) => r.enabled);
     const tasks: Array<Promise<UploadStatus>> = [];
+    const refreshTasks: Array<Promise<void>> = [];
 
     for (const rule of enabledRules) {
       if (this.destroyed) break;
@@ -560,9 +711,17 @@ export class AttachmentUploader {
         continue;
       }
 
-      const remotePaths = new Set(
-        listResult.entries.map((e) => `${localFolder}/${e.relativePath}`),
-      );
+      const remoteByPath = new Map<string, RemoteEntry>();
+      for (const entry of listResult.entries) {
+        remoteByPath.set(`${localFolder}/${entry.relativePath}`, entry);
+      }
+
+      // Drop stale conflicts for this rule before re-recording current ones.
+      for (const [conflictPath, rec] of Array.from(this.conflicts.entries())) {
+        if (rec.ruleId === rule.id) {
+          this.conflicts.delete(conflictPath);
+        }
+      }
 
       for (const { file } of iterRuleFiles(
         this.app.vault.getFiles(),
@@ -573,28 +732,93 @@ export class AttachmentUploader {
         if (this.destroyed) break;
         if (file.stat.size <= 0) continue;
 
-        if (remotePaths.has(file.path)) {
-          skippedRemoteExisting++;
+        if (this.isPathPending(file.path)) {
+          skippedPending++;
           continue;
         }
-        if (this.isPathPending(file.path)) continue;
 
-        // Remote absence was just confirmed by a complete provider.list() — skip redundant stat RTT.
-        if (
-          this.enqueueFile(file, { immediate: true, skipRemoteCheck: true })
-        ) {
-          enqueued++;
-          const active = this.activeUploads.get(file.path);
-          if (active) tasks.push(active);
+        const remoteEntry = remoteByPath.get(file.path);
+        if (!remoteEntry) {
+          // Remote absence was just confirmed by a complete provider.list() — skip redundant stat RTT.
+          if (
+            this.enqueueFile(file, { immediate: true, skipRemoteCheck: true })
+          ) {
+            enqueued++;
+            const active = this.activeUploads.get(file.path);
+            if (active) tasks.push(active);
+          }
+          continue;
+        }
+
+        const target = resolveRemoteTarget(file.path, this.settings.rules);
+        if (!target) continue;
+
+        const classification = classifyExistingRemoteFile({
+          path: file.path,
+          ruleId: rule.id,
+          localStat: file.stat,
+          remoteUrl: target.remoteUrl,
+          remoteEntry,
+          baseline: this.getBaseline?.(file.path),
+          now: this.now ? this.now() : Date.now(),
+        });
+
+        switch (classification.kind) {
+          case "adopt_baseline":
+            this.onAdoptBaseline?.(file.path, {
+              size: file.stat.size,
+              mtime: file.stat.mtime,
+              remoteUrl: target.remoteUrl,
+              remoteVersion: classification.remoteVersion,
+            });
+            skippedRemoteExisting++;
+            break;
+          case "synced":
+            skippedRemoteExisting++;
+            break;
+          case "remote_updated":
+            if (this.onRemoteUpdatedFile) {
+              refreshTasks.push(
+                this.onRemoteUpdatedFile(file).then((ok) => {
+                  if (ok) refreshed++;
+                }),
+              );
+            } else {
+              skippedRemoteExisting++;
+            }
+            break;
+          case "fast_forward_upload":
+            if (
+              this.enqueueFile(file, {
+                immediate: true,
+                skipRemoteCheck: true,
+                forceOverwrite: true,
+              })
+            ) {
+              enqueued++;
+              const active = this.activeUploads.get(file.path);
+              if (active) tasks.push(active);
+            }
+            break;
+          case "conflict":
+            this.conflicts.set(file.path, classification.conflict);
+            break;
         }
       }
     }
 
-    const outcomes = await Promise.all(tasks);
+    this.emitConflictsChange();
+    const [outcomes] = await Promise.all([
+      Promise.all(tasks),
+      Promise.all(refreshTasks),
+    ]);
     return {
       enqueued,
       ...countUploadOutcomes(outcomes),
+      refreshed,
+      conflicts: this.conflicts.size,
       skippedRemoteExisting,
+      skippedPending,
       errors,
     };
   }

@@ -67,6 +67,7 @@ export class RemoteExistenceResolver {
     ruleId: string,
     relativePath: string,
     byteLength: number,
+    meta?: { etag?: string; lastModified?: string },
   ): void {
     const parentDir = getParentRelativeDir(relativePath);
     const snap = this.dirSnapshots.get(this.getDirSnapshotKey(ruleId, parentDir));
@@ -74,6 +75,8 @@ export class RemoteExistenceResolver {
       snap.entries.set(relativePath, {
         exists: true,
         contentLength: byteLength,
+        etag: meta?.etag,
+        lastModified: meta?.lastModified,
       });
     }
   }

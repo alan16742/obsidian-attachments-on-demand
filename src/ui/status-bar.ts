@@ -9,45 +9,57 @@ export class UploadStatusBar {
     this.el.addEventListener("click", onClick);
   }
 
-  render(stats: UploadStats, allowUpload: boolean): void {
-    if (stats.pending === 0 && stats.active === 0 && !stats.persistError) {
+  render(
+    stats: UploadStats,
+    allowUpload: boolean,
+    activeDownloadCount = 0,
+  ): void {
+    const hasUpload = stats.pending > 0 || stats.active > 0;
+    if (!hasUpload && activeDownloadCount === 0 && !stats.persistError) {
       this.el.setText("");
       this.el.style.display = "none";
       return;
     }
 
     this.el.style.display = "";
+    const parts: string[] = [];
+    if (activeDownloadCount > 0) {
+      parts.push(`↓ ${activeDownloadCount}`);
+    }
     const failedTotal = stats.failed + stats.blocked;
     if (stats.persistError) {
-      this.el.setText(`AOD ↑ ${stats.pending} (save failed)`);
+      parts.push(`↑ ${stats.pending} (save failed)`);
       this.el.setAttribute(
         "title",
-        `Attachments On-Demand: failed to save upload queue (${stats.persistError}). Click to retry.`,
+        `Attachments On-Demand: failed to save upload queue (${stats.persistError}). Click to open AOD Sync panel.`,
       );
-    } else if (!allowUpload && stats.active === 0) {
-      this.el.setText(`AOD ↑ ${stats.pending} (paused)`);
+    } else if (hasUpload && !allowUpload && stats.active === 0) {
+      parts.push(`↑ ${stats.pending} (paused)`);
       this.el.setAttribute(
         "title",
-        "Attachments On-Demand: uploads paused (enable Allow uploads or clear pending queue)",
+        "Attachments On-Demand: uploads paused. Click to open AOD Sync panel.",
       );
-    } else if (failedTotal > 0) {
-      this.el.setText(`AOD ↑ ${stats.pending} (${failedTotal} failed)`);
+    } else if (hasUpload && failedTotal > 0) {
+      parts.push(`↑ ${stats.pending} (${failedTotal} failed)`);
       this.el.setAttribute(
         "title",
-        "Attachments On-Demand: click to retry pending uploads",
+        "Attachments On-Demand: click to open AOD Sync panel.",
       );
-    } else if (stats.active > 0) {
-      this.el.setText(`AOD ↑ ${stats.pending}`);
+    } else if (hasUpload) {
+      parts.push(`↑ ${stats.pending}`);
       this.el.setAttribute(
         "title",
-        "Attachments On-Demand: uploading attachments",
+        stats.active > 0
+          ? "Attachments On-Demand: uploading attachments. Click to open AOD Sync panel."
+          : "Attachments On-Demand: uploads queued. Click to open AOD Sync panel.",
       );
     } else {
-      this.el.setText(`AOD ↑ ${stats.pending}`);
       this.el.setAttribute(
         "title",
-        "Attachments On-Demand: uploads queued (click to start now)",
+        "Attachments On-Demand: downloading attachments. Click to open AOD Sync panel.",
       );
     }
+
+    this.el.setText(`AOD ${parts.join(" ")}`);
   }
 }

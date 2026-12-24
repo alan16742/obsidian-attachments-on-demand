@@ -37,10 +37,21 @@ import { enforceLocalCacheLimit } from "./cache";
 
 const RECENT_HYDRATION_GRACE_MS = 10_000;
 
+export interface ActiveDownloadInfo {
+  path: string;
+  name: string;
+  downloadedBytes: number;
+  totalBytes: number;
+}
+
 export interface PlaceholderHydratorOptions {
   lruStore?: LruAccessStore;
   suppressor?: InternalWriteSuppressor;
   isPendingUpload?: (path: string) => boolean;
+  onDownloadsChange?: (
+    downloads: ActiveDownloadInfo[],
+    listChanged: boolean,
+  ) => void;
 }
 
 export class PlaceholderHydrator {
@@ -55,6 +66,12 @@ export class PlaceholderHydrator {
   private readonly lruStore: LruAccessStore;
   private readonly suppressor?: InternalWriteSuppressor;
   private readonly isPendingUpload?: (path: string) => boolean;
+  private readonly onDownloadsChange?: (
+    downloads: ActiveDownloadInfo[],
+    listChanged: boolean,
+  ) => void;
+  private readonly activeDownloads = new Map<string, ActiveDownloadInfo>();
+  private readonly lastProgressEmitAt = new Map<string, number>();
   private readonly recentlyHydratedAt = new Map<string, number>();
   private readonly activeTempPaths = new Set<string>();
   private evictionQueue: Promise<void> = Promise.resolve();
@@ -81,6 +98,7 @@ export class PlaceholderHydrator {
       new LruAccessStore(createMemoryTable<LruManagedEntry>());
     this.suppressor = options.suppressor;
     this.isPendingUpload = options.isPendingUpload;
+    this.onDownloadsChange = options.onDownloadsChange;
     this.limiter = new ConcurrencyLimiter(
       () => this.settings.maxConcurrentFiles,
     );
@@ -122,11 +140,12 @@ export class PlaceholderHydrator {
   }
 
   /**
-   * Returns true if a persisted managed record should be preserved.
-   * Keeps entries for temporarily disabled rules or rules awaiting secrets
-   * as long as the local file fingerprint (and configured remote URL) still match.
+   * Returns true if a persisted baseline record should be kept in `lru_access`.
+   * Clean entries match local `{ size, mtime, remoteUrl }`; locally edited entries
+   * keep their remote baseline for conflict/fast-forward checks (eviction and
+   * dehydration still require `isLruManagedMatch` and therefore skip them).
    */
-  private isManagedEntryStillValid(
+  private isBaselineEntryStillValid(
     filePath: string,
     stat: { size: number; mtime: number },
     entry: LruManagedEntry,
@@ -136,7 +155,7 @@ export class PlaceholderHydrator {
     }
     const target = resolveRemoteTarget(filePath, this.settings.rules);
     if (target) {
-      return isLruManagedMatch(entry, stat, target.remoteUrl);
+      return entry.remoteUrl === target.remoteUrl;
     }
     const covering = findLongestMatchingRule(filePath, this.settings.rules, {
       includeDisabled: true,
@@ -147,7 +166,7 @@ export class PlaceholderHydrator {
       covering.relativePath,
     );
     if (expectedUrl) {
-      return isLruManagedMatch(entry, stat, expectedUrl);
+      return entry.remoteUrl === expectedUrl;
     }
     return (
       entry.size === stat.size &&
@@ -158,10 +177,12 @@ export class PlaceholderHydrator {
   private touchIfManaged(file: TFile): void {
     const entry = this.lruStore.get(file.path);
     if (!entry) return;
-    if (this.isManagedEntryStillValid(file.path, file.stat, entry)) {
-      this.lruStore.touch(file.path, Date.now());
-    } else {
+    if (!this.isBaselineEntryStillValid(file.path, file.stat, entry)) {
       this.lruStore.delete(file.path);
+      return;
+    }
+    if (entry.size === file.stat.size && Math.round(entry.mtime) === Math.round(file.stat.mtime)) {
+      this.lruStore.touch(file.path, Date.now());
     }
   }
 
@@ -221,6 +242,48 @@ export class PlaceholderHydrator {
     }
   }
 
+  getActiveDownloads(): ActiveDownloadInfo[] {
+    return Array.from(this.activeDownloads.values()).sort((a, b) =>
+      a.path.localeCompare(b.path),
+    );
+  }
+
+  private emitDownloads(listChanged: boolean): void {
+    this.onDownloadsChange?.(this.getActiveDownloads(), listChanged);
+  }
+
+  private startActiveDownload(file: TFile): void {
+    const isNew = !this.activeDownloads.has(file.path);
+    this.activeDownloads.set(file.path, {
+      path: file.path,
+      name: file.name,
+      downloadedBytes: 0,
+      totalBytes: 0,
+    });
+    this.lastProgressEmitAt.set(file.path, Date.now());
+    this.emitDownloads(isNew);
+  }
+
+  private updateActiveDownload(path: string, p: DownloadProgress): void {
+    const existing = this.activeDownloads.get(path);
+    if (!existing || this.destroyed) return;
+    existing.downloadedBytes = p.downloadedBytes;
+    existing.totalBytes = p.totalBytes;
+    const now = Date.now();
+    const last = this.lastProgressEmitAt.get(path) ?? 0;
+    if (p.downloadedBytes >= p.totalBytes || now - last >= 150) {
+      this.lastProgressEmitAt.set(path, now);
+      this.emitDownloads(false);
+    }
+  }
+
+  private finishActiveDownload(path: string): void {
+    this.lastProgressEmitAt.delete(path);
+    if (this.activeDownloads.delete(path)) {
+      this.emitDownloads(true);
+    }
+  }
+
   getStats(): { pending: number; failed: number } {
     return {
       pending: this.pending.size,
@@ -230,6 +293,10 @@ export class PlaceholderHydrator {
 
   getManagedEntries(): ReadonlyMap<string, LruManagedEntry> {
     return this.lruStore.asReadonlyMap();
+  }
+
+  getBaseline(path: string): LruManagedEntry | undefined {
+    return this.lruStore.get(path);
   }
 
   markFileManaged(
@@ -262,8 +329,8 @@ export class PlaceholderHydrator {
   }
 
   /**
-   * Validates persisted managed-cache records against the live vault and drops
-   * entries whose files were deleted, dehydrated, modified offline, or removed from rules.
+   * Validates persisted baseline records against the live vault and drops
+   * entries whose files were deleted, dehydrated, or removed from rules.
    * Must only be called after Obsidian finishes indexing the vault (`onLayoutReady`).
    */
   reconcileManagedCache(): number {
@@ -271,7 +338,7 @@ export class PlaceholderHydrator {
     const removed = this.lruStore.prune((path, entry) => {
       const abstract = this.app.vault.getAbstractFileByPath(path);
       if (!(abstract instanceof TFile)) return false;
-      return this.isManagedEntryStillValid(path, abstract.stat, entry);
+      return this.isBaselineEntryStillValid(path, abstract.stat, entry);
     });
     if (removed > 0) {
       this.log(`Pruned ${removed} stale managed cache record(s)`);
@@ -292,8 +359,12 @@ export class PlaceholderHydrator {
     const target = isExtensionAllowed(file.path, this.settings.extensions)
       ? resolveRemoteTarget(file.path, this.settings.rules)
       : null;
-    if (!target || !isLruManagedMatch(entry, file.stat, target.remoteUrl)) {
+    if (!target || entry.remoteUrl !== target.remoteUrl || file.stat.size <= 0) {
       this.onFileDehydrated(file.path);
+      return;
+    }
+    if (!isLruManagedMatch(entry, file.stat, target.remoteUrl)) {
+      this.recentlyHydratedAt.delete(file.path);
     }
   }
 
@@ -397,38 +468,140 @@ export class PlaceholderHydrator {
     return result;
   }
 
+  /**
+   * Reconciles disk stat after a download finishes, updates the baseline record
+   * in `lru_access`, and records the recent-hydration grace timestamp.
+   */
+  private async commitDownload(
+    file: TFile,
+    target: ResolvedRemoteTarget,
+    bytesWritten: number,
+    remoteVersion?: string,
+  ): Promise<TFile> {
+    const latestAbs = this.app.vault.getAbstractFileByPath(file.path);
+    const latestFile = latestAbs instanceof TFile ? latestAbs : file;
+
+    let managedSize = latestFile.stat.size;
+    let managedMtime = latestFile.stat.mtime;
+    try {
+      const diskStat = await this.app.vault.adapter.stat(latestFile.path);
+      if (diskStat && diskStat.size === bytesWritten) {
+        managedSize = diskStat.size;
+        managedMtime = diskStat.mtime;
+      }
+    } catch {
+      // Fall back to latestFile.stat if adapter.stat is unavailable.
+    }
+
+    const now = Date.now();
+    this.failed.delete(latestFile.path);
+    if (managedSize > 0 && managedSize === bytesWritten) {
+      this.lruStore.markManaged(
+        latestFile.path,
+        {
+          size: managedSize,
+          mtime: managedMtime,
+          remoteUrl: target.remoteUrl,
+          remoteVersion,
+        },
+        now,
+      );
+    }
+    this.recentlyHydratedAt.set(latestFile.path, now);
+    this.scheduleCacheEviction(latestFile.path);
+    return latestFile;
+  }
+
+  /**
+   * Re-downloads a file from remote, overwriting the local copy and refreshing its
+   * baseline record (used for silent remote updates and conflict resolution).
+   */
+  async overwriteLocalFromRemote(
+    file: TFile,
+  ): Promise<{ ok: boolean; error?: string; remoteVersion?: string }> {
+    if (this.destroyed) {
+      return { ok: false, error: "Plugin is unloading" };
+    }
+    if (this.pending.has(file.path) || this.isPendingUpload?.(file.path)) {
+      return { ok: false, error: "File has an active or pending transfer" };
+    }
+    const target = resolveRemoteTarget(file.path, this.settings.rules);
+    if (!target) {
+      return { ok: false, error: "No enabled rule matches this file" };
+    }
+
+    let resolveOutcome!: (res: {
+      ok: boolean;
+      error?: string;
+      remoteVersion?: string;
+    }) => void;
+    const task = (async () => {
+      await this.limiter.acquire();
+      try {
+        if (this.destroyed) {
+          resolveOutcome({ ok: false, error: "Plugin is unloading" });
+          return;
+        }
+        const latestAbs = this.app.vault.getAbstractFileByPath(file.path);
+        const currentFile = latestAbs instanceof TFile ? latestAbs : file;
+        this.startActiveDownload(currentFile);
+
+        const result = await downloadAndHydrateFile(
+          currentFile,
+          target.remoteUrl,
+          target.rule,
+          {
+            vault: this.app.vault,
+            settings: this.settings,
+            isCancelled: () => this.destroyed,
+            log: (m, ...a) => this.log(m, ...a),
+            onProgress: (p) => this.updateActiveDownload(currentFile.path, p),
+            requestFn: this.requestFn,
+            secrets: this.secrets,
+            activeTempPaths: this.activeTempPaths,
+            suppressor: this.suppressor,
+          },
+        );
+
+        await this.commitDownload(
+          currentFile,
+          target,
+          result.bytesWritten,
+          result.remoteVersion,
+        );
+        resolveOutcome({ ok: true, remoteVersion: result.remoteVersion });
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        resolveOutcome({ ok: false, error: reason });
+      } finally {
+        this.finishActiveDownload(file.path);
+        this.limiter.release();
+      }
+    })();
+
+    const outcomePromise = new Promise<{
+      ok: boolean;
+      error?: string;
+      remoteVersion?: string;
+    }>((resolve) => {
+      resolveOutcome = resolve;
+    });
+
+    this.pending.set(
+      file.path,
+      task.finally(() => {
+        this.pending.delete(file.path);
+      }),
+    );
+    return outcomePromise;
+  }
+
   private async hydrate(
     file: TFile,
     target: ResolvedRemoteTarget,
     sentinel: string,
     original: (file: TFile) => string,
   ): Promise<void> {
-    let progressNotice: Notice | null = null;
-    const hideProgressNotice = (): void => {
-      if (progressNotice) {
-        try {
-          progressNotice.hide();
-        } catch {
-          // Ignore in unit tests.
-        }
-        progressNotice = null;
-      }
-    };
-
-    const formatMiB = (bytes: number): string =>
-      `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
-
-    const onProgress = (p: DownloadProgress): void => {
-      if (this.destroyed) return;
-      const pct = Math.round((p.downloadedBytes / p.totalBytes) * 100);
-      const msg = `Downloading ${file.name}: ${pct}% (${formatMiB(p.downloadedBytes)} / ${formatMiB(p.totalBytes)})`;
-      if (!progressNotice) {
-        progressNotice = new Notice(msg, 0);
-      } else if (typeof progressNotice.setMessage === "function") {
-        progressNotice.setMessage(msg);
-      }
-    };
-
     try {
       await this.limiter.acquire();
       try {
@@ -445,6 +618,7 @@ export class PlaceholderHydrator {
           return;
         }
 
+        this.startActiveDownload(currentFile);
         const result = await downloadAndHydrateFile(
           currentFile,
           target.remoteUrl,
@@ -454,7 +628,7 @@ export class PlaceholderHydrator {
             settings: this.settings,
             isCancelled: () => this.destroyed,
             log: (m, ...a) => this.log(m, ...a),
-            onProgress,
+            onProgress: (p) => this.updateActiveDownload(currentFile.path, p),
             requestFn: this.requestFn,
             secrets: this.secrets,
             activeTempPaths: this.activeTempPaths,
@@ -462,40 +636,14 @@ export class PlaceholderHydrator {
           },
         );
 
-        hideProgressNotice();
+        this.finishActiveDownload(currentFile.path);
 
-        const latestAbstract = this.app.vault.getAbstractFileByPath(
-          currentFile.path,
+        const latestFile = await this.commitDownload(
+          currentFile,
+          target,
+          result.bytesWritten,
+          result.remoteVersion,
         );
-        const latestFile =
-          latestAbstract instanceof TFile ? latestAbstract : currentFile;
-
-        let managedSize = latestFile.stat.size;
-        let managedMtime = latestFile.stat.mtime;
-        try {
-          const diskStat = await this.app.vault.adapter.stat(latestFile.path);
-          if (diskStat && diskStat.size === result.bytesWritten) {
-            managedSize = diskStat.size;
-            managedMtime = diskStat.mtime;
-          }
-        } catch {
-          // Fall back to latestFile.stat if adapter.stat is unavailable.
-        }
-
-        const now = Date.now();
-        this.failed.delete(latestFile.path);
-        if (managedSize > 0 && managedSize === result.bytesWritten) {
-          this.lruStore.markManaged(
-            latestFile.path,
-            {
-              size: managedSize,
-              mtime: managedMtime,
-              remoteUrl: target.remoteUrl,
-            },
-            now,
-          );
-        }
-        this.recentlyHydratedAt.set(latestFile.path, now);
 
         const newUrl = original(latestFile);
         this.sentinels.markResolved(latestFile.path, sentinel, newUrl);
@@ -508,15 +656,12 @@ export class PlaceholderHydrator {
         this.log(
           `Hydrated ${latestFile.path} (${result.bytesWritten} bytes, streamed=${result.streamed})`,
         );
-
-        // Enforce global local cache cap asynchronously (never evicting this just-hydrated file
-        // or other concurrently hydrated files still within the short grace window).
-        this.scheduleCacheEviction(latestFile.path);
       } finally {
+        this.finishActiveDownload(file.path);
         this.limiter.release();
       }
     } catch (err) {
-      hideProgressNotice();
+      this.finishActiveDownload(file.path);
       if (err instanceof HydrationCancelledError || this.destroyed) {
         return;
       }

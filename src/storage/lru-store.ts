@@ -15,12 +15,15 @@ export interface LruManagedEntry {
   mtime: number;
   /** Resolved remote URL for which this local file version is known to exist remotely. */
   remoteUrl: string;
+  /** Opaque remote version token (`etag:...`, `lm:<size>:<lastModified>`, or `size:<size>`). */
+  remoteVersion: string;
 }
 
 export interface ManagedFileFingerprint {
   size: number;
   mtime: number;
   remoteUrl: string;
+  remoteVersion?: string;
 }
 
 export function isLruManagedMatch(
@@ -49,7 +52,9 @@ function isValidEntry(raw: unknown): raw is LruManagedEntry {
     Number.isFinite(e.mtime) &&
     e.mtime >= 0 &&
     typeof e.remoteUrl === "string" &&
-    e.remoteUrl.length > 0
+    e.remoteUrl.length > 0 &&
+    typeof e.remoteVersion === "string" &&
+    e.remoteVersion.length > 0
   );
 }
 
@@ -98,6 +103,7 @@ export class LruAccessStore {
             size: raw.size,
             mtime: raw.mtime,
             remoteUrl: raw.remoteUrl,
+            remoteVersion: raw.remoteVersion,
           });
         } else {
           this.dirtyDeletes.add(path);
@@ -149,6 +155,7 @@ export class LruAccessStore {
       size: meta.size,
       mtime: meta.mtime,
       remoteUrl: meta.remoteUrl,
+      remoteVersion: meta.remoteVersion || `size:${meta.size}`,
     };
     const prev = this.map.get(path);
     this.map.set(path, next);
@@ -157,7 +164,8 @@ export class LruAccessStore {
       prev.accessedAt !== next.accessedAt ||
       prev.size !== next.size ||
       prev.mtime !== next.mtime ||
-      prev.remoteUrl !== next.remoteUrl
+      prev.remoteUrl !== next.remoteUrl ||
+      prev.remoteVersion !== next.remoteVersion
     ) {
       this.dirtyDeletes.delete(path);
       this.dirtyPuts.set(path, next);

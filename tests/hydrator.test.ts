@@ -647,24 +647,27 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
       hydrator.getManagedEntries().has("_ignore/assets/renamed-target.jpg"),
     ).toBe(false);
 
-    // 2. External modification in place drops managed record immediately.
+    // 2. External modification in place keeps remote baseline for conflict detection
+    // while failing clean fingerprint checks so eviction/dehydration never touches it.
     const edited = tfiles.get("_ignore/assets/edited.jpg")!;
     edited.stat.mtime += 500;
     hydrator.onFileModified(edited);
-    expect(hydrator.getManagedEntries().has(edited.path)).toBe(false);
+    expect(hydrator.getManagedEntries().has(edited.path)).toBe(true);
+    expect(hydrator.getBaseline(edited.path)?.mtime).not.toBe(edited.stat.mtime);
 
-    // 3. Offline deletion and same-path replacement are pruned by startup reconcileManagedCache().
+    // 3. Offline deletion is pruned by startup reconcileManagedCache(); offline edit keeps baseline.
     tfiles.delete("_ignore/assets/deleted-offline.jpg");
     const replaced = tfiles.get("_ignore/assets/replaced-offline.jpg")!;
     replaced.stat.size = size700K + 123;
     replaced.stat.mtime += 999;
 
     const pruned = hydrator.reconcileManagedCache();
-    expect(pruned).toBe(2);
+    expect(pruned).toBe(1);
     expect(
       hydrator.getManagedEntries().has("_ignore/assets/deleted-offline.jpg"),
     ).toBe(false);
-    expect(hydrator.getManagedEntries().has(replaced.path)).toBe(false);
+    expect(hydrator.getManagedEntries().has(replaced.path)).toBe(true);
+    expect(hydrator.getBaseline(replaced.path)?.size).toBe(size700K);
     expect(hydrator.getManagedEntries().has("_ignore/assets/remapped.jpg")).toBe(
       true,
     );

@@ -5,9 +5,13 @@ import {
   type ObjectTransferContext,
   type RequestUrlFn,
 } from "../providers";
-import { resolveRemoteTarget } from "../core/rules";
+import {
+  buildRemoteVersion,
+  isStrongRemoteVersion,
+  resolveRemoteTarget,
+} from "../core/rules";
 import { redactRuleSecrets, type SecretResolver } from "../core/secrets";
-import type { UploadQueueStore } from "../storage";
+import type { LruManagedEntry, UploadQueueStore } from "../storage";
 import type { AttachmentsOnDemandSettings } from "../core/types";
 import type { InternalWriteSuppressor } from "../core/write-suppressor";
 import {
@@ -15,13 +19,14 @@ import {
   resolveLocalCollisionRename,
 } from "./conflict";
 import type { RemoteExistenceResolver } from "./remote-existence";
-import type { PendingUploadRecord, UploadStatus } from "./types";
+import type { ConflictRecord, PendingUploadRecord, UploadStatus } from "./types";
 
 export interface UploadedFileMetadata {
   path: string;
   size: number;
   mtime: number;
   remoteUrl: string;
+  remoteVersion?: string;
 }
 
 export interface UploadTaskContext {
@@ -38,8 +43,11 @@ export interface UploadTaskContext {
   now?: () => number;
   isDestroyed: () => boolean;
   log: (msg: string, ...args: unknown[]) => void;
+  getBaseline?: (path: string) => LruManagedEntry | undefined;
   onFileRenamed?: (oldPath: string, newPath: string) => void;
   onFileUploaded?: (info: UploadedFileMetadata) => void;
+  onConflict?: (conflict: ConflictRecord) => void;
+  onConflictResolved?: (path: string) => void;
   onErrorNotice: (fileName: string, reason: string) => void;
 }
 
@@ -78,6 +86,7 @@ function reconcilePostUpload(
     snapshotMtime: number;
     uploadedBytes: number;
     uploadedRemoteUrl: string;
+    uploadedRemoteVersion?: string;
   },
   hooks: UploadTaskHooks,
 ): void {
@@ -88,11 +97,11 @@ function reconcilePostUpload(
     snapshotMtime,
     uploadedBytes,
     uploadedRemoteUrl,
+    uploadedRemoteVersion,
   } = params;
 
   // Verify both the local file stat and the queue record still match the uploaded snapshot.
-  // An older upload task must never delete a queue record for a newer local version,
-  // regardless of overwriteExisting policy.
+  // An older upload task must never delete a queue record for a newer local version.
   const latestAbstract = ctx.app.vault.getAbstractFileByPath(currentPath);
   const latestFile = latestAbstract instanceof TFile ? latestAbstract : null;
   const latestRecord = ctx.queueStore.get(currentPath);
@@ -141,6 +150,7 @@ function reconcilePostUpload(
   if (latestRecord) {
     ctx.queueStore.delete(currentPath);
   }
+  ctx.onConflictResolved?.(currentPath);
   if (
     latestFile !== null &&
     latestFile.stat.size > 0 &&
@@ -153,6 +163,7 @@ function reconcilePostUpload(
       size: latestFile.stat.size,
       mtime: latestFile.stat.mtime,
       remoteUrl: uploadedRemoteUrl,
+      remoteVersion: uploadedRemoteVersion,
     });
   }
   ctx.log(`Uploaded ${currentPath} (${uploadedBytes} bytes${suffix})`);
@@ -160,14 +171,14 @@ function reconcilePostUpload(
 
 /**
  * Executes a single queued upload (called while holding a concurrency slot):
- * validates file/rule/size, checks remote existence & resolves collisions,
- * persists `inFlight: true` before PUT, dispatches upload, and reconciles
- * local changes observed during transfer.
+ * validates file/rule/size, checks remote existence & version baseline (fast-forward
+ * vs conflict vs new-file timestamp rename), persists `inFlight: true` before PUT,
+ * dispatches upload, and reconciles local changes observed during transfer.
  */
 export async function executeUploadTask(
   ctx: UploadTaskContext,
   initialPath: string,
-  options: { skipRemoteCheck?: boolean },
+  options: { skipRemoteCheck?: boolean; forceOverwrite?: boolean },
   hooks: UploadTaskHooks,
 ): Promise<UploadStatus> {
   let currentPath = initialPath;
@@ -251,8 +262,8 @@ export async function executeUploadTask(
     let targetRelativePath = resolved.relativePath;
     let uploadedRemoteUrl = resolved.remoteUrl;
 
-    // Default mode (overwriteExisting === false): check remote existence first (unless freshly verified absent by list()).
-    if (!settings.overwriteExisting && !options.skipRemoteCheck) {
+    // Check remote existence & version baseline unless explicitly forced or verified absent by list().
+    if (!options.forceOverwrite && !options.skipRemoteCheck) {
       const remoteStat = await ctx.existenceResolver.resolve(
         rule,
         provider,
@@ -260,6 +271,12 @@ export async function executeUploadTask(
         transferCtx,
       );
       if (remoteStat.exists) {
+        const remoteVersion = buildRemoteVersion({
+          etag: remoteStat.etag,
+          size: remoteStat.contentLength,
+          lastModified: remoteStat.lastModified,
+        });
+
         if (
           isCrashRecoveryMatch(
             record,
@@ -268,11 +285,13 @@ export async function executeUploadTask(
           )
         ) {
           ctx.queueStore.delete(currentPath);
+          ctx.onConflictResolved?.(currentPath);
           ctx.onFileUploaded?.({
             path: currentPath,
             size: currentFile.stat.size,
             mtime: currentFile.stat.mtime,
             remoteUrl: uploadedRemoteUrl,
+            remoteVersion,
           });
           ctx.log(
             "Crash recovery: remote object already matches uploaded size, clearing pending mark:",
@@ -283,23 +302,64 @@ export async function executeUploadTask(
 
         if (!ctx.getSettings().allowUpload) return "skipped";
 
-        const renamed = await resolveLocalCollisionRename(currentFile, rule, {
-          app: ctx.app,
-          queueStore: ctx.queueStore,
-          suppressor: ctx.suppressor,
-          activeUploads: ctx.activeUploads,
-          now: ctx.now,
-          log: ctx.log,
-          onActivePathAdded: hooks.onActivePathAdded,
-          onFileRenamed: ctx.onFileRenamed,
-        });
+        const baseline = ctx.getBaseline?.(currentPath);
+        const hasMatchingBaseline = Boolean(
+          baseline && baseline.remoteUrl === uploadedRemoteUrl,
+        );
 
-        renamedFrom = renamed.oldPath;
-        currentPath = renamed.newPath;
-        targetRelativePath = renamed.relativePath;
-        uploadedRemoteUrl = renamed.remoteUrl;
-        currentFile = renamed.file;
-        record = ctx.queueStore.get(currentPath) ?? record;
+        if (hasMatchingBaseline) {
+          const strongBaseline = isStrongRemoteVersion(baseline!.remoteVersion);
+          const strongRemote = isStrongRemoteVersion(remoteVersion);
+          if (
+            strongBaseline &&
+            strongRemote &&
+            baseline!.remoteVersion === remoteVersion
+          ) {
+            ctx.log(
+              "Fast-forward overwrite: remote version matches baseline:",
+              currentPath,
+            );
+          } else {
+            const isWeak = !strongBaseline || !strongRemote;
+            ctx.queueStore.delete(currentPath);
+            ctx.onConflict?.({
+              path: currentPath,
+              ruleId: rule.id,
+              kind: isWeak ? "weak_remote_version" : "both_modified",
+              detectedAt: ctx.now ? ctx.now() : Date.now(),
+              remoteVersion,
+              baselineRemoteVersion: baseline!.remoteVersion,
+              reason: isWeak
+                ? "Remote server did not provide an ETag or Last-Modified version token."
+                : "Both local and remote versions changed since the last sync.",
+            });
+            ctx.log(
+              `Upload paused due to ${isWeak ? "weak remote version" : "conflict"}:`,
+              currentPath,
+            );
+            return "conflict";
+          }
+        } else {
+          // New file colliding with an existing remote object (no baseline):
+          // Scheme A: rename local file with timestamp, update note links, restore 0-byte placeholder.
+          const renamed = await resolveLocalCollisionRename(currentFile, rule, {
+            app: ctx.app,
+            queueStore: ctx.queueStore,
+            suppressor: ctx.suppressor,
+            activeUploads: ctx.activeUploads,
+            now: ctx.now,
+            log: ctx.log,
+            onActivePathAdded: hooks.onActivePathAdded,
+            onFileRenamed: ctx.onFileRenamed,
+          });
+
+          renamedFrom = renamed.oldPath;
+          currentPath = renamed.newPath;
+          targetRelativePath = renamed.relativePath;
+          uploadedRemoteUrl = renamed.remoteUrl;
+          currentFile = renamed.file;
+          record = ctx.queueStore.get(currentPath) ?? record;
+        }
       }
     }
 
@@ -340,11 +400,17 @@ export async function executeUploadTask(
       "->",
       provider.buildObjectUrl(rule, targetRelativePath),
     );
-    await provider.putObject(rule, targetRelativePath, bytes, transferCtx);
+    const putResult = await provider.putObject(
+      rule,
+      targetRelativePath,
+      bytes,
+      transferCtx,
+    );
     ctx.existenceResolver.recordUploaded(
       rule.id,
       targetRelativePath,
       bytes.byteLength,
+      { etag: putResult.etag, lastModified: putResult.lastModified },
     );
 
     reconcilePostUpload(
@@ -356,6 +422,7 @@ export async function executeUploadTask(
         snapshotMtime,
         uploadedBytes: bytes.byteLength,
         uploadedRemoteUrl,
+        uploadedRemoteVersion: putResult.remoteVersion,
       },
       hooks,
     );

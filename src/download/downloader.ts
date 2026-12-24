@@ -12,7 +12,11 @@ import {
   requestWithRetry,
   type RequestUrlFn,
 } from "../providers";
-import { normalizeFolder, RULE_TMP_DIR_NAME } from "../core/rules";
+import {
+  buildRemoteVersion,
+  normalizeFolder,
+  RULE_TMP_DIR_NAME,
+} from "../core/rules";
 import type { SecretResolver } from "../core/secrets";
 import type {
   AttachmentsOnDemandSettings,
@@ -44,6 +48,7 @@ export interface DownloadContext {
 export interface DownloadResult {
   bytesWritten: number;
   streamed: boolean;
+  remoteVersion?: string;
 }
 
 export class HydrationCancelledError extends Error {
@@ -281,7 +286,18 @@ export async function downloadAndHydrateFile(
       );
     }
     await runSuppressed(() => vault.modifyBinary(file, buf));
-    return { bytesWritten: buf.byteLength, streamed: false };
+    const etag = getHeaderIgnoreCase(firstRes.headers, "etag")?.trim() || undefined;
+    const lastModified =
+      getHeaderIgnoreCase(firstRes.headers, "last-modified")?.trim() || undefined;
+    return {
+      bytesWritten: buf.byteLength,
+      streamed: false,
+      remoteVersion: buildRemoteVersion({
+        etag,
+        size: buf.byteLength,
+        lastModified,
+      }),
+    };
   }
 
   if (firstRes.status !== 206) {
@@ -317,18 +333,24 @@ export async function downloadAndHydrateFile(
     );
   }
 
+  const firstEtag =
+    getHeaderIgnoreCase(firstRes.headers, "etag")?.trim() || undefined;
+  const firstLastModified =
+    getHeaderIgnoreCase(firstRes.headers, "last-modified")?.trim() || undefined;
+
   // Fast path: entire file arrived in the very first Range request.
   if (rangeInfo.end + 1 === rangeInfo.total) {
     await runSuppressed(() => vault.modifyBinary(file, firstBuf));
     log("Hydrated single-chunk:", file.path, firstBuf.byteLength, "bytes");
-    return { bytesWritten: firstBuf.byteLength, streamed: false };
-  }
-
-  // Multi-chunk streaming path: requires adapter.appendBinary.
-  if (typeof adapter.appendBinary !== "function") {
-    throw new Error(
-      "Large multi-chunk file download is not supported by this Obsidian version",
-    );
+    return {
+      bytesWritten: firstBuf.byteLength,
+      streamed: false,
+      remoteVersion: buildRemoteVersion({
+        etag: firstEtag,
+        size: firstBuf.byteLength,
+        lastModified: firstLastModified,
+      }),
+    };
   }
 
   const totalSize = rangeInfo.total;
@@ -478,7 +500,15 @@ export async function downloadAndHydrateFile(
     );
     committed = true;
 
-    return { bytesWritten: totalSize, streamed: true };
+    return {
+      bytesWritten: totalSize,
+      streamed: true,
+      remoteVersion: buildRemoteVersion({
+        etag: firstEtag,
+        size: totalSize,
+        lastModified: firstLastModified,
+      }),
+    };
   } finally {
     if (!committed) {
       await removeQuietly(adapter, tmpPath);

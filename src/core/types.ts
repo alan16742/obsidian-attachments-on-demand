@@ -65,13 +65,11 @@ export interface AttachmentsOnDemandSettings {
   maxUploadSizeMB: number;
   /** Allow uploading attachments across enabled rules (auto-upload, manual upload, and queue execution; default: false). */
   allowUpload: boolean;
-  /** Overwrite remote object on name collision instead of auto-renaming local file (default: false). */
-  overwriteExisting: boolean;
-  /** Delay in seconds after startup before automatically running placeholder update once (0 = disabled). */
+  /** Delay in seconds after startup before automatically running placeholder refresh once (0 = disabled). */
   autoUpdateDelaySeconds: number;
   /** Minimum cooldown in seconds before a failed hydration can be retried on next view. */
   failureCooldownSeconds: number;
-  /** Show Obsidian Notices when hydration, upload, or a quiet placeholder update fails. */
+  /** Show Obsidian Notices when hydration, upload, or a quiet placeholder refresh fails. */
   showErrorNotices: boolean;
   /** Emit debug logs to DevTools console. */
   debugLogging: boolean;

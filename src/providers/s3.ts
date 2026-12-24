@@ -22,6 +22,7 @@ import {
   sendDeleteObject,
   sendPutObject,
   setHeaderIgnoreCase,
+  toPutObjectResult,
   TransferCancelledError,
 } from "./http";
 import { computeMd5Base64 } from "./md5";
@@ -32,6 +33,7 @@ import type {
   ObjectTransferContext,
   PreparedRequest,
   PrepareRequestInput,
+  PutObjectResult,
   RemoteDeleteBatchResult,
   RemoteEntry,
   RemoteListResult,
@@ -104,20 +106,20 @@ export interface ParsedS3DeleteResult {
   errors: Array<{ key: string; code: string; message: string }>;
 }
 
-/**
- * Strictly parses an S3 DeleteObjects `<DeleteResult>` XML response.
- * Throws on malformed/non-DeleteResult XML or top-level S3 `<Error>` payloads.
- */
-export function parseDeleteObjectsXml(xmlText: string): ParsedS3DeleteResult {
+function parseS3XmlRoot(
+  xmlText: string,
+  expectedRoot: string,
+  label: string,
+): Record<string, unknown> | null {
   if (!xmlText || !xmlText.trim()) {
-    throw new Error("Empty S3 DeleteObjects XML response");
+    throw new Error(`Empty S3 ${label} XML response`);
   }
 
   let parsedRoot;
   try {
     parsedRoot = parseXmlRoot(xmlText);
   } catch {
-    throw new Error("Invalid S3 DeleteObjects XML response");
+    throw new Error(`Invalid S3 ${label} XML response`);
   }
 
   if (parsedRoot.rootName === "error") {
@@ -127,18 +129,26 @@ export function parseDeleteObjectsXml(xmlText: string): ParsedS3DeleteResult {
     throw new Error(`S3 error response: ${code}`);
   }
 
-  if (parsedRoot.rootName !== "deleteresult") {
-    throw new Error("Invalid S3 DeleteObjects XML response");
+  if (parsedRoot.rootName !== expectedRoot) {
+    throw new Error(`Invalid S3 ${label} XML response`);
   }
 
   if (typeof parsedRoot.value === "string") {
-    if (parsedRoot.value.trim() === "") {
-      return { deletedKeys: [], errors: [] };
-    }
-    throw new Error("Invalid S3 DeleteObjects XML response");
+    if (parsedRoot.value.trim() === "") return null;
+    throw new Error(`Invalid S3 ${label} XML response`);
   }
 
-  const root = parsedRoot.value;
+  return parsedRoot.value;
+}
+
+/**
+ * Strictly parses an S3 DeleteObjects `<DeleteResult>` XML response.
+ * Throws on malformed/non-DeleteResult XML or top-level S3 `<Error>` payloads.
+ */
+export function parseDeleteObjectsXml(xmlText: string): ParsedS3DeleteResult {
+  const root = parseS3XmlRoot(xmlText, "deleteresult", "DeleteObjects");
+  if (!root) return { deletedKeys: [], errors: [] };
+
   const deletedKeys: string[] = [];
   for (const item of asXmlArray(root.deleted)) {
     if (!isXmlRecord(item)) continue;
@@ -162,6 +172,7 @@ export interface S3ObjectEntry {
   key: string;
   size?: number;
   etag?: string;
+  lastModified?: string;
 }
 
 export interface ListObjectsV2Page {
@@ -180,40 +191,13 @@ function decodeS3UrlEncoding(value: string): string {
 }
 
 /**
- * Namespace-aware parser for S3 ListObjectsV2 XML responses powered by `saxes`.
+ * Namespace-aware parser for S3 ListObjectsV2 XML responses powered by native `DOMParser`.
  * Throws on non-ListBucketResult, truncated/malformed XML, or S3 <Error> payloads.
  */
 export function parseListObjectsV2Xml(xmlText: string): ListObjectsV2Page {
-  if (!xmlText || !xmlText.trim()) {
-    throw new Error("Empty S3 ListObjectsV2 XML response");
-  }
+  const root = parseS3XmlRoot(xmlText, "listbucketresult", "ListObjectsV2");
+  if (!root) return { objects: [], isTruncated: false };
 
-  let parsedRoot;
-  try {
-    parsedRoot = parseXmlRoot(xmlText);
-  } catch {
-    throw new Error("Invalid S3 ListObjectsV2 XML response");
-  }
-
-  if (parsedRoot.rootName === "error") {
-    const code = isXmlRecord(parsedRoot.value)
-      ? asXmlText(parsedRoot.value.code)?.trim() || "Unknown"
-      : "Unknown";
-    throw new Error(`S3 error response: ${code}`);
-  }
-
-  if (parsedRoot.rootName !== "listbucketresult") {
-    throw new Error("Invalid S3 ListObjectsV2 XML response");
-  }
-
-  if (typeof parsedRoot.value === "string") {
-    if (parsedRoot.value.trim() === "") {
-      return { objects: [], isTruncated: false };
-    }
-    throw new Error("Invalid S3 ListObjectsV2 XML response");
-  }
-
-  const root = parsedRoot.value;
   const isUrlEncoded =
     asXmlText(root.encodingtype)?.trim().toLowerCase() === "url";
   const decodeValue = (raw: string): string =>
@@ -237,7 +221,8 @@ export function parseListObjectsV2Xml(xmlText: string): ListObjectsV2Page {
     const rawSize = asXmlText(item.size)?.trim();
     const size = rawSize && /^\d+$/.test(rawSize) ? Number(rawSize) : undefined;
     const etag = asXmlText(item.etag)?.trim() || undefined;
-    objects.push({ key, size, etag });
+    const lastModified = asXmlText(item.lastmodified)?.trim() || undefined;
+    objects.push({ key, size, etag, lastModified });
   }
 
   return {
@@ -465,7 +450,12 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     );
     const matched = page.objects.find((obj) => obj.key === fullKey);
     return matched
-      ? { exists: true, contentLength: matched.size, etag: matched.etag }
+      ? {
+          exists: true,
+          contentLength: matched.size,
+          etag: matched.etag,
+          lastModified: matched.lastModified,
+        }
       : { exists: false };
   }
 
@@ -513,6 +503,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
           exists: true,
           contentLength: obj.size,
           etag: obj.etag,
+          lastModified: obj.lastModified,
         });
       }
 
@@ -538,7 +529,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     relativePath: string,
     body: ArrayBuffer,
     ctx: ObjectTransferContext = {},
-  ): Promise<void> {
+  ): Promise<PutObjectResult> {
     const url = this.buildObjectUrl(rule, relativePath);
     if (!url) throw new Error(S3_URL_ERROR);
 
@@ -550,6 +541,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
         ctx.secrets,
       );
     }
+    return toPutObjectResult(res.headers, body.byteLength);
   }
 
   async deleteObject(
@@ -741,6 +733,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
           relativePath: rel,
           size: obj.size,
           etag: obj.etag,
+          lastModified: obj.lastModified,
         });
       }
 

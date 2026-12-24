@@ -1,4 +1,4 @@
-import { Notice, type App, type Plugin } from "obsidian";
+import { Notice, TFile, type App, type Plugin } from "obsidian";
 import {
   dehydrateAllRules,
   dehydrateRuleFolder,
@@ -33,6 +33,7 @@ export interface PluginActionsContext {
   suppressor: InternalWriteSuppressor;
   isUnloading: () => boolean;
   onManualUpdateAll?: () => void;
+  onOpenConflictsPanel?: () => Promise<void> | void;
 }
 
 function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
@@ -42,6 +43,7 @@ function plural(count: number, singular: string, pluralForm = `${singular}s`): s
 function formatSyncSummaryNotice(
   label: string,
   summary: SyncRuleSummary,
+  conflictCount = 0,
 ): string {
   const parts: string[] = [
     `${summary.created} created`,
@@ -56,6 +58,9 @@ function formatSyncSummaryNotice(
     parts.push(
       `${summary.localOnlyFiles} local-only ${plural(summary.localOnlyFiles, "file")} kept`,
     );
+  }
+  if (conflictCount > 0) {
+    parts.push(`${conflictCount} ${plural(conflictCount, "conflict")}`);
   }
   if (summary.errors.length > 0) {
     parts.push(
@@ -99,7 +104,7 @@ export class PluginActions {
     return enabledRules;
   }
 
-  async updateRulePlaceholders(
+  async refreshRulePlaceholders(
     rule: FolderRule,
     options: { quiet?: boolean } = {},
   ): Promise<SyncRuleSummary | null> {
@@ -118,8 +123,9 @@ export class PluginActions {
     }
 
     if (!quiet) {
-      new Notice(`Attachments On-Demand: updating placeholders for "${label}"...`);
+      new Notice(`Attachments On-Demand: refreshing placeholders for "${label}"...`);
     }
+    let detectedConflicts = 0;
     const summary = await syncPlaceholdersForRule(
       app.vault,
       rule,
@@ -132,15 +138,24 @@ export class PluginActions {
         suppressor,
         secrets,
         onLocalOnlyFile: (path) => hydrator.unmarkManaged(path),
+        onCompleteRemoteEntries: (entriesByPath) => {
+          const res = this.ctx.uploader.reconcileConflictsForRule(
+            rule,
+            entriesByPath,
+          );
+          detectedConflicts = res.conflicts;
+        },
       },
     );
 
     const hasChanges =
-      summary.created > 0 || summary.removedPlaceholders > 0;
+      summary.created > 0 ||
+      summary.removedPlaceholders > 0 ||
+      detectedConflicts > 0;
     const hasErrors = summary.errors.length > 0;
 
     if (!quiet || hasChanges || (hasErrors && settings.showErrorNotices)) {
-      new Notice(formatSyncSummaryNotice(label, summary));
+      new Notice(formatSyncSummaryNotice(label, summary, detectedConflicts));
     }
     if (hasErrors) {
       console.warn("[AttachmentsOnDemand] Update errors:", summary.errors);
@@ -148,7 +163,7 @@ export class PluginActions {
     return summary;
   }
 
-  async updateAllPlaceholders(
+  async refreshAllPlaceholders(
     options: { quiet?: boolean } = {},
   ): Promise<SyncRuleSummary[]> {
     const { isUnloading } = this.ctx;
@@ -172,8 +187,11 @@ export class PluginActions {
       const results: SyncRuleSummary[] = [];
       for (const rule of enabledRules) {
         if (isUnloading()) break;
-        const summary = await this.updateRulePlaceholders(rule, { quiet });
+        const summary = await this.refreshRulePlaceholders(rule, { quiet });
         if (summary) results.push(summary);
+      }
+      if (!quiet && this.ctx.uploader.getConflicts().length > 0) {
+        await this.ctx.onOpenConflictsPanel?.();
       }
       return results;
     } finally {
@@ -283,32 +301,103 @@ export class PluginActions {
     );
   }
 
-  async retryPendingUploads(): Promise<void> {
-    const { uploader } = this.ctx;
+  async uploadNonConflictingFiles(): Promise<void> {
     const settings = this.ctx.getSettings();
-    const statsBefore = uploader.getStats();
-    if (statsBefore.pending === 0 && !statsBefore.persistError) {
-      new Notice("Attachments On-Demand: no pending uploads.");
-      return;
-    }
-    const res = await uploader.retryAllPending({ includeBlocked: true });
-    if (res.attempted === 0) {
-      const statsAfter = uploader.getStats();
+    const { uploader } = this.ctx;
+    if (!settings.allowUpload) {
+      const stats = uploader.getStats();
       new Notice(
-        statsAfter.persistError
-          ? `Attachments On-Demand: upload queue still failed to save (${statsAfter.persistError}).`
-          : !settings.allowUpload
-            ? `Attachments On-Demand: ${statsAfter.pending} pending ${plural(statsAfter.pending, "upload")} paused ("Allow uploads" is disabled).`
-            : "Attachments On-Demand: upload queue state saved.",
+        stats.pending > 0
+          ? `Attachments On-Demand: uploads are disabled (${stats.pending} pending ${plural(stats.pending, "upload")} paused).`
+          : 'Attachments On-Demand: uploads are disabled. Enable "Allow uploads" in settings first.',
       );
       return;
     }
-    new Notice(
-      `Attachments On-Demand: retried ${res.attempted} ${plural(res.attempted, "upload")} (${res.uploaded} uploaded, ${res.failed} failed).`,
-    );
+    if (!this.getEnabledRules({ requireFolder: true })) return;
+
+    const retryRes = await uploader.retryAllPending({ includeBlocked: false });
+    const scanRes = await uploader.scanAndEnqueueLocalOnlyFiles();
+    const totalUploaded = retryRes.uploaded + scanRes.uploaded;
+    const totalFailed = retryRes.failed + scanRes.failed;
+    const blockedCount = uploader.getStats().blocked;
+
+    if (scanRes.conflicts > 0) {
+      await this.ctx.onOpenConflictsPanel?.();
+    }
+
+    if (
+      totalUploaded === 0 &&
+      scanRes.refreshed === 0 &&
+      scanRes.conflicts === 0 &&
+      totalFailed === 0 &&
+      blockedCount === 0 &&
+      scanRes.errors.length === 0
+    ) {
+      const skippedParts: string[] = [];
+      if (scanRes.skippedPending > 0) {
+        skippedParts.push(`${scanRes.skippedPending} already queued or uploading`);
+      }
+      if (scanRes.skippedRemoteExisting > 0) {
+        skippedParts.push(`${scanRes.skippedRemoteExisting} already synced`);
+      }
+      new Notice(
+        skippedParts.length > 0
+          ? `Attachments On-Demand: no new files to upload (${skippedParts.join(", ")}).`
+          : "Attachments On-Demand: no local files to upload.",
+      );
+      return;
+    }
+
+    const parts: string[] = [];
+    if (totalUploaded > 0 || scanRes.errors.length === 0) {
+      parts.push(`${totalUploaded} uploaded`);
+    }
+    if (scanRes.refreshed > 0) {
+      parts.push(`${scanRes.refreshed} downloaded`);
+    }
+    if (scanRes.conflicts > 0) {
+      parts.push(
+        `${scanRes.conflicts} ${plural(scanRes.conflicts, "conflict")}`,
+      );
+    }
+    if (scanRes.skippedPending > 0) {
+      parts.push(`${scanRes.skippedPending} already queued or uploading`);
+    }
+    if (scanRes.skippedRemoteExisting > 0) {
+      parts.push(`${scanRes.skippedRemoteExisting} already synced`);
+    }
+    if (blockedCount > 0) parts.push(`${blockedCount} blocked`);
+    if (totalFailed > 0) parts.push(`${totalFailed} failed`);
+    if (scanRes.errors.length > 0) {
+      parts.push(
+        `${scanRes.errors.length} ${plural(scanRes.errors.length, "scan error")}`,
+      );
+    }
+    new Notice(`Attachments On-Demand: ${parts.join(", ")}.`);
   }
 
-  async uploadLocalOnlyFiles(): Promise<void> {
+  async openConflictsPanel(): Promise<void> {
+    await this.ctx.onOpenConflictsPanel?.();
+  }
+
+  async resolveConflictByDownload(path: string): Promise<void> {
+    const abs = this.ctx.app.vault.getAbstractFileByPath(path);
+    if (!(abs instanceof TFile)) {
+      this.ctx.uploader.clearConflict(path);
+      return;
+    }
+    const res = await this.ctx.hydrator.overwriteLocalFromRemote(abs);
+    if (res.ok) {
+      this.ctx.uploader.clearConflict(path);
+      new Notice(`Attachments On-Demand: downloaded "${abs.name}" from remote.`);
+    } else {
+      new Notice(
+        `Attachments On-Demand: failed to download "${abs.name}" (${res.error ?? "unknown error"}).`,
+      );
+    }
+  }
+
+  async resolveConflictByUpload(path: string): Promise<void> {
     const settings = this.ctx.getSettings();
     if (!settings.allowUpload) {
       new Notice(
@@ -316,24 +405,87 @@ export class PluginActions {
       );
       return;
     }
-    if (!this.getEnabledRules({ requireFolder: true })) return;
-    const res = await this.ctx.uploader.scanAndEnqueueLocalOnlyFiles();
-    if (res.uploaded === 0 && res.failed === 0 && res.errors.length === 0) {
+    const status = await this.ctx.uploader.resolveConflictByUpload(path);
+    const name = path.split("/").pop() ?? path;
+    if (status === "uploaded") {
+      new Notice(`Attachments On-Demand: uploaded "${name}" to remote.`);
+    } else if (status === "failed") {
+      new Notice(`Attachments On-Demand: failed to upload "${name}".`);
+    }
+  }
+
+  async resolveAllConflictsByDownload(): Promise<void> {
+    const { app, hydrator, uploader, isUnloading } = this.ctx;
+    const conflicts = uploader.getConflicts();
+    if (conflicts.length === 0) return;
+
+    const confirmed = await confirmDialog(app, {
+      title: "Download all conflicts",
+      message: `Download from remote and overwrite ${conflicts.length} local ${plural(conflicts.length, "file")}? Local changes in these files will be replaced.`,
+      confirmText: "Download all",
+      confirmClass: "mod-warning",
+    });
+    if (!confirmed || isUnloading()) return;
+
+    let downloaded = 0;
+    let failed = 0;
+    await Promise.all(
+      conflicts.map(async (conflict) => {
+        if (isUnloading()) return;
+        const abs = app.vault.getAbstractFileByPath(conflict.path);
+        if (!(abs instanceof TFile)) {
+          uploader.clearConflict(conflict.path);
+          return;
+        }
+        const res = await hydrator.overwriteLocalFromRemote(abs);
+        if (res.ok) {
+          uploader.clearConflict(conflict.path);
+          downloaded++;
+        } else {
+          failed++;
+        }
+      }),
+    );
+
+    const parts: string[] = [`${downloaded} downloaded`];
+    if (failed > 0) parts.push(`${failed} failed`);
+    new Notice(`Attachments On-Demand: ${parts.join(", ")}.`);
+  }
+
+  async resolveAllConflictsByUpload(): Promise<void> {
+    const { app, uploader, isUnloading } = this.ctx;
+    if (!this.ctx.getSettings().allowUpload) {
       new Notice(
-        res.skippedRemoteExisting > 0
-          ? `Attachments On-Demand: all ${res.skippedRemoteExisting} local ${plural(res.skippedRemoteExisting, "file")} already on remote.`
-          : "Attachments On-Demand: no local files to upload.",
+        'Attachments On-Demand: uploads are disabled. Enable "Allow uploads" in settings first.',
       );
       return;
     }
-    const parts: string[] = [`${res.uploaded} uploaded`];
-    if (res.skippedRemoteExisting > 0) {
-      parts.push(`${res.skippedRemoteExisting} already on remote`);
+    const conflicts = uploader.getConflicts();
+    if (conflicts.length === 0) return;
+
+    const confirmed = await confirmDialog(app, {
+      title: "Upload all conflicts",
+      message: `Upload local copies and overwrite ${conflicts.length} remote ${plural(conflicts.length, "file")}? Remote versions of these files will be replaced.`,
+      confirmText: "Upload all",
+      confirmClass: "mod-warning",
+    });
+    if (!confirmed || isUnloading()) return;
+
+    const outcomes = await Promise.all(
+      conflicts.map((conflict) =>
+        isUnloading()
+          ? Promise.resolve("cancelled" as const)
+          : uploader.resolveConflictByUpload(conflict.path),
+      ),
+    );
+    let uploaded = 0;
+    let failed = 0;
+    for (const status of outcomes) {
+      if (status === "uploaded") uploaded++;
+      else if (status === "failed") failed++;
     }
-    if (res.failed > 0) parts.push(`${res.failed} failed`);
-    if (res.errors.length > 0) {
-      parts.push(`${res.errors.length} ${plural(res.errors.length, "scan error")}`);
-    }
+    const parts: string[] = [`${uploaded} uploaded`];
+    if (failed > 0) parts.push(`${failed} failed`);
     new Notice(`Attachments On-Demand: ${parts.join(", ")}.`);
   }
 
@@ -346,7 +498,7 @@ export class PluginActions {
     }
     const confirmed = await confirmDialog(app, {
       title: "Clear pending upload queue",
-      message: `Clear ${count} pending upload ${plural(count, "record")}? Local files will NOT be deleted; they will simply stop being queued for upload or retry.`,
+      message: `Clear ${count} pending upload ${plural(count, "record")}? Local files will NOT be deleted. Queued uploads will be removed from the queue; uploads already in progress may still finish.`,
       confirmText: "Clear queue",
       confirmClass: "mod-warning",
     });
@@ -483,24 +635,26 @@ export function registerPluginCommands(
   actions: PluginActions,
 ): void {
   plugin.addCommand({
-    id: "update-all-placeholders",
-    name: "Update all placeholders",
-    callback: () => actions.updateAllPlaceholders(),
+    id: "refresh-all-placeholders",
+    name: "Refresh all placeholders",
+    callback: () => actions.refreshAllPlaceholders(),
   });
   plugin.addCommand({
-    id: "retry-pending-uploads",
-    name: "Retry pending uploads",
-    callback: () => actions.retryPendingUploads(),
-  });
-  plugin.addCommand({
-    id: "upload-local-only-files",
-    name: "Upload local files missing on remote",
-    callback: () => actions.uploadLocalOnlyFiles(),
+    id: "upload-non-conflicting-files",
+    name: "Upload non-conflicting files",
+    callback: () => actions.uploadNonConflictingFiles(),
   });
   plugin.addCommand({
     id: "clear-pending-uploads",
-    name: "Clear pending upload queue",
+    name: "Clear pending uploads",
     callback: () => actions.clearPendingUploads(),
+  });
+  plugin.addCommand({
+    id: "open-conflicts-panel",
+    name: "Open status & conflicts panel",
+    callback: () => {
+      void actions.openConflictsPanel();
+    },
   });
   plugin.addCommand({
     id: "dehydrate-all-folders",

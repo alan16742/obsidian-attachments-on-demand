@@ -278,6 +278,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
           size: f1.stat.size,
           mtime: f1.stat.mtime,
           remoteUrl: "https://example.com/a/old.jpg",
+          remoteVersion: "etag:f1",
         },
       ],
       [
@@ -287,6 +288,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
           size: f2.stat.size,
           mtime: f2.stat.mtime,
           remoteUrl: "https://example.com/b/mid.jpg",
+          remoteVersion: "etag:f2",
         },
       ],
       [
@@ -296,6 +298,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
           size: f3.stat.size,
           mtime: f3.stat.mtime,
           remoteUrl: "https://example.com/a/touched.jpg",
+          remoteVersion: "etag:f3",
         },
       ],
       [
@@ -305,6 +308,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
           size: f4.stat.size,
           mtime: f4.stat.mtime,
           remoteUrl: "https://example.com/b/just-hydrated.jpg",
+          remoteVersion: "etag:f4",
         },
       ],
       [
@@ -314,6 +318,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
           size: 4000, // stale size (local file was edited to 4500)
           mtime: 100,
           remoteUrl: "https://example.com/b/edited-locally.jpg",
+          remoteVersion: "etag:fm",
         },
       ],
     ]);
@@ -581,6 +586,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
           size: 4000,
           mtime: 100,
           remoteUrl: "https://example.com/dav/assets/managed.jpg",
+          remoteVersion: "etag:managed",
         },
       ],
       [
@@ -590,6 +596,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
           size: 4000,
           mtime: 100,
           remoteUrl: "https://example.com/dav/assets/modified.jpg",
+          remoteVersion: "etag:modified",
         },
       ],
     ]);
@@ -640,6 +647,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
           size: f.stat.size,
           mtime: f.stat.mtime,
           remoteUrl: `https://example.com/dav/assets/${f.name}`,
+          remoteVersion: `etag:${f.name}`,
         },
       ]),
     );

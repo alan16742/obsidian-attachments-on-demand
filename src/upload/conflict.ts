@@ -1,9 +1,101 @@
 import { TFile, type App } from "obsidian";
-import { buildRemoteUrlForRule, normalizeFolder } from "../core/rules";
-import type { UploadQueueStore } from "../storage";
+import {
+  buildRemoteUrlForRule,
+  buildRemoteVersion,
+  isStrongRemoteVersion,
+  normalizeFolder,
+} from "../core/rules";
+import type { LruManagedEntry, UploadQueueStore } from "../storage";
 import type { FolderRule } from "../core/types";
 import type { InternalWriteSuppressor } from "../core/write-suppressor";
-import type { PendingUploadRecord } from "./types";
+import type { ConflictRecord, PendingUploadRecord } from "./types";
+
+export type RemoteSyncClassification =
+  | { kind: "synced" }
+  | { kind: "adopt_baseline"; remoteVersion?: string }
+  | { kind: "remote_updated"; remoteVersion: string }
+  | { kind: "fast_forward_upload"; remoteVersion: string }
+  | { kind: "conflict"; conflict: ConflictRecord };
+
+/**
+ * Classifies a non-empty local file that also exists on remote against its local baseline.
+ * - No baseline + matching byte size => adopt baseline (avoids unnecessary re-download on initial sync).
+ * - No baseline + different (or unknown) size => `unknown_remote` conflict.
+ * - Matching baseline + local unchanged + remote changed => `remote_updated`.
+ * - Matching baseline + local modified + strong unchanged remote version => `fast_forward_upload`.
+ * - Matching baseline + local modified + changed or weak remote version => conflict.
+ */
+export function classifyExistingRemoteFile(params: {
+  path: string;
+  ruleId: string;
+  localStat: { size: number; mtime: number };
+  remoteUrl: string;
+  remoteEntry: { size?: number; etag?: string; lastModified?: string };
+  baseline?: LruManagedEntry;
+  now?: number;
+}): RemoteSyncClassification {
+  const { path, ruleId, localStat, remoteUrl, remoteEntry, baseline } = params;
+  const detectedAt = params.now ?? Date.now();
+  const remoteVersion = buildRemoteVersion({
+    etag: remoteEntry.etag,
+    size: remoteEntry.size,
+    lastModified: remoteEntry.lastModified,
+  });
+  const hasMatchingBaseline = Boolean(
+    baseline && baseline.remoteUrl === remoteUrl,
+  );
+
+  if (!hasMatchingBaseline) {
+    if (remoteEntry.size !== undefined && remoteEntry.size === localStat.size) {
+      return { kind: "adopt_baseline", remoteVersion };
+    }
+    return {
+      kind: "conflict",
+      conflict: {
+        path,
+        ruleId,
+        kind: "unknown_remote",
+        detectedAt,
+        remoteVersion,
+        reason: "Remote file already exists with no local sync baseline.",
+      },
+    };
+  }
+
+  const localUnchanged =
+    baseline!.size === localStat.size &&
+    Math.round(baseline!.mtime) === Math.round(localStat.mtime);
+  const remoteMatches =
+    Boolean(remoteVersion) && baseline!.remoteVersion === remoteVersion;
+
+  if (localUnchanged) {
+    if (remoteVersion && !remoteMatches) {
+      return { kind: "remote_updated", remoteVersion };
+    }
+    return { kind: "synced" };
+  }
+
+  const strongBoth =
+    isStrongRemoteVersion(baseline!.remoteVersion) &&
+    isStrongRemoteVersion(remoteVersion);
+  if (strongBoth && remoteMatches) {
+    return { kind: "fast_forward_upload", remoteVersion: remoteVersion! };
+  }
+  return {
+    kind: "conflict",
+    conflict: {
+      path,
+      ruleId,
+      kind: strongBoth ? "both_modified" : "weak_remote_version",
+      detectedAt,
+      remoteVersion,
+      baselineRemoteVersion: baseline!.remoteVersion,
+      reason: strongBoth
+        ? "Both local and remote versions changed since the last sync."
+        : "Remote server did not provide an ETag or Last-Modified version token.",
+    },
+  };
+}
 
 let lastCollisionTimestampMs = 0;
 

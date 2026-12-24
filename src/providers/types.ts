@@ -10,6 +10,13 @@ export interface RemoteEntry {
   relativePath: string;
   size?: number;
   etag?: string;
+  lastModified?: string;
+}
+
+export interface PutObjectResult {
+  etag?: string;
+  lastModified?: string;
+  remoteVersion?: string;
 }
 
 export interface PreparedRequest {
@@ -47,7 +54,7 @@ export interface RemoteListResult {
 }
 
 export type RemoteObjectStat =
-  | { exists: true; contentLength?: number; etag?: string }
+  | { exists: true; contentLength?: number; etag?: string; lastModified?: string }
   | { exists: false };
 
 export interface ObjectTransferContext {
@@ -117,7 +124,7 @@ export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
     relativePath: string,
     body: ArrayBuffer,
     ctx?: ObjectTransferContext,
-  ): Promise<void>;
+  ): Promise<PutObjectResult>;
 
   /** Deletes a single remote object at relativePath (idempotent: 404 is treated as success). */
   deleteObject(

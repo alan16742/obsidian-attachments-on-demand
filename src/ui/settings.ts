@@ -10,307 +10,31 @@ import {
 import { getCacheUsage } from "../download";
 import type AttachmentsOnDemandPlugin from "../main";
 import {
-  buildS3BucketBaseUrl,
   formatBytes,
-  normalizeBaseUrl,
   normalizeExtension,
   normalizeFolder,
   normalizeS3Bucket,
   normalizeS3Prefix,
 } from "../core/rules";
+import {
+  createDefaultRule,
+  DEFAULT_EXTENSIONS,
+  DEFAULT_SETTINGS,
+  generateRuleId,
+  getRuleConfigWarning,
+  NUMERIC_SETTINGS,
+  sanitizeSettings,
+  type BooleanSettingKey,
+  type NumericSettingKey,
+} from "../core/settings";
 import type {
-  AttachmentsOnDemandSettings,
   FolderRule,
   RemoteProviderId,
   S3Rule,
   WebDavRule,
 } from "../core/types";
 
-export const DEFAULT_EXTENSIONS = [
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "webp",
-  "svg",
-  "bmp",
-  "avif",
-  "ico",
-  "mp3",
-  "m4a",
-  "flac",
-  "wav",
-  "ogg",
-  "opus",
-  "aac",
-  "mp4",
-  "webm",
-  "mov",
-  "mkv",
-  "pdf",
-];
-
-const NUMERIC_SETTINGS = {
-  chunkSizeMB: { default: 4, min: 1, max: 32 },
-  chunkConcurrency: { default: 3, min: 1, max: 8 },
-  maxConcurrentFiles: { default: 4, min: 1, max: 12 },
-  maxNonRangeFallbackMB: { default: 32, min: 1, max: 256 },
-  maxLocalCacheMB: { default: 0, min: 0, max: 102400 },
-  maxUploadSizeMB: { default: 100, min: 1, max: 512 },
-  autoUpdateDelaySeconds: { default: 10, min: 0, max: 3600 },
-  failureCooldownSeconds: { default: 15, min: 0, max: 600 },
-} as const;
-
-type NumericSettingKey = keyof typeof NUMERIC_SETTINGS;
-type BooleanSettingKey =
-  | "allowUpload"
-  | "overwriteExisting"
-  | "showErrorNotices"
-  | "debugLogging";
-
-export const DEFAULT_SETTINGS: AttachmentsOnDemandSettings = {
-  rules: [],
-  extensions: [...DEFAULT_EXTENSIONS],
-  chunkSizeMB: NUMERIC_SETTINGS.chunkSizeMB.default,
-  chunkConcurrency: NUMERIC_SETTINGS.chunkConcurrency.default,
-  maxConcurrentFiles: NUMERIC_SETTINGS.maxConcurrentFiles.default,
-  maxNonRangeFallbackMB: NUMERIC_SETTINGS.maxNonRangeFallbackMB.default,
-  maxLocalCacheMB: NUMERIC_SETTINGS.maxLocalCacheMB.default,
-  maxUploadSizeMB: NUMERIC_SETTINGS.maxUploadSizeMB.default,
-  allowUpload: false,
-  overwriteExisting: false,
-  autoUpdateDelaySeconds: NUMERIC_SETTINGS.autoUpdateDelaySeconds.default,
-  failureCooldownSeconds: NUMERIC_SETTINGS.failureCooldownSeconds.default,
-  showErrorNotices: true,
-  debugLogging: false,
-};
-
-function clampSetting(val: unknown, key: NumericSettingKey): number {
-  const { default: fallback, min, max } = NUMERIC_SETTINGS[key];
-  const num = Number(val);
-  if (!Number.isFinite(num)) return fallback;
-  return Math.max(min, Math.min(max, Math.round(num)));
-}
-
-function readString(raw: Record<string, unknown>, key: string): string {
-  return typeof raw[key] === "string" ? raw[key] : "";
-}
-
-function readTrimmed(
-  raw: Record<string, unknown>,
-  key: string,
-  fallback = "",
-): string {
-  return typeof raw[key] === "string" ? raw[key].trim() : fallback;
-}
-
-function readUrl(raw: Record<string, unknown>, key: string): string {
-  const trimmed = readTrimmed(raw, key);
-  return normalizeBaseUrl(trimmed) || trimmed;
-}
-
-function generateRuleId(usedIds?: ReadonlySet<string>): string {
-  for (let i = 0; i < 8; i++) {
-    const candidate =
-      typeof globalThis.crypto?.randomUUID === "function"
-        ? `rule-${globalThis.crypto.randomUUID()}`
-        : `rule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    if (!usedIds || !usedIds.has(candidate)) {
-      return candidate;
-    }
-  }
-  return `rule-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
-
-function sanitizeCustomHeaders(raw: unknown): Record<string, string> {
-  const result: Record<string, string> = {};
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return result;
-  }
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    const key = k.trim();
-    if (key && typeof v === "string") {
-      result[key] = v;
-    }
-  }
-  return result;
-}
-
-function createDefaultRule(
-  provider: RemoteProviderId,
-  id: string,
-  base: {
-    localFolder?: string;
-    enabled?: boolean;
-    customHeaders?: Record<string, string>;
-  } = {},
-): FolderRule {
-  const common = {
-    id,
-    localFolder: base.localFolder ?? "_ignore/assets",
-    enabled: base.enabled ?? true,
-    customHeaders: base.customHeaders ? { ...base.customHeaders } : {},
-  };
-  if (provider === "s3") {
-    return {
-      ...common,
-      provider: "s3",
-      endpoint: "",
-      region: "us-east-1",
-      bucket: "",
-      prefix: "",
-      accessKeyId: "",
-      secretAccessKeySecretId: "",
-      sessionTokenSecretId: "",
-      pathStyle: true,
-    };
-  }
-  return {
-    ...common,
-    provider: "webdav",
-    remoteBaseUrl: "",
-    useBasicAuth: false,
-    username: "",
-    passwordSecretId: "",
-  };
-}
-
-function sanitizeRule(
-  raw: Record<string, unknown>,
-  usedIds: Set<string>,
-): FolderRule | null {
-  if (raw.provider !== "webdav" && raw.provider !== "s3") {
-    return null;
-  }
-
-  const rawId = readTrimmed(raw, "id");
-  const id = rawId && !usedIds.has(rawId) ? rawId : generateRuleId(usedIds);
-  usedIds.add(id);
-
-  const common = {
-    id,
-    localFolder: normalizeFolder(readString(raw, "localFolder")),
-    enabled: raw.enabled !== false,
-    customHeaders: sanitizeCustomHeaders(raw.customHeaders),
-  };
-
-  if (raw.provider === "s3") {
-    return {
-      ...common,
-      provider: "s3",
-      endpoint: readUrl(raw, "endpoint"),
-      region: readTrimmed(raw, "region", "us-east-1"),
-      bucket: normalizeS3Bucket(readString(raw, "bucket")),
-      prefix: normalizeS3Prefix(readString(raw, "prefix")),
-      accessKeyId: readTrimmed(raw, "accessKeyId"),
-      secretAccessKeySecretId: readTrimmed(raw, "secretAccessKeySecretId"),
-      sessionTokenSecretId: readTrimmed(raw, "sessionTokenSecretId"),
-      pathStyle: typeof raw.pathStyle === "boolean" ? raw.pathStyle : true,
-    };
-  }
-
-  return {
-    ...common,
-    provider: "webdav",
-    remoteBaseUrl: readUrl(raw, "remoteBaseUrl"),
-    useBasicAuth: Boolean(raw.useBasicAuth),
-    username: readString(raw, "username"),
-    passwordSecretId: readTrimmed(raw, "passwordSecretId"),
-  };
-}
-
-export function sanitizeSettings(
-  raw:
-    | Partial<AttachmentsOnDemandSettings>
-    | Record<string, unknown>
-    | null
-    | undefined,
-): AttachmentsOnDemandSettings {
-  const merged = Object.assign({}, DEFAULT_SETTINGS, raw ?? {});
-
-  const extensions = Array.isArray(merged.extensions)
-    ? Array.from(
-        new Set(
-          merged.extensions
-            .map((e) => normalizeExtension(String(e)))
-            .filter(Boolean),
-        ),
-      )
-    : [...DEFAULT_EXTENSIONS];
-
-  const usedRuleIds = new Set<string>();
-  const rules: FolderRule[] = Array.isArray(merged.rules)
-    ? (merged.rules as unknown[])
-        .filter((r): r is Record<string, unknown> =>
-          Boolean(r && typeof r === "object" && !Array.isArray(r)),
-        )
-        .map((r) => sanitizeRule(r, usedRuleIds))
-        .filter((r): r is FolderRule => r !== null)
-    : [];
-
-  return {
-    rules,
-    extensions,
-    chunkSizeMB: clampSetting(merged.chunkSizeMB, "chunkSizeMB"),
-    chunkConcurrency: clampSetting(merged.chunkConcurrency, "chunkConcurrency"),
-    maxConcurrentFiles: clampSetting(
-      merged.maxConcurrentFiles,
-      "maxConcurrentFiles",
-    ),
-    maxNonRangeFallbackMB: clampSetting(
-      merged.maxNonRangeFallbackMB,
-      "maxNonRangeFallbackMB",
-    ),
-    maxLocalCacheMB: clampSetting(merged.maxLocalCacheMB, "maxLocalCacheMB"),
-    maxUploadSizeMB: clampSetting(merged.maxUploadSizeMB, "maxUploadSizeMB"),
-    allowUpload: Boolean(merged.allowUpload),
-    overwriteExisting: Boolean(merged.overwriteExisting),
-    autoUpdateDelaySeconds: clampSetting(
-      merged.autoUpdateDelaySeconds,
-      "autoUpdateDelaySeconds",
-    ),
-    failureCooldownSeconds: clampSetting(
-      merged.failureCooldownSeconds,
-      "failureCooldownSeconds",
-    ),
-    showErrorNotices: Boolean(merged.showErrorNotices),
-    debugLogging: Boolean(merged.debugLogging),
-  };
-}
-
-function getRuleConfigWarning(
-  rule: FolderRule,
-  secrets: { getSecret(id: string): string | null },
-): string | null {
-  const missing: string[] = [];
-  if (!normalizeFolder(rule.localFolder)) missing.push("local folder");
-  if (rule.provider === "s3") {
-    if (!buildS3BucketBaseUrl(rule)) missing.push("valid endpoint & bucket");
-    if (!rule.accessKeyId.trim()) missing.push("Access Key ID");
-    const secretId = rule.secretAccessKeySecretId.trim();
-    if (!secretId || !secrets.getSecret(secretId)) {
-      missing.push("Secret Access Key");
-    }
-    const tokenId = rule.sessionTokenSecretId?.trim() ?? "";
-    if (tokenId && !secrets.getSecret(tokenId)) {
-      missing.push("Session Token secret");
-    }
-  } else {
-    if (!normalizeBaseUrl(rule.remoteBaseUrl)) missing.push("valid remote URL");
-    if (rule.useBasicAuth) {
-      const hasUser = Boolean(rule.username?.trim());
-      const passId = rule.passwordSecretId?.trim() ?? "";
-      if (!hasUser && !passId) {
-        missing.push("Basic Auth credentials");
-      } else if (passId && !secrets.getSecret(passId)) {
-        missing.push("Basic Auth password secret");
-      }
-    }
-  }
-  return missing.length > 0
-    ? `Incomplete rule: missing ${missing.join(", ")}.`
-    : null;
-}
+export { DEFAULT_EXTENSIONS, DEFAULT_SETTINGS, sanitizeSettings };
 
 export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   private readonly plugin: AttachmentsOnDemandPlugin;
@@ -356,10 +80,10 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           }),
       )
       .addButton((btn) =>
-        btn.setButtonText("Update all placeholders").onClick(async () => {
+        btn.setButtonText("Refresh all placeholders").onClick(async () => {
           btn.setDisabled(true);
           try {
-            await this.plugin.actions.updateAllPlaceholders();
+            await this.plugin.actions.refreshAllPlaceholders();
           } finally {
             btn.setDisabled(false);
           }
@@ -405,8 +129,8 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     this.addNumericSetting(
       containerEl,
-      "Startup auto-update delay (seconds)",
-      "Run a quiet placeholder update once after Obsidian loads (0 = disabled; takes effect on next startup). Only creates missing 0-byte placeholders and deletes stale 0-byte placeholders; non-empty local files are never deleted.",
+      "Startup auto-refresh delay (seconds)",
+      "Run a quiet placeholder refresh once after Obsidian loads (0 = disabled; takes effect on next startup). Creates missing 0-byte placeholders, deletes stale 0-byte placeholders, and detects conflicts; non-empty local files are never deleted.",
       "autoUpdateDelaySeconds",
       { emptyValue: 0 },
     );
@@ -459,7 +183,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     this.addToggleSetting(
       containerEl,
       "Allow uploads",
-      "Upload newly added, moved, or renamed non-empty attachments in enabled rule folders, and allow manual uploads, retries, and context-menu remote delete. Disable to pause uploads while keeping queued files protected.",
+      "Upload newly created, moved, renamed, or edited non-empty attachments observed while Obsidian is running (offline changes require the manual upload command). Existing remote files are fast-forward updated only when their remote version matches the local baseline; conflicts never auto-overwrite. Disabling pauses queued uploads without canceling uploads already in progress.",
       "allowUpload",
       () => this.display(),
     );
@@ -470,13 +194,6 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         "Max upload file size (MiB)",
         `Maximum size of a single local file allowed for upload (${NUMERIC_SETTINGS.maxUploadSizeMB.min}–${NUMERIC_SETTINGS.maxUploadSizeMB.max} MiB). Files above this limit remain local and protected.`,
         "maxUploadSizeMB",
-      );
-
-      this.addToggleSetting(
-        containerEl,
-        "Overwrite existing remote files",
-        "When enabled, uploads overwrite existing remote files on name collision and re-upload in-place edits. When disabled (default), collisions rename the local file with a timestamp (e.g. photo_20261222175537123.png), update note links, and restore a 0-byte placeholder at the original path.",
-        "overwriteExisting",
       );
     }
 
@@ -499,7 +216,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     this.addToggleSetting(
       containerEl,
       "Show error notices",
-      "Display a notice when hydration, upload, or a quiet placeholder update fails.",
+      "Display a notice when hydration, upload, or a quiet placeholder refresh fails.",
       "showErrorNotices",
     );
 
@@ -872,11 +589,11 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       .setClass("aod-rule-footer")
       .addButton((btn) => {
         btn
-          .setButtonText("Update placeholders")
+          .setButtonText("Refresh placeholders")
           .setCta()
           .setDisabled(!rule.enabled);
         bindRuleAction(btn, async (live) => {
-          await this.plugin.actions.updateRulePlaceholders(live);
+          await this.plugin.actions.refreshRulePlaceholders(live);
         });
       })
       .addButton((btn) => {

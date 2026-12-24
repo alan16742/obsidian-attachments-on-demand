@@ -16,6 +16,7 @@ import {
   sendDeleteObject,
   sendPutObject,
   setHeaderIgnoreCase,
+  toPutObjectResult,
   TransferCancelledError,
 } from "./http";
 import type {
@@ -25,6 +26,7 @@ import type {
   ObjectTransferContext,
   PreparedRequest,
   PrepareRequestInput,
+  PutObjectResult,
   RemoteDeleteBatchResult,
   RemoteEntry,
   RemoteListResult,
@@ -48,6 +50,7 @@ export interface PropfindEntry {
   isCollection: boolean;
   contentLength?: number;
   etag?: string;
+  lastModified?: string;
 }
 
 export function getWebDavParentDirs(relativePath: string): string[] {
@@ -122,6 +125,7 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
     let isCollection = false;
     let contentLength: number | undefined;
     let etag: string | undefined;
+    let lastModified: string | undefined;
 
     for (const ps of activePropstats) {
       const prop = ps.prop;
@@ -145,6 +149,11 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
         const rawEtag = asXmlText(prop.getetag)?.trim();
         if (rawEtag) etag = rawEtag;
       }
+
+      if (lastModified === undefined && "getlastmodified" in prop) {
+        const rawLastMod = asXmlText(prop.getlastmodified)?.trim();
+        if (rawLastMod) lastModified = rawLastMod;
+      }
     }
 
     if (!hasResourceType) {
@@ -153,6 +162,7 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
 
     const entry: PropfindEntry = { href, isCollection, contentLength };
     if (etag !== undefined) entry.etag = etag;
+    if (lastModified !== undefined) entry.lastModified = lastModified;
     entries.push(entry);
   }
 
@@ -271,6 +281,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
       exists: true,
       contentLength: matched.contentLength,
       etag: matched.etag,
+      lastModified: matched.lastModified,
     };
   }
 
@@ -318,6 +329,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
         exists: true,
         contentLength: entry.contentLength,
         etag: entry.etag,
+        lastModified: entry.lastModified,
       });
     }
     return entries;
@@ -394,7 +406,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     relativePath: string,
     body: ArrayBuffer,
     ctx: ObjectTransferContext = {},
-  ): Promise<void> {
+  ): Promise<PutObjectResult> {
     const url = this.buildObjectUrl(rule, relativePath);
     if (!url) throw new Error(WEBDAV_URL_ERROR);
 
@@ -434,6 +446,8 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     if (parentDirs.length > 0) {
       this.markDirsVerified(verifiedDirs, rule.id, parentDirs);
     }
+
+    return toPutObjectResult(res.headers, body.byteLength);
   }
 
   private clearVerifiedDirsUnder(
@@ -682,6 +696,8 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
           entriesByPath.set(rel, {
             relativePath: rel,
             size: entry.contentLength,
+            etag: entry.etag,
+            lastModified: entry.lastModified,
           });
         }
       }

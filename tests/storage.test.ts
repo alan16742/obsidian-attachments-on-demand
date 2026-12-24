@@ -40,6 +40,7 @@ describe("LruAccessStore", () => {
         size: 100 + i,
         mtime: 2000 + i,
         remoteUrl: `https://example.com/dav/assets/existing-${i}.png`,
+        remoteVersion: `etag:existing-${i}`,
       };
     }
 
@@ -95,6 +96,7 @@ describe("LruAccessStore", () => {
           size: 512,
           mtime: 100,
           remoteUrl: "https://example.com/dav/assets/a.png",
+          remoteVersion: "size:512",
         },
       ],
       [
@@ -104,6 +106,7 @@ describe("LruAccessStore", () => {
           size: 1024,
           mtime: 200,
           remoteUrl: "https://example.com/dav/assets/b.png",
+          remoteVersion: "size:1024",
         },
       ],
     ]);
@@ -118,6 +121,7 @@ describe("LruAccessStore", () => {
       size: 512,
       mtime: 100,
       remoteUrl: "https://example.com/dav/assets/a.png",
+      remoteVersion: "size:512",
     });
     expect(store2.get("_ignore/assets/b.png")?.accessedAt).toBe(6000);
 
@@ -133,11 +137,18 @@ describe("LruAccessStore", () => {
   it("drops invalid/legacy entries on load and matches fingerprints strictly on size, rounded mtime, and remoteUrl", async () => {
     const rawTable = createMemoryTable<unknown>({
       "_ignore/assets/legacy.png": 12345,
+      "_ignore/assets/no-version.png": {
+        accessedAt: 5000,
+        size: 256,
+        mtime: 1700000000123,
+        remoteUrl: "https://example.com/dav/assets/no-version.png",
+      },
       "_ignore/assets/valid.png": {
         accessedAt: 5000,
         size: 256,
         mtime: 1700000000123.2,
         remoteUrl: "https://example.com/dav/assets/valid.png",
+        remoteVersion: "etag:v1",
       },
     }) as KeyValueTable<LruManagedEntry>;
 
@@ -147,6 +158,7 @@ describe("LruAccessStore", () => {
 
     expect(store.size()).toBe(1);
     expect(store.get("_ignore/assets/legacy.png")).toBeUndefined();
+    expect(store.get("_ignore/assets/no-version.png")).toBeUndefined();
     const entry = store.get("_ignore/assets/valid.png");
     expect(
       isLruManagedMatch(

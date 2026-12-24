@@ -706,7 +706,7 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
       },
     );
 
-    expect(res).toEqual({ bytesWritten: total, streamed: true });
+    expect(res).toMatchObject({ bytesWritten: total, streamed: true });
     expect(seenRanges).toHaveLength(4);
     // Every chunk must have a distinct SigV4 signature because Range is signed!
     const uniqueSignatures = new Set(
@@ -748,7 +748,7 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
         },
       },
     );
-    expect(smallRes).toEqual({ bytesWritten: 1024, streamed: false });
+    expect(smallRes).toMatchObject({ bytesWritten: 1024, streamed: false });
     expect(files.get("_ignore/s3/small.jpg")?.byteLength).toBe(1024);
 
     const hugePayload = new Uint8Array(2 * 1024 * 1024);

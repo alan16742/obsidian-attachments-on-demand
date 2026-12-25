@@ -10,6 +10,12 @@ Opening a note with a 0-byte placeholder fetches the file automatically and hand
 | :---: | :---: |
 | ![0-byte placeholder loading](assets/demo-loading.png) | ![Hydrated native render](assets/demo-hydrated.png) |
 
+## Boundaries
+
+- **Exclude rule folders from sync**: Add all rule folders to your sync tool's ignore list (Obsidian Sync, Git, iCloud, etc.) so downloaded or newly created attachments are not synced twice.
+- **No automatic remote delete or rename**: Normal local deletions and renames never modify remote storage, and moving a file never creates a 0-byte placeholder at the old path. When **Allow uploads** is enabled and you move a previously synced non-empty file, a clickable notice lets you open the **AOD Sync** panel to explicitly **Delete remote** or **Keep** the old remote copy (it waits until the moved copy finishes uploading). Remote objects are otherwise only deleted when you explicitly choose **AOD: Delete local & remote** from the file/folder context menu (requires **Allow uploads**; S3 credentials need `s3:DeleteObject`).
+- **Not on the official Obsidian plugin marketplace**: This plugin monkey-patches Obsidian's `app.vault.getResourcePath` (via `monkey-around`) to intercept 0-byte placeholders on demand, so it will not be published on the official Community Plugins marketplace. Install it manually (see [Development](#development)).
+
 ## How It Works
 
 Configure one or more **Folder Mapping Rules** linking a vault folder (e.g. `_ignore/assets`) to a WebDAV directory or S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, `rclone serve s3`, etc.):
@@ -30,12 +36,6 @@ Configure one or more **Folder Mapping Rules** linking a vault folder (e.g. `_ig
 - **Space reclamation**:
   - **Max local cache size (MiB)** automatically truncates least-recently-used **managed** cache files (files downloaded or uploaded by the plugin whose local copy has not been modified) back to 0-byte placeholders; unmanaged files are never automatically evicted.
   - Manual **Dehydrate** / **Dehydrate all folders** truncates only managed cached files back to 0-byte placeholders; unmanaged files are kept untouched.
-
-## Boundaries
-
-- **No automatic remote delete or rename**: Normal local deletions and renames never modify remote storage, and moving a file never creates a 0-byte placeholder at the old path. When **Allow uploads** is enabled and you move a previously synced non-empty file, a clickable notice lets you open the **AOD Sync** panel to explicitly **Delete remote** or **Keep** the old remote copy (it waits until the moved copy finishes uploading). Remote objects are otherwise only deleted when you explicitly choose **AOD: Delete local & remote** from the file/folder context menu (requires **Allow uploads**; S3 credentials need `s3:DeleteObject`).
-- **Exclude rule folders from sync**: Add all rule folders to your sync tool's ignore list (Obsidian Sync, Git, iCloud, etc.) so downloaded or newly created attachments are not synced twice.
-- **Standalone**: Works independently of any sync plugin.
 
 ## Development
 

@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { App, RequestUrlParam, RequestUrlResponse } from "obsidian";
 import { TFile } from "./mocks/obsidian";
-import { dehydrateRuleFolder, PlaceholderHydrator } from "../src/download";
+import {
+  dehydrateFiles,
+  dehydrateRuleFolder,
+  PlaceholderHydrator,
+  previewDehydrateFiles,
+} from "../src/download";
 import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
 import { DEFAULT_SETTINGS } from "../src/ui/settings";
 import type { FolderRule } from "../src/core/types";
@@ -830,6 +835,77 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     expect(deh.dehydratedFiles).toBe(1);
     expect(stillRemote.stat.size).toBe(0);
     expect(removedRemotely.stat.size).toBe(size700K);
+
+    await hydrator.destroy();
+  });
+
+  it("supports per-file/selection previewDehydrateFiles, dehydrateFiles, and single-path failure retry", async () => {
+    const { app, tfiles } = createTestEnv({
+      "_ignore/assets/managed.jpg": 4096,
+      "_ignore/assets/unmanaged.jpg": 2048,
+      "_ignore/assets/missing.jpg": 0,
+    });
+
+    const hydrator = new PlaceholderHydrator(
+      app,
+      {
+        ...DEFAULT_SETTINGS,
+        rules: [sampleRule],
+        failureCooldownSeconds: 60,
+        showErrorNotices: false,
+      },
+      async () => ({
+        status: 404,
+        headers: {},
+        text: "Not Found",
+        arrayBuffer: new ArrayBuffer(0),
+        json: null,
+      }),
+    );
+
+    const managed = tfiles.get("_ignore/assets/managed.jpg")!;
+    const unmanaged = tfiles.get("_ignore/assets/unmanaged.jpg")!;
+    const missing = tfiles.get("_ignore/assets/missing.jpg")!;
+
+    hydrator.markFileManaged(managed.path, {
+      size: managed.stat.size,
+      mtime: managed.stat.mtime,
+      remoteUrl: "https://example.com/dav/assets/managed.jpg",
+    });
+
+    const preview = previewDehydrateFiles(
+      [managed, unmanaged],
+      [sampleRule],
+      ["jpg"],
+      { managedEntries: hydrator.getManagedEntries() },
+    );
+    expect(preview).toEqual({
+      managedFiles: 1,
+      managedBytes: 4096,
+      unmanagedFiles: 1,
+      unmanagedBytes: 2048,
+    });
+
+    const res = await dehydrateFiles(
+      app.vault,
+      [managed, unmanaged],
+      [sampleRule],
+      ["jpg"],
+      {
+        managedEntries: hydrator.getManagedEntries(),
+        onDehydrated: (p) => hydrator.onFileDehydrated(p),
+      },
+    );
+    expect(res).toEqual({ dehydratedFiles: 1, reclaimedBytes: 4096 });
+    expect(managed.stat.size).toBe(0);
+    expect(unmanaged.stat.size).toBe(2048);
+
+    // Trigger failure cooldown on missing.jpg, verify isPathFailed + retryFailedPath
+    hydrator.interceptGetResourcePath(missing, (f) => `local://${f.path}`);
+    await waitUntil(() => hydrator.getStats().pending === 0);
+    expect(hydrator.isPathFailed(missing.path)).toBe(true);
+    expect(hydrator.retryFailedPath(missing.path)).toBe(true);
+    expect(hydrator.isPathFailed(missing.path)).toBe(false);
 
     await hydrator.destroy();
   });

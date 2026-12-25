@@ -56,6 +56,7 @@ export class Notice {
   hide(): void {}
 }
 
+export class Modal {}
 export class PluginSettingTab {}
 export class Setting {}
 export class ExtraButtonComponent {}

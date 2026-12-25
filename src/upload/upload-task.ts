@@ -45,6 +45,7 @@ export interface UploadTaskContext {
   log: (msg: string, ...args: unknown[]) => void;
   getBaseline?: (path: string) => LruManagedEntry | undefined;
   onFileRenamed?: (oldPath: string, newPath: string) => void;
+  onCollisionRenamed?: (oldPath: string, newPath: string) => void;
   onFileUploaded?: (info: UploadedFileMetadata) => void;
   onConflict?: (conflict: ConflictRecord) => void;
   onConflictResolved?: (path: string) => void;
@@ -359,6 +360,7 @@ export async function executeUploadTask(
           uploadedRemoteUrl = renamed.remoteUrl;
           currentFile = renamed.file;
           record = ctx.queueStore.get(currentPath) ?? record;
+          ctx.onCollisionRenamed?.(renamed.oldPath, renamed.newPath);
         }
       }
     }

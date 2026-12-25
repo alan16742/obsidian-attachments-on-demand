@@ -1,9 +1,7 @@
 import type { TFile, Vault } from "obsidian";
 import {
-  buildRemoteUrlForRule,
   isExtensionAllowed,
   iterRuleFiles,
-  normalizeFolder,
   resolveRemoteTarget,
 } from "../core/rules";
 import { isLruManagedMatch, type LruManagedEntry } from "../storage";
@@ -51,32 +49,39 @@ interface CacheFileItem {
   entry?: LruManagedEntry;
 }
 
-function isFileManagedForRule(
-  file: TFile,
-  rule: FolderRule,
-  prefix: string,
-  managedEntries?: ReadonlyMap<string, LruManagedEntry>,
-): boolean {
-  if (!managedEntries) return false;
-  const remoteUrl = buildRemoteUrlForRule(rule, file.path.slice(prefix.length));
-  return Boolean(
-    remoteUrl &&
-      isLruManagedMatch(managedEntries.get(file.path), file.stat, remoteUrl),
-  );
-}
-
-function* iterDehydrateCandidates(
-  files: TFile[],
-  rule: FolderRule,
+function* iterCandidateTargets(
+  files: Iterable<TFile>,
+  rules: FolderRule[],
   extensions: string[],
-  options: Pick<DehydrateRuleOptions, "allRules" | "isProtected">,
-): Generator<{ file: TFile; prefix: string }> {
-  for (const item of iterRuleFiles(files, rule, extensions, options.allRules)) {
-    if (item.file.stat.size <= 0 || options.isProtected?.(item.file.path)) {
+  isExcluded?: (path: string) => boolean,
+): Generator<{ file: TFile; remoteUrl: string }> {
+  for (const file of files) {
+    if (
+      file.stat.size <= 0 ||
+      !isExtensionAllowed(file.path, extensions) ||
+      isExcluded?.(file.path)
+    ) {
       continue;
     }
-    yield item;
+    const target = resolveRemoteTarget(file.path, rules);
+    if (target) yield { file, remoteUrl: target.remoteUrl };
   }
+}
+
+function collectRuleFiles(
+  vault: Vault,
+  targetRules: FolderRule[],
+  extensions: string[],
+  allRules?: FolderRule[],
+): TFile[] {
+  const files = vault.getFiles();
+  const out: TFile[] = [];
+  for (const rule of targetRules) {
+    for (const { file } of iterRuleFiles(files, rule, extensions, allRules)) {
+      out.push(file);
+    }
+  }
+  return out;
 }
 
 async function dehydrateOne(
@@ -113,23 +118,54 @@ function collectCacheFiles(
 ): CacheFileItem[] {
   if (!rules.some((r) => r.enabled)) return [];
   const items: CacheFileItem[] = [];
-  for (const file of vault.getFiles()) {
-    if (
-      file.stat.size <= 0 ||
-      !isExtensionAllowed(file.path, extensions) ||
-      isExcluded?.(file.path)
-    ) {
-      continue;
-    }
-    const target = resolveRemoteTarget(file.path, rules);
-    if (!target) continue;
+  for (const { file, remoteUrl } of iterCandidateTargets(
+    vault.getFiles(),
+    rules,
+    extensions,
+    isExcluded,
+  )) {
     const entry = managedEntries?.get(file.path);
-    if (managedEntries && !isLruManagedMatch(entry, file.stat, target.remoteUrl)) {
+    if (managedEntries && !isLruManagedMatch(entry, file.stat, remoteUrl)) {
       continue;
     }
-    items.push({ file, remoteUrl: target.remoteUrl, entry });
+    items.push({ file, remoteUrl, entry });
   }
   return items;
+}
+
+export function previewDehydrateFiles(
+  files: Iterable<TFile>,
+  rules: FolderRule[],
+  extensions: string[],
+  options: Pick<DehydrateRuleOptions, "isProtected" | "managedEntries"> = {},
+): DehydratePreview {
+  const preview: DehydratePreview = {
+    managedFiles: 0,
+    managedBytes: 0,
+    unmanagedFiles: 0,
+    unmanagedBytes: 0,
+  };
+  for (const { file, remoteUrl } of iterCandidateTargets(
+    files,
+    rules,
+    extensions,
+    options.isProtected,
+  )) {
+    if (
+      isLruManagedMatch(
+        options.managedEntries?.get(file.path),
+        file.stat,
+        remoteUrl,
+      )
+    ) {
+      preview.managedFiles++;
+      preview.managedBytes += file.stat.size;
+    } else {
+      preview.unmanagedFiles++;
+      preview.unmanagedBytes += file.stat.size;
+    }
+  }
+  return preview;
 }
 
 export function previewDehydrateCandidates(
@@ -138,41 +174,37 @@ export function previewDehydrateCandidates(
   extensions: string[],
   options: Pick<DehydrateRuleOptions, "allRules" | "isProtected" | "managedEntries"> = {},
 ): DehydratePreview {
-  const preview: DehydratePreview = {
-    managedFiles: 0,
-    managedBytes: 0,
-    unmanagedFiles: 0,
-    unmanagedBytes: 0,
-  };
-  const files = vault.getFiles();
-
-  for (const rule of targetRules) {
-    for (const { file, prefix } of iterDehydrateCandidates(files, rule, extensions, options)) {
-      if (isFileManagedForRule(file, rule, prefix, options.managedEntries)) {
-        preview.managedFiles++;
-        preview.managedBytes += file.stat.size;
-      } else {
-        preview.unmanagedFiles++;
-        preview.unmanagedBytes += file.stat.size;
-      }
-    }
-  }
-  return preview;
+  return previewDehydrateFiles(
+    collectRuleFiles(vault, targetRules, extensions, options.allRules),
+    options.allRules ?? targetRules.map((r) => ({ ...r, enabled: true })),
+    extensions,
+    options,
+  );
 }
 
-export async function dehydrateRuleFolder(
+export async function dehydrateFiles(
   vault: Vault,
-  rule: FolderRule,
+  files: Iterable<TFile>,
+  rules: FolderRule[],
   extensions: string[],
-  options: DehydrateRuleOptions = {},
+  options: Omit<DehydrateRuleOptions, "allRules"> = {},
 ): Promise<DehydrateSummary> {
   let dehydratedFiles = 0;
   let reclaimedBytes = 0;
 
-  for (const { file, prefix } of iterDehydrateCandidates(vault.getFiles(), rule, extensions, options)) {
+  for (const { file, remoteUrl } of iterCandidateTargets(
+    files,
+    rules,
+    extensions,
+    options.isProtected,
+  )) {
     if (
       options.managedEntries &&
-      !isFileManagedForRule(file, rule, prefix, options.managedEntries)
+      !isLruManagedMatch(
+        options.managedEntries.get(file.path),
+        file.stat,
+        remoteUrl,
+      )
     ) {
       continue;
     }
@@ -183,6 +215,21 @@ export async function dehydrateRuleFolder(
     }
   }
   return { dehydratedFiles, reclaimedBytes };
+}
+
+export async function dehydrateRuleFolder(
+  vault: Vault,
+  rule: FolderRule,
+  extensions: string[],
+  options: DehydrateRuleOptions = {},
+): Promise<DehydrateSummary> {
+  return dehydrateFiles(
+    vault,
+    collectRuleFiles(vault, [rule], extensions, options.allRules),
+    options.allRules ?? [{ ...rule, enabled: true }],
+    extensions,
+    options,
+  );
 }
 
 export function getCacheUsage(
@@ -262,26 +309,6 @@ export async function enforceLocalCacheLimit(
       reclaimedBytes += freed;
       dehydratedFiles++;
     }
-  }
-  return { dehydratedFiles, reclaimedBytes };
-}
-
-/**
- * Dehydrates all enabled folder rules with a non-empty localFolder and aggregates totals.
- */
-export async function dehydrateAllRules(
-  vault: Vault,
-  rules: FolderRule[],
-  extensions: string[],
-  options: Omit<DehydrateRuleOptions, "allRules"> = {},
-): Promise<DehydrateSummary> {
-  let dehydratedFiles = 0;
-  let reclaimedBytes = 0;
-  for (const rule of rules) {
-    if (!rule.enabled || !normalizeFolder(rule.localFolder)) continue;
-    const s = await dehydrateRuleFolder(vault, rule, extensions, { ...options, allRules: rules });
-    dehydratedFiles += s.dehydratedFiles;
-    reclaimedBytes += s.reclaimedBytes;
   }
   return { dehydratedFiles, reclaimedBytes };
 }

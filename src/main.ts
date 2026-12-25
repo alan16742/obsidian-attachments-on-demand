@@ -1,12 +1,5 @@
 import { around } from "monkey-around";
-import {
-  Notice,
-  Plugin,
-  type Menu,
-  type TAbstractFile,
-  type TFile,
-  type Vault,
-} from "obsidian";
+import { Notice, Plugin, type TFile, type Vault } from "obsidian";
 import { PluginActions, registerPluginCommands } from "./commands";
 import { PlaceholderHydrator } from "./download";
 import {
@@ -29,10 +22,7 @@ import {
   sanitizeSettings,
 } from "./ui/settings";
 import { UploadStatusBar } from "./ui/status-bar";
-import {
-  AttachmentUploader,
-  resolveRemoteDeleteSelection,
-} from "./upload";
+import { AttachmentUploader } from "./upload";
 import { InternalWriteSuppressor } from "./core/write-suppressor";
 
 export default class AttachmentsOnDemandPlugin extends Plugin {
@@ -120,12 +110,15 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
           this.refreshConflictsViews();
         },
         onConflictsChange: () => this.refreshConflictsViews(),
-        onRemoteUpdatedFile: async (file) => {
-          const res = await this.hydrator.overwriteLocalFromRemote(file);
-          return res.ok;
-        },
+        onStaleRemoteCopiesChange: () => this.refreshConflictsViews(),
+        onStaleRemoteCopyDetected: (entry) =>
+          this.actions.notifyStaleRemoteCopy(entry.oldPath),
+        onRemoteUpdatedFile: async (file) =>
+          (await this.hydrator.overwriteLocalFromRemote(file)).ok,
         onFileRenamed: (oldPath, newPath) =>
           this.hydrator.onFileRenamed(oldPath, newPath),
+        onCollisionRenamed: (oldPath, newPath) =>
+          this.actions.notifyCollisionRenamed(oldPath, newPath),
         onFileUploaded: (info) =>
           this.hydrator.onFileUploaded(info.path, {
             size: info.size,
@@ -152,17 +145,10 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       CONFLICTS_VIEW_TYPE,
       (leaf) =>
         new ConflictsView(leaf, {
-          getConflicts: () => this.uploader.getConflicts(),
-          getUploadStats: () => this.uploader.getStats(),
-          getActiveDownloads: () => this.hydrator.getActiveDownloads(),
-          getActiveUploadPaths: () => this.uploader.getActiveUploadPaths(),
+          hydrator: this.hydrator,
+          uploader: this.uploader,
+          actions: this.actions,
           getAllowUpload: () => this.settings.allowUpload,
-          onDownloadAll: () => this.actions.resolveAllConflictsByDownload(),
-          onUploadAll: () => this.actions.resolveAllConflictsByUpload(),
-          onResolveDownload: (path) =>
-            this.actions.resolveConflictByDownload(path),
-          onResolveUpload: (path) =>
-            this.actions.resolveConflictByUpload(path),
         }),
     );
 
@@ -181,6 +167,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
   onunload(): void {
     this.unloading = true;
     this.clearStartupUpdateTimer();
+    this.actions?.destroy();
     if (this.unpatchVault) {
       this.unpatchVault();
       this.unpatchVault = null;
@@ -292,8 +279,9 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     );
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
-        this.hydrator.onFileRenamed(oldPath, file.path);
+        // Call uploader before hydrator so oldPath's baseline is still readable for stale-copy detection.
         this.uploader.onFileRenamed(file, oldPath);
+        this.hydrator.onFileRenamed(oldPath, file.path);
       }),
     );
     this.registerEvent(
@@ -303,12 +291,12 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     );
     this.registerEvent(
       this.app.workspace.on("file-menu", (menu, file) => {
-        this.addRemoteDeleteMenuItem(menu, [file]);
+        this.actions.populateContextMenu(menu, [file]);
       }),
     );
     this.registerEvent(
       this.app.workspace.on("files-menu", (menu, files) => {
-        this.addRemoteDeleteMenuItem(menu, files);
+        this.actions.populateContextMenu(menu, files);
       }),
     );
     if (typeof window !== "undefined") {
@@ -322,35 +310,6 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         }
       });
     }
-  }
-
-  private addRemoteDeleteMenuItem(
-    menu: Menu,
-    items: TAbstractFile[],
-  ): void {
-    const selection = resolveRemoteDeleteSelection(
-      items,
-      this.app.vault,
-      this.settings,
-    );
-    if (!selection) return;
-
-    const title = selection.singleSubfolder
-      ? "AOD: Delete folder attachments (local & remote)"
-      : selection.targets.length > 1
-        ? `AOD: Delete ${selection.targets.length} files (local & remote)`
-        : "AOD: Delete local & remote";
-
-    menu.addItem((item) => {
-      item
-        .setTitle(title)
-        .setIcon("trash-2")
-        .setWarning(true)
-        .setSection("danger")
-        .onClick(() => {
-          void this.actions.deleteLocalAndRemote(selection);
-        });
-    });
   }
 
   private scheduleStartupTasks(): void {

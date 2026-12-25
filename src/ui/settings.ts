@@ -8,6 +8,7 @@ import {
   type TextComponent,
 } from "obsidian";
 import { getCacheUsage } from "../download";
+import { confirmDialog } from "./confirm-modal";
 import type AttachmentsOnDemandPlugin from "../main";
 import {
   formatBytes,
@@ -39,6 +40,7 @@ export { DEFAULT_EXTENSIONS, DEFAULT_SETTINGS, sanitizeSettings };
 export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   private readonly plugin: AttachmentsOnDemandPlugin;
   private readonly ruleWarningEls = new Map<string, HTMLElement>();
+  private readonly editedMappingRuleIds = new Set<string>();
 
   constructor(app: App, plugin: AttachmentsOnDemandPlugin) {
     super(app, plugin);
@@ -309,9 +311,20 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   private syncRuleWarning(rule: FolderRule): void {
     const el = this.ruleWarningEls.get(rule.id);
     if (!el) return;
+    const parts: string[] = [];
     const warning = getRuleConfigWarning(rule, this.plugin.secrets);
-    el.setText(warning ?? "");
-    el.style.display = warning ? "" : "none";
+    if (warning) parts.push(warning);
+    if (this.editedMappingRuleIds.has(rule.id)) {
+      const pending = this.plugin.uploader.countPendingForRule(rule.id);
+      if (pending > 0) {
+        parts.push(
+          `${pending} pending ${pending === 1 ? "upload is" : "uploads are"} queued for this rule. Changing the folder or remote target may block or misroute queued uploads.`,
+        );
+      }
+    }
+    const text = parts.join(" ");
+    el.setText(text);
+    el.style.display = text ? "" : "none";
   }
 
   private async updateRule(
@@ -350,6 +363,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       placeholder: string;
       transform?: (val: string) => string;
       fullWidth?: boolean;
+      mappingField?: boolean;
       onInput?: (val: string) => void;
     },
   ): void {
@@ -362,6 +376,9 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         .onChange(async (val) => {
           const next = opts.transform ? opts.transform(val) : val.trim();
           opts.onInput?.(next);
+          if (opts.mappingField) {
+            this.editedMappingRuleIds.add(rule.id);
+          }
           await this.updateTypedRule(rule.id, rule.provider, (r) => {
             (r as unknown as R)[key] = next as R[K];
           });
@@ -433,6 +450,21 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       .setIcon("trash-2")
       .setTooltip("Remove rule")
       .onClick(async () => {
+        const pending = this.plugin.uploader.countPendingForRule(ruleId);
+        if (pending > 0) {
+          const confirmed = await confirmDialog(this.app, {
+            title: "Remove rule",
+            message: `Remove rule "${rule.localFolder || ruleId}"?`,
+            notice: {
+              text: `${pending} pending ${pending === 1 ? "upload is" : "uploads are"} still queued for this rule. Removing the rule will leave them paused or reassigned.`,
+              danger: true,
+            },
+            confirmText: "Remove rule",
+            confirmClass: "mod-warning",
+          });
+          if (!confirmed) return;
+        }
+        this.editedMappingRuleIds.delete(ruleId);
         this.plugin.settings.rules = this.plugin.settings.rules.filter(
           (r) => r.id !== ruleId,
         );
@@ -451,6 +483,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       desc: "Vault-relative folder where 0-byte placeholders live.",
       placeholder: "_ignore/assets",
       transform: normalizeFolder,
+      mappingField: true,
       onInput: (normalized) => {
         titleEl.setText(`${providerTag} ${normalized || `Rule #${index + 1}`}`);
       },
@@ -566,43 +599,21 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       renderHeaderRow(row, false);
     }
 
-    const bindRuleAction = (
-      btn: {
-        setDisabled: (d: boolean) => unknown;
-        onClick: (cb: () => Promise<void>) => unknown;
-      },
-      action: (live: FolderRule) => Promise<void>,
-    ): void => {
-      btn.onClick(async () => {
+    const footer = new Setting(card).setClass("aod-rule-footer");
+    footer.addButton((btn) =>
+      btn.setButtonText("Test connection").onClick(async () => {
         const live = this.getLiveRule(ruleId);
-        if (!live?.enabled) return;
+        if (!live) return;
         btn.setDisabled(true);
+        footer.setDesc("Testing connection...");
         try {
-          await action(live);
+          const res = await this.plugin.actions.testRuleConnection(live);
+          footer.setDesc(`${res.ok ? "✓" : "✗"} ${res.message}`);
         } finally {
-          btn.setDisabled(!this.getLiveRule(ruleId)?.enabled);
+          btn.setDisabled(false);
         }
-      });
-    };
-
-    new Setting(card)
-      .setClass("aod-rule-footer")
-      .addButton((btn) => {
-        btn
-          .setButtonText("Refresh placeholders")
-          .setCta()
-          .setDisabled(!rule.enabled);
-        bindRuleAction(btn, async (live) => {
-          await this.plugin.actions.refreshRulePlaceholders(live);
-        });
-      })
-      .addButton((btn) => {
-        btn.setButtonText("Dehydrate").setDisabled(!rule.enabled);
-        bindRuleAction(btn, async (live) => {
-          await this.plugin.actions.dehydrateRule(live);
-          this.display();
-        });
-      });
+      }),
+    );
   }
 
   private renderWebDavFields(card: HTMLElement, rule: WebDavRule): void {
@@ -612,6 +623,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       placeholder: "https://example.com/dav/assets",
       transform: (v) => v.trim().replace(/\/+$/, ""),
       fullWidth: true,
+      mappingField: true,
     });
 
     this.addRuleToggleField(
@@ -645,6 +657,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       placeholder: "https://s3.us-east-1.amazonaws.com",
       transform: (v) => v.trim().replace(/\/+$/, ""),
       fullWidth: true,
+      mappingField: true,
     });
     this.addRuleTextField(card, rule, "region", {
       name: "Region",
@@ -655,12 +668,14 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       name: "Bucket",
       placeholder: "my-attachments",
       transform: normalizeS3Bucket,
+      mappingField: true,
     });
     this.addRuleTextField(card, rule, "prefix", {
       name: "Prefix (optional)",
       desc: "Optional key prefix inside the bucket mapped to the local folder (leave empty for bucket root).",
       placeholder: "vault/assets",
       transform: normalizeS3Prefix,
+      mappingField: true,
     });
     this.addRuleTextField(card, rule, "accessKeyId", {
       name: "Access Key ID",

@@ -1,13 +1,30 @@
-import { Notice, TFile, type App, type Plugin } from "obsidian";
 import {
-  dehydrateAllRules,
-  dehydrateRuleFolder,
-  previewDehydrateCandidates,
+  Notice,
+  TFile,
+  TFolder,
+  type App,
+  type Menu,
+  type Plugin,
+  type TAbstractFile,
+} from "obsidian";
+import {
+  dehydrateFiles,
+  previewDehydrateFiles,
   type PlaceholderHydrator,
 } from "./download";
-import { formatBytes, normalizeFolder } from "./core/rules";
-import type { SecretResolver } from "./core/secrets";
+import {
+  findMatchingRuleForFolder,
+  formatBytes,
+  isExtensionAllowed,
+  isInsideTempDir,
+  iterRuleFiles,
+  normalizeFolder,
+  resolveRemoteTarget,
+} from "./core/rules";
+import { getRuleConfigWarning } from "./core/settings";
+import { redactRuleSecrets, type SecretResolver } from "./core/secrets";
 import { syncPlaceholdersForRule } from "./download/placeholder-sync";
+import { getProviderForRule } from "./providers";
 import type {
   AttachmentsOnDemandSettings,
   DehydrateSummary,
@@ -16,8 +33,10 @@ import type {
 } from "./core/types";
 import {
   countReferencingNotes,
+  executeDeleteStaleRemoteCopies,
   executeRemoteDelete,
   MAX_REMOTE_DELETE_FILES,
+  resolveRemoteDeleteSelection,
   type AttachmentUploader,
   type RemoteDeleteSelection,
 } from "./upload";
@@ -36,8 +55,34 @@ export interface PluginActionsContext {
   onOpenConflictsPanel?: () => Promise<void> | void;
 }
 
-function plural(count: number, singular: string, pluralForm = `${singular}s`): string {
+function plural(
+  count: number,
+  singular: string,
+  pluralForm = `${singular}s`,
+): string {
   return count === 1 ? singular : pluralForm;
+}
+
+function baseName(path: string): string {
+  return path.split("/").pop() ?? path;
+}
+
+function showClickableNotice(
+  message: string,
+  onClick?: () => void,
+  timeout?: number,
+): Notice {
+  const notice = new Notice(message, onClick ? (timeout ?? 8000) : timeout);
+  if (onClick) {
+    const el = (notice as unknown as { noticeEl?: HTMLElement }).noticeEl;
+    if (el && typeof el.addEventListener === "function") {
+      el.addEventListener("click", () => {
+        notice.hide();
+        onClick();
+      });
+    }
+  }
+  return notice;
 }
 
 function formatSyncSummaryNotice(
@@ -73,9 +118,19 @@ function formatSyncSummaryNotice(
 export class PluginActions {
   private readonly ctx: PluginActionsContext;
   private isSyncingPlaceholders = false;
+  private staleNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly pendingStaleNoticePaths = new Set<string>();
 
   constructor(ctx: PluginActionsContext) {
     this.ctx = ctx;
+  }
+
+  destroy(): void {
+    if (this.staleNoticeTimer) {
+      clearTimeout(this.staleNoticeTimer);
+      this.staleNoticeTimer = null;
+    }
+    this.pendingStaleNoticePaths.clear();
   }
 
   private isPathProtected(path: string): boolean {
@@ -83,6 +138,16 @@ export class PluginActions {
       this.ctx.hydrator.isPathPending(path) ||
       this.ctx.uploader.isPathPending(path)
     );
+  }
+
+  private requireUploadsEnabled(forRemoteDelete = false): boolean {
+    if (this.ctx.getSettings().allowUpload) return true;
+    new Notice(
+      forRemoteDelete
+        ? 'Attachments On-Demand: remote deletion requires "Allow uploads" to be enabled in settings.'
+        : 'Attachments On-Demand: uploads are disabled. Enable "Allow uploads" in settings first.',
+    );
+    return false;
   }
 
   private getEnabledRules(
@@ -104,6 +169,162 @@ export class PluginActions {
     return enabledRules;
   }
 
+  notifyCollisionRenamed(oldPath: string, newPath: string): void {
+    if (this.ctx.isUnloading()) return;
+    showClickableNotice(
+      `Attachments On-Demand: "${baseName(oldPath)}" already exists on remote. Renamed local copy to "${baseName(newPath)}" and restored 0-byte placeholder. Click to open.`,
+      () => {
+        const abs = this.ctx.app.vault.getAbstractFileByPath(newPath);
+        if (abs instanceof TFile) {
+          void this.ctx.app.workspace.getLeaf(false).openFile(abs);
+        }
+      },
+    );
+  }
+
+  notifyStaleRemoteCopy(oldPath: string): void {
+    if (this.ctx.isUnloading() || !this.ctx.getSettings().allowUpload) return;
+    this.pendingStaleNoticePaths.add(oldPath);
+    if (this.staleNoticeTimer) clearTimeout(this.staleNoticeTimer);
+    this.staleNoticeTimer = setTimeout(() => {
+      this.staleNoticeTimer = null;
+      const paths = Array.from(this.pendingStaleNoticePaths);
+      this.pendingStaleNoticePaths.clear();
+      if (
+        this.ctx.isUnloading() ||
+        !this.ctx.getSettings().allowUpload ||
+        paths.length === 0
+      ) {
+        return;
+      }
+      const msg =
+        paths.length === 1
+          ? `Attachments On-Demand: moved "${baseName(paths[0])}". Old remote copy still exists — click to open AOD Sync.`
+          : `Attachments On-Demand: ${paths.length} files moved. Old remote copies still exist — click to open AOD Sync.`;
+      showClickableNotice(msg, () => void this.openConflictsPanel());
+    }, 500);
+  }
+
+  populateContextMenu(menu: Menu, items: TAbstractFile[]): void {
+    const settings = this.ctx.getSettings();
+    const single = items.length === 1 ? items[0] : null;
+    const addAction = (
+      title: string,
+      icon: string,
+      run: () => Promise<unknown> | void,
+    ) => {
+      menu.addItem((item) =>
+        item
+          .setTitle(title)
+          .setIcon(icon)
+          .setSection("action")
+          .onClick(() => void run()),
+      );
+    };
+
+    if (single instanceof TFile && !isInsideTempDir(single.path)) {
+      const target = isExtensionAllowed(single.path, settings.extensions)
+        ? resolveRemoteTarget(single.path, settings.rules)
+        : null;
+      if (target) {
+        addAction("AOD: Refresh placeholders", "refresh-cw", () =>
+          this.refreshRulePlaceholders(target.rule),
+        );
+        if (
+          single.stat.size === 0 &&
+          this.ctx.hydrator.isPathFailed(single.path)
+        ) {
+          addAction("AOD: Retry download", "download", () =>
+            this.retryFailedDownload(single),
+          );
+        }
+        addAction("AOD: Copy remote URL", "link", () =>
+          this.copyRemoteUrl(single),
+        );
+      }
+    } else if (single instanceof TFolder) {
+      const rule = findMatchingRuleForFolder(single.path, settings.rules);
+      if (rule) {
+        addAction("AOD: Refresh placeholders", "refresh-cw", () =>
+          this.refreshRulePlaceholders(rule),
+        );
+      }
+    }
+
+    const dehydrateTargets = this.collectSelectedRuleFiles(items).filter(
+      (f) => f.stat.size > 0,
+    );
+    if (dehydrateTargets.length > 0) {
+      const label =
+        single instanceof TFolder || single instanceof TFile
+          ? `"${single.name}"`
+          : `${dehydrateTargets.length} selected files`;
+      const title =
+        single instanceof TFolder
+          ? "AOD: Dehydrate folder"
+          : dehydrateTargets.length > 1
+            ? `AOD: Dehydrate ${dehydrateTargets.length} files`
+            : "AOD: Dehydrate";
+      addAction(title, "cloud-off", () =>
+        this.dehydrateSelection(dehydrateTargets, label),
+      );
+    }
+
+    const delSelection = resolveRemoteDeleteSelection(
+      items,
+      this.ctx.app.vault,
+      settings,
+    );
+    if (!delSelection) return;
+
+    const delTitle = delSelection.singleSubfolder
+      ? "AOD: Delete folder attachments (local & remote)"
+      : delSelection.targets.length > 1
+        ? `AOD: Delete ${delSelection.targets.length} files (local & remote)`
+        : "AOD: Delete local & remote";
+
+    menu.addItem((item) =>
+      item
+        .setTitle(delTitle)
+        .setIcon("trash-2")
+        .setWarning(true)
+        .setSection("danger")
+        .onClick(() => void this.deleteLocalAndRemote(delSelection)),
+    );
+  }
+
+  private collectSelectedRuleFiles(items: TAbstractFile[]): TFile[] {
+    const settings = this.ctx.getSettings();
+    const byPath = new Map<string, TFile>();
+    let allFiles: TFile[] | null = null;
+
+    for (const item of items) {
+      if (item instanceof TFile) {
+        if (
+          !isInsideTempDir(item.path) &&
+          isExtensionAllowed(item.path, settings.extensions) &&
+          resolveRemoteTarget(item.path, settings.rules)
+        ) {
+          byPath.set(item.path, item);
+        }
+      } else if (item instanceof TFolder) {
+        const rule = findMatchingRuleForFolder(item.path, settings.rules);
+        if (!rule) continue;
+        const prefix = `${normalizeFolder(item.path)}/`;
+        allFiles ??= this.ctx.app.vault.getFiles();
+        for (const { file } of iterRuleFiles(
+          allFiles,
+          rule,
+          settings.extensions,
+          settings.rules,
+        )) {
+          if (file.path.startsWith(prefix)) byPath.set(file.path, file);
+        }
+      }
+    }
+    return Array.from(byPath.values());
+  }
+
   async refreshRulePlaceholders(
     rule: FolderRule,
     options: { quiet?: boolean } = {},
@@ -115,15 +336,15 @@ export class PluginActions {
 
     if (!rule.enabled) {
       if (!quiet) {
-        new Notice(
-          `Attachments On-Demand ("${label}"): rule is disabled.`,
-        );
+        new Notice(`Attachments On-Demand ("${label}"): rule is disabled.`);
       }
       return null;
     }
 
     if (!quiet) {
-      new Notice(`Attachments On-Demand: refreshing placeholders for "${label}"...`);
+      new Notice(
+        `Attachments On-Demand: refreshing placeholders for "${label}"...`,
+      );
     }
     let detectedConflicts = 0;
     const summary = await syncPlaceholdersForRule(
@@ -139,11 +360,10 @@ export class PluginActions {
         secrets,
         onLocalOnlyFile: (path) => hydrator.unmarkManaged(path),
         onCompleteRemoteEntries: (entriesByPath) => {
-          const res = this.ctx.uploader.reconcileConflictsForRule(
+          detectedConflicts = this.ctx.uploader.reconcileConflictsForRule(
             rule,
             entriesByPath,
-          );
-          detectedConflicts = res.conflicts;
+          ).conflicts;
         },
       },
     );
@@ -153,9 +373,17 @@ export class PluginActions {
       summary.removedPlaceholders > 0 ||
       detectedConflicts > 0;
     const hasErrors = summary.errors.length > 0;
+    const canOpenForLocalOnly =
+      summary.localOnlyFiles > 0 && settings.allowUpload;
 
     if (!quiet || hasChanges || (hasErrors && settings.showErrorNotices)) {
-      new Notice(formatSyncSummaryNotice(label, summary, detectedConflicts));
+      const msg =
+        formatSyncSummaryNotice(label, summary, detectedConflicts) +
+        (canOpenForLocalOnly ? " Click to open AOD Sync." : "");
+      showClickableNotice(
+        msg,
+        canOpenForLocalOnly ? () => void this.openConflictsPanel() : undefined,
+      );
     }
     if (hasErrors) {
       console.warn("[AttachmentsOnDemand] Update errors:", summary.errors);
@@ -171,7 +399,9 @@ export class PluginActions {
 
     if (this.isSyncingPlaceholders) {
       if (!quiet) {
-        new Notice("Attachments On-Demand: placeholder update already in progress.");
+        new Notice(
+          "Attachments On-Demand: placeholder update already in progress.",
+        );
       }
       return [];
     }
@@ -180,9 +410,7 @@ export class PluginActions {
 
     this.isSyncingPlaceholders = true;
     try {
-      if (!quiet) {
-        this.ctx.onManualUpdateAll?.();
-      }
+      if (!quiet) this.ctx.onManualUpdateAll?.();
 
       const results: SyncRuleSummary[] = [];
       for (const rule of enabledRules) {
@@ -199,36 +427,27 @@ export class PluginActions {
     }
   }
 
-  private async confirmAndDehydrate(
-    targetRules: FolderRule[],
+  async dehydrateSelection(
+    files: Iterable<TFile>,
     confirmLabel: string,
-    noticePrefix: string,
-    runDehydrate: (
-      opts: {
-        isProtected: (path: string) => boolean;
-        suppressor: InternalWriteSuppressor;
-        onDehydrated: (path: string) => void;
-        managedEntries: ReturnType<PlaceholderHydrator["getManagedEntries"]>;
-        log: (m: string, ...a: unknown[]) => void;
-      },
-    ) => Promise<DehydrateSummary>,
   ): Promise<DehydrateSummary> {
     const { app, hydrator, suppressor, isUnloading } = this.ctx;
     const settings = this.ctx.getSettings();
     const managedEntries = hydrator.getManagedEntries();
     const isProtected = (path: string) => this.isPathProtected(path);
+    const targetFiles = Array.from(files);
 
-    const preview = previewDehydrateCandidates(
-      app.vault,
-      targetRules,
+    const preview = previewDehydrateFiles(
+      targetFiles,
+      settings.rules,
       settings.extensions,
-      { allRules: settings.rules, isProtected, managedEntries },
+      { isProtected, managedEntries },
     );
     if (preview.managedFiles === 0) {
       new Notice(
         preview.unmanagedFiles > 0
-          ? `${noticePrefix}: no managed cached files to dehydrate (${preview.unmanagedFiles} unmanaged local ${plural(preview.unmanagedFiles, "file")} kept untouched).`
-          : `${noticePrefix}: no hydrated files to dehydrate.`,
+          ? `Attachments On-Demand: no managed cached files to dehydrate (${preview.unmanagedFiles} unmanaged local ${plural(preview.unmanagedFiles, "file")} kept untouched).`
+          : "Attachments On-Demand: no hydrated files to dehydrate.",
       );
       return { dehydratedFiles: 0, reclaimedBytes: 0 };
     }
@@ -249,66 +468,128 @@ export class PluginActions {
       return { dehydratedFiles: 0, reclaimedBytes: 0 };
     }
 
-    const summary = await runDehydrate({
-      isProtected,
-      suppressor,
-      onDehydrated: (path) => hydrator.onFileDehydrated(path),
-      managedEntries,
-      log: (m, ...a) => hydrator.log(m, ...a),
-    });
+    const summary = await dehydrateFiles(
+      app.vault,
+      targetFiles,
+      settings.rules,
+      settings.extensions,
+      {
+        isProtected,
+        suppressor,
+        onDehydrated: (path) => hydrator.onFileDehydrated(path),
+        managedEntries,
+        log: (m, ...a) => hydrator.log(m, ...a),
+      },
+    );
     new Notice(
-      `${noticePrefix}: dehydrated ${summary.dehydratedFiles} ${plural(summary.dehydratedFiles, "file")}, reclaimed ${formatBytes(summary.reclaimedBytes)}.`,
+      `Attachments On-Demand: dehydrated ${summary.dehydratedFiles} ${plural(summary.dehydratedFiles, "file")}, reclaimed ${formatBytes(summary.reclaimedBytes)}.`,
     );
     return summary;
   }
 
-  async dehydrateRule(rule: FolderRule): Promise<DehydrateSummary> {
-    const { app } = this.ctx;
-    const settings = this.ctx.getSettings();
-    const label = rule.localFolder || rule.id;
+  async dehydrateAll(): Promise<void> {
+    if (!this.getEnabledRules({ requireFolder: true })) return;
+    await this.dehydrateSelection(this.ctx.app.vault.getFiles(), "all folders");
+  }
 
-    if (!rule.enabled || !normalizeFolder(rule.localFolder)) {
-      new Notice(
-        `Attachments On-Demand ("${label}"): rule must be enabled with a valid local folder before dehydrating.`,
-      );
-      return { dehydratedFiles: 0, reclaimedBytes: 0 };
+  async testRuleConnection(
+    rule: FolderRule,
+  ): Promise<{ ok: boolean; message: string }> {
+    const { secrets, isUnloading, hydrator } = this.ctx;
+    const warning = getRuleConfigWarning(rule, secrets);
+    if (warning) return { ok: false, message: warning };
+
+    try {
+      const result = await getProviderForRule(rule).listDirectory(rule, "", {
+        maxPages: 1,
+        secrets,
+        isCancelled: isUnloading,
+        log: (m, ...a) => hydrator.log(m, ...a),
+      });
+      return {
+        ok: true,
+        message:
+          result === null
+            ? "Connected (directory has more than one page of entries)."
+            : `Connected (${result.size} top-level ${plural(result.size, "object")} visible).`,
+      };
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      return { ok: false, message: redactRuleSecrets(raw, rule, secrets) };
     }
+  }
 
-    return this.confirmAndDehydrate(
-      [rule],
-      `"${label}"`,
-      `Attachments On-Demand ("${label}")`,
-      (opts) =>
-        dehydrateRuleFolder(app.vault, rule, settings.extensions, {
-          ...opts,
-          allRules: settings.rules,
-        }),
+  private async downloadWithNotice(
+    file: TFile,
+    suffix = "",
+    onOk?: () => void,
+  ): Promise<void> {
+    const res = await this.ctx.hydrator.overwriteLocalFromRemote(file);
+    if (res.ok) {
+      onOk?.();
+      new Notice(`Attachments On-Demand: downloaded "${file.name}"${suffix}.`);
+    } else {
+      new Notice(
+        `Attachments On-Demand: failed to download "${file.name}" (${res.error ?? "unknown error"}).`,
+      );
+    }
+  }
+
+  private notifyUploadOutcome(path: string, status: string, suffix = ""): void {
+    if (status === "uploaded") {
+      new Notice(
+        `Attachments On-Demand: uploaded "${baseName(path)}"${suffix}.`,
+      );
+    } else if (status === "failed") {
+      new Notice(
+        `Attachments On-Demand: failed to upload "${baseName(path)}".`,
+      );
+    }
+  }
+
+  async retryFailedDownload(file: TFile): Promise<void> {
+    this.ctx.hydrator.retryFailedPath(file.path);
+    await this.downloadWithNotice(file);
+  }
+
+  async copyRemoteUrl(file: TFile): Promise<void> {
+    const target = resolveRemoteTarget(file.path, this.ctx.getSettings().rules);
+    if (!target) {
+      new Notice("Attachments On-Demand: no enabled rule matches this file.");
+      return;
+    }
+    try {
+      if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+        throw new Error("Clipboard API unavailable");
+      }
+      await navigator.clipboard.writeText(target.remoteUrl);
+      new Notice(`Attachments On-Demand: copied remote URL for "${file.name}".`);
+    } catch (err) {
+      new Notice(
+        `Attachments On-Demand: failed to copy URL (${err instanceof Error ? err.message : String(err)}).`,
+      );
+    }
+  }
+
+  async retryPendingUpload(path: string): Promise<void> {
+    if (!this.requireUploadsEnabled()) return;
+    this.notifyUploadOutcome(
+      path,
+      await this.ctx.uploader.retryPendingUpload(path),
     );
   }
 
-  async dehydrateAll(): Promise<void> {
-    const { app } = this.ctx;
-    const settings = this.ctx.getSettings();
-    const enabledRules = this.getEnabledRules({ requireFolder: true });
-    if (!enabledRules) return;
-
-    await this.confirmAndDehydrate(
-      enabledRules,
-      "all folders",
-      "Attachments On-Demand",
-      (opts) =>
-        dehydrateAllRules(app.vault, settings.rules, settings.extensions, opts),
-    );
+  removePendingUpload(path: string): void {
+    this.ctx.uploader.removePendingUpload(path);
   }
 
   async uploadNonConflictingFiles(): Promise<void> {
-    const settings = this.ctx.getSettings();
     const { uploader } = this.ctx;
-    if (!settings.allowUpload) {
-      const stats = uploader.getStats();
+    if (!this.ctx.getSettings().allowUpload) {
+      const { pending } = uploader.getStats();
       new Notice(
-        stats.pending > 0
-          ? `Attachments On-Demand: uploads are disabled (${stats.pending} pending ${plural(stats.pending, "upload")} paused).`
+        pending > 0
+          ? `Attachments On-Demand: uploads are disabled (${pending} pending ${plural(pending, "upload")} paused).`
           : 'Attachments On-Demand: uploads are disabled. Enable "Allow uploads" in settings first.',
       );
       return;
@@ -321,9 +602,14 @@ export class PluginActions {
     const totalFailed = retryRes.failed + scanRes.failed;
     const blockedCount = uploader.getStats().blocked;
 
-    if (scanRes.conflicts > 0) {
-      await this.ctx.onOpenConflictsPanel?.();
-    }
+    if (scanRes.conflicts > 0) await this.ctx.onOpenConflictsPanel?.();
+
+    const skipped = [
+      scanRes.skippedPending > 0 &&
+        `${scanRes.skippedPending} already queued or uploading`,
+      scanRes.skippedRemoteExisting > 0 &&
+        `${scanRes.skippedRemoteExisting} already synced`,
+    ].filter(Boolean) as string[];
 
     if (
       totalUploaded === 0 &&
@@ -333,46 +619,26 @@ export class PluginActions {
       blockedCount === 0 &&
       scanRes.errors.length === 0
     ) {
-      const skippedParts: string[] = [];
-      if (scanRes.skippedPending > 0) {
-        skippedParts.push(`${scanRes.skippedPending} already queued or uploading`);
-      }
-      if (scanRes.skippedRemoteExisting > 0) {
-        skippedParts.push(`${scanRes.skippedRemoteExisting} already synced`);
-      }
       new Notice(
-        skippedParts.length > 0
-          ? `Attachments On-Demand: no new files to upload (${skippedParts.join(", ")}).`
+        skipped.length > 0
+          ? `Attachments On-Demand: no new files to upload (${skipped.join(", ")}).`
           : "Attachments On-Demand: no local files to upload.",
       );
       return;
     }
 
-    const parts: string[] = [];
-    if (totalUploaded > 0 || scanRes.errors.length === 0) {
-      parts.push(`${totalUploaded} uploaded`);
-    }
-    if (scanRes.refreshed > 0) {
-      parts.push(`${scanRes.refreshed} downloaded`);
-    }
-    if (scanRes.conflicts > 0) {
-      parts.push(
+    const parts = [
+      (totalUploaded > 0 || scanRes.errors.length === 0) &&
+        `${totalUploaded} uploaded`,
+      scanRes.refreshed > 0 && `${scanRes.refreshed} downloaded`,
+      scanRes.conflicts > 0 &&
         `${scanRes.conflicts} ${plural(scanRes.conflicts, "conflict")}`,
-      );
-    }
-    if (scanRes.skippedPending > 0) {
-      parts.push(`${scanRes.skippedPending} already queued or uploading`);
-    }
-    if (scanRes.skippedRemoteExisting > 0) {
-      parts.push(`${scanRes.skippedRemoteExisting} already synced`);
-    }
-    if (blockedCount > 0) parts.push(`${blockedCount} blocked`);
-    if (totalFailed > 0) parts.push(`${totalFailed} failed`);
-    if (scanRes.errors.length > 0) {
-      parts.push(
+      ...skipped,
+      blockedCount > 0 && `${blockedCount} blocked`,
+      totalFailed > 0 && `${totalFailed} failed`,
+      scanRes.errors.length > 0 &&
         `${scanRes.errors.length} ${plural(scanRes.errors.length, "scan error")}`,
-      );
-    }
+    ].filter(Boolean);
     new Notice(`Attachments On-Demand: ${parts.join(", ")}.`);
   }
 
@@ -386,107 +652,92 @@ export class PluginActions {
       this.ctx.uploader.clearConflict(path);
       return;
     }
-    const res = await this.ctx.hydrator.overwriteLocalFromRemote(abs);
-    if (res.ok) {
-      this.ctx.uploader.clearConflict(path);
-      new Notice(`Attachments On-Demand: downloaded "${abs.name}" from remote.`);
-    } else {
-      new Notice(
-        `Attachments On-Demand: failed to download "${abs.name}" (${res.error ?? "unknown error"}).`,
-      );
-    }
+    await this.downloadWithNotice(abs, " from remote", () =>
+      this.ctx.uploader.clearConflict(path),
+    );
   }
 
   async resolveConflictByUpload(path: string): Promise<void> {
-    const settings = this.ctx.getSettings();
-    if (!settings.allowUpload) {
-      new Notice(
-        'Attachments On-Demand: uploads are disabled. Enable "Allow uploads" in settings first.',
-      );
-      return;
-    }
-    const status = await this.ctx.uploader.resolveConflictByUpload(path);
-    const name = path.split("/").pop() ?? path;
-    if (status === "uploaded") {
-      new Notice(`Attachments On-Demand: uploaded "${name}" to remote.`);
-    } else if (status === "failed") {
-      new Notice(`Attachments On-Demand: failed to upload "${name}".`);
-    }
+    if (!this.requireUploadsEnabled()) return;
+    this.notifyUploadOutcome(
+      path,
+      await this.ctx.uploader.resolveConflictByUpload(path),
+      " to remote",
+    );
+  }
+
+  private async resolveAllConflicts(
+    title: string,
+    buildMessage: (n: number) => string,
+    confirmText: string,
+    verb: string,
+    runOne: (path: string) => Promise<"ok" | "failed" | "skip">,
+  ): Promise<void> {
+    const { app, uploader, isUnloading } = this.ctx;
+    const conflicts = uploader.getConflicts();
+    if (conflicts.length === 0) return;
+
+    const confirmed = await confirmDialog(app, {
+      title,
+      message: buildMessage(conflicts.length),
+      confirmText,
+      confirmClass: "mod-warning",
+    });
+    if (!confirmed || isUnloading()) return;
+
+    const results = await Promise.all(
+      conflicts.map((c) =>
+        isUnloading() ? Promise.resolve("skip" as const) : runOne(c.path),
+      ),
+    );
+    const ok = results.filter((r) => r === "ok").length;
+    const failed = results.filter((r) => r === "failed").length;
+    const parts = [`${ok} ${verb}`];
+    if (failed > 0) parts.push(`${failed} failed`);
+    new Notice(`Attachments On-Demand: ${parts.join(", ")}.`);
   }
 
   async resolveAllConflictsByDownload(): Promise<void> {
-    const { app, hydrator, uploader, isUnloading } = this.ctx;
-    const conflicts = uploader.getConflicts();
-    if (conflicts.length === 0) return;
-
-    const confirmed = await confirmDialog(app, {
-      title: "Download all conflicts",
-      message: `Download from remote and overwrite ${conflicts.length} local ${plural(conflicts.length, "file")}? Local changes in these files will be replaced.`,
-      confirmText: "Download all",
-      confirmClass: "mod-warning",
-    });
-    if (!confirmed || isUnloading()) return;
-
-    let downloaded = 0;
-    let failed = 0;
-    await Promise.all(
-      conflicts.map(async (conflict) => {
-        if (isUnloading()) return;
-        const abs = app.vault.getAbstractFileByPath(conflict.path);
+    const { app, hydrator, uploader } = this.ctx;
+    await this.resolveAllConflicts(
+      "Download all conflicts",
+      (n) =>
+        `Download from remote and overwrite ${n} local ${plural(n, "file")}? Local changes in these files will be replaced.`,
+      "Download all",
+      "downloaded",
+      async (path) => {
+        const abs = app.vault.getAbstractFileByPath(path);
         if (!(abs instanceof TFile)) {
-          uploader.clearConflict(conflict.path);
-          return;
+          uploader.clearConflict(path);
+          return "skip";
         }
         const res = await hydrator.overwriteLocalFromRemote(abs);
         if (res.ok) {
-          uploader.clearConflict(conflict.path);
-          downloaded++;
-        } else {
-          failed++;
+          uploader.clearConflict(path);
+          return "ok";
         }
-      }),
+        return "failed";
+      },
     );
-
-    const parts: string[] = [`${downloaded} downloaded`];
-    if (failed > 0) parts.push(`${failed} failed`);
-    new Notice(`Attachments On-Demand: ${parts.join(", ")}.`);
   }
 
   async resolveAllConflictsByUpload(): Promise<void> {
-    const { app, uploader, isUnloading } = this.ctx;
-    if (!this.ctx.getSettings().allowUpload) {
-      new Notice(
-        'Attachments On-Demand: uploads are disabled. Enable "Allow uploads" in settings first.',
-      );
-      return;
-    }
-    const conflicts = uploader.getConflicts();
-    if (conflicts.length === 0) return;
-
-    const confirmed = await confirmDialog(app, {
-      title: "Upload all conflicts",
-      message: `Upload local copies and overwrite ${conflicts.length} remote ${plural(conflicts.length, "file")}? Remote versions of these files will be replaced.`,
-      confirmText: "Upload all",
-      confirmClass: "mod-warning",
-    });
-    if (!confirmed || isUnloading()) return;
-
-    const outcomes = await Promise.all(
-      conflicts.map((conflict) =>
-        isUnloading()
-          ? Promise.resolve("cancelled" as const)
-          : uploader.resolveConflictByUpload(conflict.path),
-      ),
+    if (!this.requireUploadsEnabled()) return;
+    await this.resolveAllConflicts(
+      "Upload all conflicts",
+      (n) =>
+        `Upload local copies and overwrite ${n} remote ${plural(n, "file")}? Remote versions of these files will be replaced.`,
+      "Upload all",
+      "uploaded",
+      async (path) => {
+        const status = await this.ctx.uploader.resolveConflictByUpload(path);
+        return status === "uploaded"
+          ? "ok"
+          : status === "failed"
+            ? "failed"
+            : "skip";
+      },
     );
-    let uploaded = 0;
-    let failed = 0;
-    for (const status of outcomes) {
-      if (status === "uploaded") uploaded++;
-      else if (status === "failed") failed++;
-    }
-    const parts: string[] = [`${uploaded} uploaded`];
-    if (failed > 0) parts.push(`${failed} failed`);
-    new Notice(`Attachments On-Demand: ${parts.join(", ")}.`);
   }
 
   async clearPendingUploads(): Promise<void> {
@@ -509,78 +760,77 @@ export class PluginActions {
     );
   }
 
-  async deleteLocalAndRemote(selection: RemoteDeleteSelection): Promise<void> {
-    const { app, hydrator, secrets, isUnloading } = this.ctx;
-    const settings = this.ctx.getSettings();
-    if (!settings.allowUpload) {
+  private async confirmRemoteDeletion(opts: {
+    targetPaths: string[];
+    busyCount: number;
+    busyMessage: (n: number) => string;
+    extraDanger?: string;
+    title: string;
+    message: string;
+    confirmText: string;
+  }): Promise<boolean> {
+    const { app, isUnloading } = this.ctx;
+    const count = opts.targetPaths.length;
+    if (count === 0) return false;
+    if (count > MAX_REMOTE_DELETE_FILES) {
       new Notice(
-        'Attachments On-Demand: remote deletion requires "Allow uploads" to be enabled in settings.',
+        `Attachments On-Demand: cannot delete more than ${MAX_REMOTE_DELETE_FILES} files at once (found ${count}).`,
       );
-      return;
+      return false;
+    }
+    if (opts.busyCount > 0) {
+      new Notice(`Attachments On-Demand: ${opts.busyMessage(opts.busyCount)}`);
+      return false;
     }
 
-    const { targets, singleSubfolder } = selection;
-    if (targets.length === 0) return;
-
-    if (targets.length > MAX_REMOTE_DELETE_FILES) {
-      new Notice(
-        `Attachments On-Demand: cannot delete more than ${MAX_REMOTE_DELETE_FILES} files at once (found ${targets.length}). Delete smaller subfolders or use your remote storage client.`,
-      );
-      return;
-    }
-
-    const protectedCount = targets.filter((t) =>
-      this.isPathProtected(t.file.path),
-    ).length;
-    if (protectedCount > 0) {
-      new Notice(
-        `Attachments On-Demand: ${protectedCount} selected ${plural(protectedCount, "file")} ${protectedCount === 1 ? "is" : "are"} queued for upload or currently transferring. Wait for it to finish or clear the pending upload queue first.`,
-      );
-      return;
-    }
-
-    const refNotes = countReferencingNotes(
-      app,
-      new Set(targets.map((t) => t.file.path)),
-    );
-    const dangerText =
-      refNotes > 0
-        ? `Remote deletion is permanent and cannot be undone. Warning: ${refNotes} ${plural(refNotes, "note")} currently ${refNotes === 1 ? "links" : "link"} to ${targets.length === 1 ? "this file" : "these files"}.`
-        : "Remote deletion is permanent and cannot be undone.";
-
-    let title: string;
-    let message: string;
-    if (singleSubfolder) {
-      title = `Delete folder "${singleSubfolder.folder.name}" (local & remote)`;
-      message = `Delete ${targets.length} attachment ${plural(targets.length, "file")} inside "${singleSubfolder.folder.name}" from remote storage and local vault? Non-empty local files will be removed per your Obsidian deletion setting (non-attachment files are kept untouched).`;
-    } else if (targets.length === 1) {
-      const targetFile = targets[0].file;
-      title = "Delete local & remote";
-      message =
-        targetFile.stat.size > 0
-          ? `Delete "${targetFile.name}" from remote storage and remove the local copy (per your Obsidian deletion setting)?`
-          : `Delete "${targetFile.name}" from remote storage and remove its local 0-byte placeholder?`;
-    } else {
-      title = "Delete local & remote";
-      message = `Delete ${targets.length} selected attachment ${plural(targets.length, "file")} from remote storage and local vault? Non-empty local files will be removed per your Obsidian deletion setting.`;
-    }
+    const refNotes = countReferencingNotes(app, new Set(opts.targetPaths));
+    const dangerParts = [
+      "Remote deletion is permanent and cannot be undone.",
+      opts.extraDanger,
+      refNotes > 0 &&
+        `Warning: ${refNotes} ${plural(refNotes, "note")} currently ${refNotes === 1 ? "links" : "link"} to ${count === 1 ? "this path" : "these paths"}.`,
+    ].filter(Boolean);
 
     const confirmed = await confirmDialog(app, {
-      title,
-      message,
-      notice: { text: dangerText, danger: true },
-      confirmText: "Delete",
+      title: opts.title,
+      message: opts.message,
+      notice: { text: dangerParts.join(" "), danger: true },
+      confirmText: opts.confirmText,
       confirmClass: "mod-warning",
     });
-    if (!confirmed || isUnloading()) return;
+    return confirmed && !isUnloading();
+  }
 
-    let progressNotice: Notice | null = null;
-    if (targets.length > 1) {
-      progressNotice = new Notice(
-        `Attachments On-Demand: deleting ${targets.length} ${plural(targets.length, "file")} from remote and local...`,
-        0,
-      );
-    }
+  async deleteLocalAndRemote(selection: RemoteDeleteSelection): Promise<void> {
+    const { app, hydrator, secrets, isUnloading } = this.ctx;
+    if (!this.requireUploadsEnabled(true)) return;
+    const settings = this.ctx.getSettings();
+    const { targets, singleSubfolder } = selection;
+
+    const ok = await this.confirmRemoteDeletion({
+      targetPaths: targets.map((t) => t.file.path),
+      busyCount: targets.filter((t) => this.isPathProtected(t.file.path)).length,
+      busyMessage: (n) =>
+        `${n} selected ${plural(n, "file")} ${n === 1 ? "is" : "are"} queued for upload or currently transferring. Wait for it to finish or clear the pending upload queue first.`,
+      title: singleSubfolder
+        ? `Delete folder "${singleSubfolder.folder.name}" (local & remote)`
+        : "Delete local & remote",
+      message: singleSubfolder
+        ? `Delete ${targets.length} attachment ${plural(targets.length, "file")} inside "${singleSubfolder.folder.name}" from remote storage and local vault? Non-empty local files will be removed per your Obsidian deletion setting (non-attachment files are kept untouched).`
+        : targets.length === 1
+          ? `Delete "${targets[0].file.name}" from remote storage and remove ${targets[0].file.stat.size > 0 ? "the local copy (per your Obsidian deletion setting)" : "its local 0-byte placeholder"}?`
+          : `Delete ${targets.length} selected attachment ${plural(targets.length, "file")} from remote storage and local vault? Non-empty local files will be removed per your Obsidian deletion setting.`,
+      confirmText: "Delete",
+    });
+    if (!ok) return;
+
+    const progressNotice =
+      targets.length > 1
+        ? new Notice(
+            `Attachments On-Demand: deleting ${targets.length} ${plural(targets.length, "file")} from remote and local...`,
+            0,
+          )
+        : null;
 
     let summary;
     try {
@@ -592,40 +842,89 @@ export class PluginActions {
         log: (m, ...a) => hydrator.log(m, ...a),
       });
     } finally {
-      if (progressNotice) {
-        try {
-          progressNotice.hide();
-        } catch {
-          // Ignore in tests.
-        }
-      }
+      progressNotice?.hide();
     }
 
-    const failedTotal =
-      summary.remoteFailed.length + summary.localFailed.length;
-    if (failedTotal === 0) {
+    const details = [
+      summary.remoteFailed.length > 0 &&
+        `${summary.remoteFailed.length} remote ${plural(summary.remoteFailed.length, "failure")} (kept locally)`,
+      summary.localFailed.length > 0 &&
+        `${summary.localFailed.length} local ${plural(summary.localFailed.length, "failure")}`,
+    ].filter(Boolean);
+
+    if (details.length === 0) {
       new Notice(
         `Attachments On-Demand: deleted ${summary.deleted} ${plural(summary.deleted, "file")} from local and remote.`,
       );
     } else {
-      const details: string[] = [];
-      if (summary.remoteFailed.length > 0) {
-        details.push(
-          `${summary.remoteFailed.length} remote ${plural(summary.remoteFailed.length, "failure")} (kept locally)`,
-        );
-      }
-      if (summary.localFailed.length > 0) {
-        details.push(
-          `${summary.localFailed.length} local ${plural(summary.localFailed.length, "failure")}`,
-        );
-      }
       new Notice(
         `Attachments On-Demand: deleted ${summary.deleted} ${plural(summary.deleted, "file")}, ${details.join(", ")}.`,
       );
-      console.warn("[AttachmentsOnDemand] Remote delete errors:", {
-        remoteFailed: summary.remoteFailed,
-        localFailed: summary.localFailed,
-      });
+      console.warn("[AttachmentsOnDemand] Remote delete errors:", summary);
+    }
+  }
+
+  dismissStaleRemoteCopies(oldPaths: string[]): void {
+    this.ctx.uploader.dismissStaleRemoteCopies(oldPaths);
+  }
+
+  async deleteStaleRemoteCopies(oldPaths: string[]): Promise<void> {
+    const { app, hydrator, uploader, secrets, isUnloading } = this.ctx;
+    if (!this.requireUploadsEnabled(true)) return;
+    const settings = this.ctx.getSettings();
+
+    const wanted = new Set(oldPaths);
+    const entries = uploader
+      .getStaleRemoteCopies()
+      .filter((e) => wanted.has(e.oldPath));
+    const outsideCount = entries.filter(
+      (e) => !resolveRemoteTarget(e.newPath, settings.rules),
+    ).length;
+    const isSingle = entries.length === 1;
+
+    const ok = await this.confirmRemoteDeletion({
+      targetPaths: entries.map((e) => e.oldPath),
+      busyCount: entries.filter((e) => uploader.isPathPending(e.newPath)).length,
+      busyMessage: (n) =>
+        `${n} moved ${plural(n, "file")} ${n === 1 ? "is" : "are"} still queued or uploading at the new path. Wait for upload to finish before deleting the old remote copy.`,
+      extraDanger:
+        outsideCount > 0
+          ? `${outsideCount} moved ${plural(outsideCount, "file")} ${outsideCount === 1 ? "is" : "are"} outside enabled rule folders (no remote backup will remain).`
+          : undefined,
+      title: isSingle
+        ? "Delete old remote copy"
+        : `Delete ${entries.length} old remote copies`,
+      message: isSingle
+        ? `Delete the old remote copy at "${entries[0].oldPath}"? Your moved file at "${entries[0].newPath}" will NOT be modified.`
+        : `Delete ${entries.length} old remote copies left behind after moving files? Your moved files at their new locations will NOT be modified.`,
+      confirmText: isSingle ? "Delete remote" : "Delete all",
+    });
+    if (!ok) return;
+
+    const summary = await executeDeleteStaleRemoteCopies(entries, {
+      app,
+      settings,
+      secrets,
+      isCancelled: isUnloading,
+      log: (m, ...a) => hydrator.log(m, ...a),
+    });
+    if (summary.deletedPaths.length > 0) {
+      uploader.dismissStaleRemoteCopies(summary.deletedPaths);
+    }
+
+    const copyWord = plural(summary.deletedPaths.length, "copy", "copies");
+    const suffix =
+      summary.remoteFailed.length > 0
+        ? `, ${summary.remoteFailed.length} failed`
+        : "";
+    new Notice(
+      `Attachments On-Demand: deleted ${summary.deletedPaths.length} old remote ${copyWord}${suffix}.`,
+    );
+    if (summary.remoteFailed.length > 0) {
+      console.warn(
+        "[AttachmentsOnDemand] Old remote copy delete errors:",
+        summary.remoteFailed,
+      );
     }
   }
 }
@@ -634,31 +933,14 @@ export function registerPluginCommands(
   plugin: Plugin,
   actions: PluginActions,
 ): void {
-  plugin.addCommand({
-    id: "refresh-all-placeholders",
-    name: "Refresh all placeholders",
-    callback: () => actions.refreshAllPlaceholders(),
-  });
-  plugin.addCommand({
-    id: "upload-non-conflicting-files",
-    name: "Upload non-conflicting files",
-    callback: () => actions.uploadNonConflictingFiles(),
-  });
-  plugin.addCommand({
-    id: "clear-pending-uploads",
-    name: "Clear pending uploads",
-    callback: () => actions.clearPendingUploads(),
-  });
-  plugin.addCommand({
-    id: "open-conflicts-panel",
-    name: "Open status & conflicts panel",
-    callback: () => {
-      void actions.openConflictsPanel();
-    },
-  });
-  plugin.addCommand({
-    id: "dehydrate-all-folders",
-    name: "Dehydrate all folders",
-    callback: () => actions.dehydrateAll(),
-  });
+  const defs: Array<[string, string, () => unknown]> = [
+    ["refresh-all-placeholders", "Refresh all placeholders", () => actions.refreshAllPlaceholders()],
+    ["upload-non-conflicting-files", "Upload non-conflicting files", () => actions.uploadNonConflictingFiles()],
+    ["clear-pending-uploads", "Clear pending uploads", () => actions.clearPendingUploads()],
+    ["open-conflicts-panel", "Open status & conflicts panel", () => actions.openConflictsPanel()],
+    ["dehydrate-all-folders", "Dehydrate all folders", () => actions.dehydrateAll()],
+  ];
+  for (const [id, name, run] of defs) {
+    plugin.addCommand({ id, name, callback: () => void run() });
+  }
 }

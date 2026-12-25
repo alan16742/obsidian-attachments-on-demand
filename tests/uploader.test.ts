@@ -2099,3 +2099,351 @@ describe("Protection & persistent LRU integration", () => {
     ]);
   });
 });
+
+describe("Stale remote copy tracking on file move", () => {
+  const davRuleA: WebDavRule = {
+    id: "dav-a",
+    provider: "webdav",
+    localFolder: "_ignore/a",
+    remoteBaseUrl: "https://dav.example.com/a",
+    enabled: true,
+    useBasicAuth: false,
+    customHeaders: {},
+  };
+  const davRuleB: WebDavRule = {
+    id: "dav-b",
+    provider: "webdav",
+    localFolder: "_ignore/b",
+    remoteBaseUrl: "https://dav.example.com/b",
+    enabled: true,
+    useBasicAuth: false,
+    customHeaders: {},
+  };
+
+  function makeBaselines(entries: Record<string, string>) {
+    const map = new Map<string, LruManagedEntry>();
+    for (const [path, remoteUrl] of Object.entries(entries)) {
+      map.set(path, {
+        accessedAt: 1,
+        size: 100,
+        mtime: 1000,
+        remoteUrl,
+        remoteVersion: "etag:v1",
+      });
+    }
+    return map;
+  }
+
+  it("tracks stale remote copy for same-rule, cross-rule, and out-of-rule moves without creating a placeholder", async () => {
+    const env = createMockEnv({
+      "_ignore/a/same.png": makeBytes(100, 1),
+      "_ignore/a/cross.png": makeBytes(100, 2),
+      "_ignore/a/out.png": makeBytes(100, 3),
+    });
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+    const baselines = makeBaselines({
+      "_ignore/a/same.png": "https://dav.example.com/a/same.png",
+      "_ignore/a/cross.png": "https://dav.example.com/a/cross.png",
+      "_ignore/a/out.png": "https://dav.example.com/a/out.png",
+    });
+    const detected: string[] = [];
+
+    const uploader = new AttachmentUploader(
+      env.app,
+      {
+        ...UPLOAD_ENABLED_SETTINGS,
+        rules: [davRuleA, davRuleB],
+      },
+      queueStore,
+      {
+        requestFn: async () => ({
+          status: 204,
+          headers: {},
+          text: "",
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        }),
+        settleDelayMs: 60_000,
+        getBaseline: (p) => baselines.get(p),
+        onStaleRemoteCopyDetected: (e) => detected.push(e.oldPath),
+      },
+    );
+
+    const sameFile = env.tfiles.get("_ignore/a/same.png")!;
+    await env.vault.rename(sameFile, "_ignore/a/same-moved.png");
+    uploader.onFileRenamed(sameFile, "_ignore/a/same.png");
+
+    const crossFile = env.tfiles.get("_ignore/a/cross.png")!;
+    await env.vault.rename(crossFile, "_ignore/b/cross.png");
+    uploader.onFileRenamed(crossFile, "_ignore/a/cross.png");
+
+    const outFile = env.tfiles.get("_ignore/a/out.png")!;
+    await env.vault.rename(outFile, "notes/out.png");
+    uploader.onFileRenamed(outFile, "_ignore/a/out.png");
+
+    // No 0-byte placeholders created at old paths.
+    expect(await env.vault.adapter.exists("_ignore/a/same.png")).toBe(false);
+    expect(await env.vault.adapter.exists("_ignore/a/cross.png")).toBe(false);
+    expect(await env.vault.adapter.exists("_ignore/a/out.png")).toBe(false);
+
+    expect(detected).toEqual([
+      "_ignore/a/same.png",
+      "_ignore/a/cross.png",
+      "_ignore/a/out.png",
+    ]);
+    expect(
+      uploader.getStaleRemoteCopies().map((e) => [e.oldPath, e.newPath]),
+    ).toEqual([
+      ["_ignore/a/cross.png", "_ignore/b/cross.png"],
+      ["_ignore/a/out.png", "notes/out.png"],
+      ["_ignore/a/same.png", "_ignore/a/same-moved.png"],
+    ]);
+
+    uploader.destroy();
+  });
+
+  it("chains rapid A -> B -> C moves, clears on A -> B -> A, and tracks slow A -> B -> C when B also synced", async () => {
+    const env = createMockEnv({
+      "_ignore/a/fast.png": makeBytes(100, 1),
+      "_ignore/a/back.png": makeBytes(100, 2),
+      "_ignore/a/slow.png": makeBytes(100, 3),
+    });
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+    const baselines = makeBaselines({
+      "_ignore/a/fast.png": "https://dav.example.com/a/fast.png",
+      "_ignore/a/back.png": "https://dav.example.com/a/back.png",
+      "_ignore/a/slow.png": "https://dav.example.com/a/slow.png",
+    });
+
+    const uploader = new AttachmentUploader(
+      env.app,
+      {
+        ...UPLOAD_ENABLED_SETTINGS,
+        rules: [davRuleA, davRuleB],
+      },
+      queueStore,
+      {
+        settleDelayMs: 60_000,
+        getBaseline: (p) => baselines.get(p),
+      },
+    );
+
+    // Rapid A -> B -> C before B uploads
+    const fast = env.tfiles.get("_ignore/a/fast.png")!;
+    await env.vault.rename(fast, "_ignore/b/fast.png");
+    uploader.onFileRenamed(fast, "_ignore/a/fast.png");
+    baselines.delete("_ignore/a/fast.png");
+    await env.vault.rename(fast, "_ignore/a/sub/fast.png");
+    uploader.onFileRenamed(fast, "_ignore/b/fast.png");
+
+    // Move back A -> B -> A
+    const back = env.tfiles.get("_ignore/a/back.png")!;
+    await env.vault.rename(back, "_ignore/b/back.png");
+    uploader.onFileRenamed(back, "_ignore/a/back.png");
+    baselines.delete("_ignore/a/back.png");
+    await env.vault.rename(back, "_ignore/a/back.png");
+    uploader.onFileRenamed(back, "_ignore/b/back.png");
+
+    // Slow A -> B (uploaded & has baseline, no longer pending), then B -> C
+    const slow = env.tfiles.get("_ignore/a/slow.png")!;
+    await env.vault.rename(slow, "_ignore/b/slow.png");
+    uploader.onFileRenamed(slow, "_ignore/a/slow.png");
+    baselines.delete("_ignore/a/slow.png");
+    queueStore.delete("_ignore/b/slow.png");
+    baselines.set("_ignore/b/slow.png", {
+      accessedAt: 2,
+      size: 100,
+      mtime: 1001,
+      remoteUrl: "https://dav.example.com/b/slow.png",
+      remoteVersion: "etag:v2",
+    });
+    await env.vault.rename(slow, "_ignore/a/sub/slow.png");
+    uploader.onFileRenamed(slow, "_ignore/b/slow.png");
+
+    expect(
+      uploader.getStaleRemoteCopies().map((e) => [e.oldPath, e.newPath]),
+    ).toEqual([
+      ["_ignore/a/fast.png", "_ignore/a/sub/fast.png"],
+      ["_ignore/a/slow.png", "_ignore/a/sub/slow.png"],
+      ["_ignore/b/slow.png", "_ignore/a/sub/slow.png"],
+    ]);
+
+    uploader.destroy();
+  });
+
+  it("ignores 0-byte placeholders, unbaselined local files, and allowUpload=false; clears when oldPath is recreated", async () => {
+    const env = createMockEnv({
+      "_ignore/a/zero.png": new Uint8Array(0),
+      "_ignore/a/local-only.png": makeBytes(100, 1),
+      "_ignore/a/synced.png": makeBytes(100, 2),
+    });
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+    const baselines = makeBaselines({
+      "_ignore/a/zero.png": "https://dav.example.com/a/zero.png",
+      "_ignore/a/synced.png": "https://dav.example.com/a/synced.png",
+    });
+
+    const uploader = new AttachmentUploader(
+      env.app,
+      {
+        ...UPLOAD_ENABLED_SETTINGS,
+        allowUpload: false,
+        rules: [davRuleA],
+      },
+      queueStore,
+      {
+        settleDelayMs: 60_000,
+        getBaseline: (p) => baselines.get(p),
+      },
+    );
+
+    const synced = env.tfiles.get("_ignore/a/synced.png")!;
+    await env.vault.rename(synced, "_ignore/a/synced-disabled.png");
+    uploader.onFileRenamed(synced, "_ignore/a/synced.png");
+    expect(uploader.getStaleRemoteCopies()).toEqual([]);
+
+    // Re-enable uploads
+    uploader.updateSettings({
+      ...UPLOAD_ENABLED_SETTINGS,
+      rules: [davRuleA],
+    });
+    await env.vault.rename(synced, "_ignore/a/synced.png");
+    uploader.onFileRenamed(synced, "_ignore/a/synced-disabled.png");
+    // Simulate that the file is back in its already-synced state (not pending upload).
+    queueStore.delete("_ignore/a/synced.png");
+
+    const zero = env.tfiles.get("_ignore/a/zero.png")!;
+    await env.vault.rename(zero, "_ignore/a/zero-moved.png");
+    uploader.onFileRenamed(zero, "_ignore/a/zero.png");
+
+    const localOnly = env.tfiles.get("_ignore/a/local-only.png")!;
+    await env.vault.rename(localOnly, "_ignore/a/local-only-moved.png");
+    uploader.onFileRenamed(localOnly, "_ignore/a/local-only.png");
+
+    expect(uploader.getStaleRemoteCopies()).toEqual([]);
+
+    // Move synced, then recreate a file at oldPath -> stale entry clears
+    await env.vault.rename(synced, "_ignore/a/synced-moved.png");
+    uploader.onFileRenamed(synced, "_ignore/a/synced.png");
+    expect(uploader.getStaleRemoteCopies()).toHaveLength(1);
+
+    const recreated = env.setFile("_ignore/a/synced.png", makeBytes(50, 9));
+    uploader.onFileCreated(recreated);
+    expect(uploader.getStaleRemoteCopies()).toEqual([]);
+
+    uploader.destroy();
+  });
+
+  it("emits onCollisionRenamed and exposes pending queue inspection, retry, count, and removal", async () => {
+    const env = createMockEnv({
+      "_ignore/a/clash.png": makeBytes(120, 1),
+      "_ignore/a/too-big.png": makeBytes(2 * 1024 * 1024, 2),
+    });
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+    const collisions: Array<[string, string]> = [];
+    const putUrls: string[] = [];
+
+    const uploader = new AttachmentUploader(
+      env.app,
+      {
+        ...UPLOAD_ENABLED_SETTINGS,
+        maxUploadSizeMB: 1,
+        rules: [davRuleA],
+      },
+      queueStore,
+      {
+        settleDelayMs: 0,
+        retryDelayBaseMs: 0,
+        onCollisionRenamed: (oldP, newP) => collisions.push([oldP, newP]),
+        requestFn: async (req): Promise<RequestUrlResponse> => {
+          if (req.method === "PROPFIND") {
+            return {
+              status: 207,
+              headers: {},
+              text: `<D:multistatus xmlns:D="DAV:">
+                <D:response><D:href>/a/clash.png</D:href><D:propstat><D:prop><D:getcontentlength>99</D:getcontentlength></D:prop></D:propstat></D:response>
+              </D:multistatus>`,
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          if (req.method === "PUT") {
+            putUrls.push(req.url);
+            return {
+              status: 201,
+              headers: { etag: '"new"' },
+              text: "",
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          return {
+            status: 404,
+            headers: {},
+            text: "",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        },
+      },
+    );
+
+    // Trigger collision rename
+    uploader.enqueueFile(env.tfiles.get("_ignore/a/clash.png")!, {
+      immediate: true,
+    });
+    await waitUntil(() => !uploader.isPathPending("_ignore/a/clash.png") && putUrls.length === 1);
+    expect(collisions).toHaveLength(1);
+    expect(collisions[0][0]).toBe("_ignore/a/clash.png");
+    expect(collisions[0][1]).toMatch(/^_ignore\/a\/clash_\d{17}\.png$/);
+
+    // Trigger blocked oversize upload, inspect, remove
+    uploader.enqueueFile(env.tfiles.get("_ignore/a/too-big.png")!, {
+      immediate: true,
+    });
+    await waitUntil(() => uploader.getStats().blocked === 1);
+    expect(uploader.countPendingForRule("dav-a")).toBe(1);
+    expect(uploader.getPendingRecords().map((r) => r.path)).toEqual([
+      "_ignore/a/too-big.png",
+    ]);
+
+    // Raise limit and retry via retryPendingUpload
+    uploader.updateSettings({
+      ...UPLOAD_ENABLED_SETTINGS,
+      maxUploadSizeMB: 5,
+      rules: [davRuleA],
+    });
+    const status = await uploader.retryPendingUpload("_ignore/a/too-big.png");
+    expect(status).toBe("uploaded");
+    expect(uploader.countPendingForRule("dav-a")).toBe(0);
+
+    // Pause, enqueue, remove
+    uploader.updateSettings({
+      ...UPLOAD_ENABLED_SETTINGS,
+      allowUpload: false,
+      rules: [davRuleA],
+    });
+    queueStore.upsert({
+      path: "_ignore/a/manual.png",
+      ruleId: "dav-a",
+      createdAt: 1,
+      size: 10,
+      mtime: 1,
+      inFlight: false,
+      attempts: 0,
+      lastError: null,
+    });
+    expect(uploader.removePendingUpload("_ignore/a/manual.png")).toBe(true);
+    expect(uploader.getPendingRecords()).toEqual([]);
+
+    uploader.destroy();
+  });
+});

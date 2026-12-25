@@ -144,6 +144,24 @@
   color: var(--text-muted);
 }
 
+.aod-panel-section-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+
+.aod-panel-section-header h4 {
+  margin: 0;
+}
+
+.aod-panel-inline-actions {
+  display: flex;
+  gap: 6px;
+}
+
 .aod-panel-empty,
 .aod-panel-meta {
   font-size: var(--font-ui-small);
@@ -190,6 +208,10 @@
   border-radius: 4px;
   background: var(--background-modifier-hover);
   color: var(--text-warning);
+}
+
+.aod-badge-error {
+  color: var(--text-error);
 }
 
 .aod-conflict-path,

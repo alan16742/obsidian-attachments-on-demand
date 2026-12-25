@@ -48,6 +48,21 @@ export interface ConflictRecord {
   reason?: string;
 }
 
+export interface StaleRemoteCopyRecord {
+  /** Vault-relative path of the old remote object that still exists. */
+  oldPath: string;
+  /** Rule ID owning the old remote object. */
+  ruleId: string;
+  /** Rule-relative path of the old remote object. */
+  relativePath: string;
+  /** Deterministic remote URL at detection time (guards against rule target changes). */
+  remoteUrl: string;
+  /** Current vault-relative path where the local file moved. */
+  newPath: string;
+  /** Epoch ms when the move was detected. */
+  detectedAt: number;
+}
+
 export interface UploadStats {
   pending: number;
   active: number;

@@ -1,20 +1,31 @@
 import { ItemView, TFile, type WorkspaceLeaf } from "obsidian";
+import type { PluginActions } from "../commands";
 import { formatBytes } from "../core/rules";
-import type { ActiveDownloadInfo } from "../download";
-import type { ConflictKind, ConflictRecord, UploadStats } from "../upload";
+import type { ActiveDownloadInfo, PlaceholderHydrator } from "../download";
+import type { AttachmentUploader, ConflictKind } from "../upload";
 
 export const CONFLICTS_VIEW_TYPE = "aod-conflicts-view";
 
-export interface ConflictsViewCallbacks {
-  getConflicts: () => ConflictRecord[];
-  getUploadStats: () => UploadStats;
-  getActiveDownloads: () => ActiveDownloadInfo[];
-  getActiveUploadPaths: () => string[];
+export interface ConflictsViewDeps {
+  hydrator: Pick<PlaceholderHydrator, "getActiveDownloads">;
+  uploader: Pick<
+    AttachmentUploader,
+    | "getConflicts"
+    | "getStaleRemoteCopies"
+    | "getPendingRecords"
+    | "getStats"
+    | "getActiveUploadPaths"
+  >;
+  actions: PluginActions;
   getAllowUpload: () => boolean;
-  onDownloadAll: () => Promise<void>;
-  onUploadAll: () => Promise<void>;
-  onResolveDownload: (path: string) => Promise<void>;
-  onResolveUpload: (path: string) => Promise<void>;
+}
+
+interface CardButtonSpec {
+  text: string;
+  cls?: string;
+  disabled?: boolean;
+  onClick: () => Promise<void> | void;
+  asyncRowKey?: string;
 }
 
 const CONFLICT_LABELS: Record<ConflictKind, string> = {
@@ -23,13 +34,15 @@ const CONFLICT_LABELS: Record<ConflictKind, string> = {
   weak_remote_version: "Weak remote version",
 };
 
+function baseName(path: string): string {
+  return path.split("/").pop() ?? path;
+}
+
 function formatDownloadProgress(info: ActiveDownloadInfo): {
   label: string;
   pct: number;
 } {
-  if (info.totalBytes <= 0) {
-    return { label: "Downloading...", pct: 0 };
-  }
+  if (info.totalBytes <= 0) return { label: "Downloading...", pct: 0 };
   const pct = Math.min(
     100,
     Math.round((info.downloadedBytes / info.totalBytes) * 100),
@@ -41,17 +54,17 @@ function formatDownloadProgress(info: ActiveDownloadInfo): {
 }
 
 export class ConflictsView extends ItemView {
-  private readonly callbacks: ConflictsViewCallbacks;
-  private busyPaths = new Set<string>();
+  private readonly deps: ConflictsViewDeps;
+  private readonly busyPaths = new Set<string>();
   private batchBusy = false;
-  private downloadRows = new Map<
+  private readonly downloadRows = new Map<
     string,
     { fillEl: HTMLElement; textEl: HTMLElement }
   >();
 
-  constructor(leaf: WorkspaceLeaf, callbacks: ConflictsViewCallbacks) {
+  constructor(leaf: WorkspaceLeaf, deps: ConflictsViewDeps) {
     super(leaf);
-    this.callbacks = callbacks;
+    this.deps = deps;
   }
 
   getViewType(): string {
@@ -75,12 +88,8 @@ export class ConflictsView extends ItemView {
     this.contentEl.empty();
   }
 
-  /**
-   * Updates active download progress bars in place (no full DOM teardown).
-   * Falls back to a full render if the set of rows changed.
-   */
   updateDownloadProgress(): void {
-    const downloads = this.callbacks.getActiveDownloads();
+    const downloads = this.deps.hydrator.getActiveDownloads();
     if (downloads.length !== this.downloadRows.size) {
       this.render();
       return;
@@ -103,28 +112,29 @@ export class ConflictsView extends ItemView {
     this.downloadRows.clear();
     contentEl.addClass("aod-panel");
 
-    const conflicts = this.callbacks.getConflicts();
-    const allowUpload = this.callbacks.getAllowUpload();
-    const stats = this.callbacks.getUploadStats();
+    const { hydrator, uploader, actions } = this.deps;
+    const conflicts = uploader.getConflicts();
+    const staleCopies = uploader.getStaleRemoteCopies();
+    const allowUpload = this.deps.getAllowUpload();
+    const stats = uploader.getStats();
 
-    const actions = contentEl.createDiv({ cls: "aod-panel-actions" });
-    const downloadAllBtn = actions.createEl("button", {
-      text: this.batchBusy ? "Working..." : "Download all",
-      cls: "mod-warning",
+    const topBar = contentEl.createDiv({ cls: "aod-panel-actions" });
+    this.addButton(topBar, {
+      text: this.batchBusy ? "Working..." : "Refresh",
+      disabled: this.batchBusy,
+      onClick: () => this.runBatchAction(() => actions.refreshAllPlaceholders()),
     });
-    downloadAllBtn.disabled = this.batchBusy || conflicts.length === 0;
-    downloadAllBtn.addEventListener("click", () => {
-      void this.runBatchAction(() => this.callbacks.onDownloadAll());
+    this.addButton(topBar, {
+      text: this.batchBusy ? "Working..." : "Upload",
+      cls: "mod-cta",
+      disabled: this.batchBusy || !allowUpload,
+      onClick: () =>
+        this.runBatchAction(() => actions.uploadNonConflictingFiles()),
     });
-
-    const uploadAllBtn = actions.createEl("button", {
-      text: this.batchBusy ? "Working..." : "Upload all",
-      cls: "mod-warning",
-    });
-    uploadAllBtn.disabled =
-      this.batchBusy || conflicts.length === 0 || !allowUpload;
-    uploadAllBtn.addEventListener("click", () => {
-      void this.runBatchAction(() => this.callbacks.onUploadAll());
+    this.addButton(topBar, {
+      text: "Clear queue",
+      disabled: this.batchBusy || stats.pending === 0,
+      onClick: () => this.runBatchAction(() => actions.clearPendingUploads()),
     });
 
     if (stats.persistError) {
@@ -136,16 +146,59 @@ export class ConflictsView extends ItemView {
     const transfersSection = contentEl.createDiv({ cls: "aod-panel-section" });
     transfersSection.createEl("h4", { text: "Transfers" });
 
-    const downloads = this.callbacks.getActiveDownloads();
-    const activeUploads = this.callbacks.getActiveUploadPaths();
+    const downloads = hydrator.getActiveDownloads();
+    const activeUploads = uploader.getActiveUploadPaths();
+    const activeUploadSet = new Set(activeUploads);
+    const queuedRecords = uploader
+      .getPendingRecords()
+      .filter((r) => !activeUploadSet.has(r.path));
 
-    if (downloads.length > 0 || activeUploads.length > 0) {
+    if (
+      downloads.length > 0 ||
+      activeUploads.length > 0 ||
+      queuedRecords.length > 0
+    ) {
       const list = transfersSection.createDiv({ cls: "aod-panel-list" });
-      for (const info of downloads) {
-        this.renderDownloadRow(list, info);
-      }
+      for (const info of downloads) this.renderDownloadRow(list, info);
       for (const path of activeUploads) {
-        this.renderUploadRow(list, path);
+        const row = list.createDiv({ cls: "aod-transfer-item" });
+        const header = row.createDiv({ cls: "aod-transfer-header" });
+        header.createSpan({
+          cls: "aod-transfer-name",
+          text: `↑ ${baseName(path)}`,
+        });
+        header.createSpan({ cls: "aod-transfer-meta", text: "Uploading..." });
+      }
+      for (const rec of queuedRecords) {
+        const isBusy = this.batchBusy || this.busyPaths.has(rec.path);
+        const isFailed =
+          !rec.blocked && rec.attempts > 0 && Boolean(rec.lastError);
+        this.renderItemCard(list, {
+          name: baseName(rec.path),
+          badge: rec.blocked
+            ? "Blocked"
+            : isFailed
+              ? "Failed"
+              : allowUpload
+                ? "Queued"
+                : "Paused",
+          badgeError: Boolean(rec.blocked || isFailed),
+          path: rec.path,
+          detail: rec.lastError ?? undefined,
+          buttons: [
+            {
+              text: isBusy ? "Working..." : "Retry",
+              disabled: isBusy || !allowUpload,
+              asyncRowKey: rec.path,
+              onClick: () => actions.retryPendingUpload(rec.path),
+            },
+            {
+              text: "Remove",
+              disabled: isBusy,
+              onClick: () => actions.removePendingUpload(rec.path),
+            },
+          ],
+        });
       }
     }
 
@@ -157,16 +210,33 @@ export class ConflictsView extends ItemView {
     if (stats.failed > 0) summaryParts.push(`${stats.failed} failed`);
     if (stats.blocked > 0) summaryParts.push(`${stats.blocked} blocked`);
     if (!allowUpload && stats.pending > 0) summaryParts.push("paused");
-
     transfersSection.createDiv({
       cls: "aod-panel-meta",
       text: summaryParts.join(" · "),
     });
 
-    const conflictSection = contentEl.createDiv({ cls: "aod-panel-section" });
-    conflictSection.createEl("h4", {
-      text: `Conflicts (${conflicts.length})`,
-    });
+    const conflictSection = this.createSection(
+      contentEl,
+      `Conflicts (${conflicts.length})`,
+      conflicts.length > 0
+        ? [
+            {
+              text: this.batchBusy ? "Working..." : "Download all",
+              cls: "mod-warning",
+              disabled: this.batchBusy,
+              onClick: () =>
+                this.runBatchAction(() => actions.resolveAllConflictsByDownload()),
+            },
+            {
+              text: this.batchBusy ? "Working..." : "Upload all",
+              cls: "mod-warning",
+              disabled: this.batchBusy || !allowUpload,
+              onClick: () =>
+                this.runBatchAction(() => actions.resolveAllConflictsByUpload()),
+            },
+          ]
+        : [],
+    );
 
     if (conflicts.length === 0) {
       conflictSection.createDiv({
@@ -176,9 +246,109 @@ export class ConflictsView extends ItemView {
     } else {
       const list = conflictSection.createDiv({ cls: "aod-panel-list" });
       for (const item of conflicts) {
-        this.renderConflictRow(list, item);
+        const isBusy = this.batchBusy || this.busyPaths.has(item.path);
+        this.renderItemCard(list, {
+          name: baseName(item.path),
+          openPath: item.path,
+          badge: CONFLICT_LABELS[item.kind] ?? item.kind,
+          path: item.path,
+          detail: item.reason,
+          buttons: [
+            {
+              text: isBusy ? "Working..." : "Download",
+              cls: "mod-warning",
+              disabled: isBusy,
+              asyncRowKey: item.path,
+              onClick: () => actions.resolveConflictByDownload(item.path),
+            },
+            {
+              text: isBusy ? "Working..." : "Upload",
+              cls: "mod-warning",
+              disabled: isBusy || !allowUpload,
+              asyncRowKey: item.path,
+              onClick: () => actions.resolveConflictByUpload(item.path),
+            },
+          ],
+        });
       }
     }
+
+    if (staleCopies.length > 0) {
+      const allOldPaths = staleCopies.map((e) => e.oldPath);
+      const staleSection = this.createSection(
+        contentEl,
+        `Old remote copies (${staleCopies.length})`,
+        [
+          {
+            text: this.batchBusy ? "Working..." : "Delete all",
+            cls: "mod-warning",
+            disabled: this.batchBusy || !allowUpload,
+            onClick: () =>
+              this.runBatchAction(() =>
+                actions.deleteStaleRemoteCopies(allOldPaths),
+              ),
+          },
+          {
+            text: "Keep all",
+            disabled: this.batchBusy,
+            onClick: () => actions.dismissStaleRemoteCopies(allOldPaths),
+          },
+        ],
+      );
+      const list = staleSection.createDiv({ cls: "aod-panel-list" });
+      for (const entry of staleCopies) {
+        const isBusy = this.batchBusy || this.busyPaths.has(entry.oldPath);
+        this.renderItemCard(list, {
+          name: baseName(entry.oldPath),
+          badge: "Moved",
+          path: entry.oldPath,
+          detail: `→ ${entry.newPath}`,
+          buttons: [
+            {
+              text: isBusy ? "Working..." : "Delete remote",
+              cls: "mod-warning",
+              disabled: isBusy || !allowUpload,
+              asyncRowKey: entry.oldPath,
+              onClick: () => actions.deleteStaleRemoteCopies([entry.oldPath]),
+            },
+            {
+              text: "Keep",
+              disabled: isBusy,
+              onClick: () => actions.dismissStaleRemoteCopies([entry.oldPath]),
+            },
+          ],
+        });
+      }
+    }
+  }
+
+  private addButton(parent: HTMLElement, spec: CardButtonSpec): void {
+    const btn = parent.createEl("button", { text: spec.text, cls: spec.cls });
+    btn.disabled = Boolean(spec.disabled);
+    btn.addEventListener("click", () => {
+      if (spec.asyncRowKey) {
+        void this.runRowAction(spec.asyncRowKey, () =>
+          Promise.resolve(spec.onClick()),
+        );
+      } else {
+        void spec.onClick();
+      }
+    });
+  }
+
+  private createSection(
+    parent: HTMLElement,
+    title: string,
+    headerButtons: CardButtonSpec[],
+  ): HTMLElement {
+    const section = parent.createDiv({ cls: "aod-panel-section" });
+    const header = section.createDiv({ cls: "aod-panel-section-header" });
+    header.createEl("h4", { text: title });
+    if (headerButtons.length > 0) {
+      const actions = header.createDiv({ cls: "aod-panel-inline-actions" });
+      for (const btn of headerButtons) this.addButton(actions, btn);
+    }
+    return section;
   }
 
   private renderDownloadRow(
@@ -191,86 +361,65 @@ export class ConflictsView extends ItemView {
     const { label, pct } = formatDownloadProgress(info);
     const textEl = header.createSpan({ cls: "aod-transfer-meta", text: label });
 
-    const bar = row.createDiv({ cls: "aod-progress-bar" });
-    const fillEl = bar.createDiv({ cls: "aod-progress-fill" });
+    const fillEl = row
+      .createDiv({ cls: "aod-progress-bar" })
+      .createDiv({ cls: "aod-progress-fill" });
     fillEl.style.width = `${pct}%`;
 
     this.downloadRows.set(info.path, { fillEl, textEl });
   }
 
-  private renderUploadRow(parent: HTMLElement, path: string): void {
-    const name = path.split("/").pop() ?? path;
-    const row = parent.createDiv({ cls: "aod-transfer-item" });
-    const header = row.createDiv({ cls: "aod-transfer-header" });
-    header.createSpan({ cls: "aod-transfer-name", text: `↑ ${name}` });
-    header.createSpan({ cls: "aod-transfer-meta", text: "Uploading..." });
-  }
-
-  private renderConflictRow(
+  private renderItemCard(
     parent: HTMLElement,
-    conflict: ConflictRecord,
+    spec: {
+      name: string;
+      openPath?: string;
+      badge: string;
+      badgeError?: boolean;
+      path: string;
+      detail?: string;
+      buttons: CardButtonSpec[];
+    },
   ): void {
     const row = parent.createDiv({ cls: "aod-conflict-item" });
-    const name = conflict.path.split("/").pop() ?? conflict.path;
-    const isBusy = this.batchBusy || this.busyPaths.has(conflict.path);
-
     const header = row.createDiv({ cls: "aod-conflict-header" });
-    const link = header.createEl("a", {
-      text: name,
-      cls: "aod-conflict-name",
-    });
-    link.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      const abs = this.app.vault.getAbstractFileByPath(conflict.path);
-      if (abs instanceof TFile) {
-        void this.app.workspace.getLeaf(false).openFile(abs);
-      }
-    });
+
+    if (spec.openPath) {
+      const openPath = spec.openPath;
+      const link = header.createEl("a", {
+        text: spec.name,
+        cls: "aod-conflict-name",
+      });
+      link.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        const abs = this.app.vault.getAbstractFileByPath(openPath);
+        if (abs instanceof TFile) {
+          void this.app.workspace.getLeaf(false).openFile(abs);
+        }
+      });
+    } else {
+      header.createSpan({ cls: "aod-transfer-name", text: spec.name });
+    }
 
     header.createSpan({
-      cls: "aod-conflict-badge",
-      text: CONFLICT_LABELS[conflict.kind] ?? conflict.kind,
+      cls: spec.badgeError
+        ? "aod-conflict-badge aod-badge-error"
+        : "aod-conflict-badge",
+      text: spec.badge,
     });
 
-    row.createDiv({
-      cls: "aod-conflict-path",
-      text: conflict.path,
-    });
-
-    if (conflict.reason) {
-      row.createDiv({
-        cls: "aod-conflict-reason",
-        text: conflict.reason,
-      });
+    row.createDiv({ cls: "aod-conflict-path", text: spec.path });
+    if (spec.detail) {
+      row.createDiv({ cls: "aod-conflict-reason", text: spec.detail });
     }
 
     const btns = row.createDiv({ cls: "aod-conflict-actions" });
-    const downloadBtn = btns.createEl("button", {
-      text: isBusy ? "Working..." : "Download",
-      cls: "mod-warning",
-    });
-    downloadBtn.disabled = isBusy;
-    downloadBtn.addEventListener("click", () => {
-      void this.runRowAction(conflict.path, () =>
-        this.callbacks.onResolveDownload(conflict.path),
-      );
-    });
-
-    const uploadBtn = btns.createEl("button", {
-      text: isBusy ? "Working..." : "Upload",
-      cls: "mod-warning",
-    });
-    uploadBtn.disabled = isBusy || !this.callbacks.getAllowUpload();
-    uploadBtn.addEventListener("click", () => {
-      void this.runRowAction(conflict.path, () =>
-        this.callbacks.onResolveUpload(conflict.path),
-      );
-    });
+    for (const btn of spec.buttons) this.addButton(btns, btn);
   }
 
   private async runRowAction(
     path: string,
-    action: () => Promise<void>,
+    action: () => Promise<unknown>,
   ): Promise<void> {
     if (this.batchBusy || this.busyPaths.has(path)) return;
     this.busyPaths.add(path);
@@ -283,7 +432,7 @@ export class ConflictsView extends ItemView {
     }
   }
 
-  private async runBatchAction(action: () => Promise<void>): Promise<void> {
+  private async runBatchAction(action: () => Promise<unknown>): Promise<void> {
     if (this.batchBusy) return;
     this.batchBusy = true;
     this.render();

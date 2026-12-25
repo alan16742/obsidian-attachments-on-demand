@@ -220,6 +220,14 @@ export class PlaceholderHydrator {
     return count;
   }
 
+  isPathFailed(path: string): boolean {
+    return this.failed.has(path);
+  }
+
+  retryFailedPath(path: string): boolean {
+    return this.failed.delete(path);
+  }
+
   isPathPending(path: string): boolean {
     return this.pending.has(path);
   }

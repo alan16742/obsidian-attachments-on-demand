@@ -6,6 +6,7 @@ export {
 } from "./conflict";
 export {
   countReferencingNotes,
+  executeDeleteStaleRemoteCopies,
   executeRemoteDelete,
   findStrictSubfolderRule,
   MAX_REMOTE_DELETE_FILES,
@@ -19,6 +20,8 @@ export {
 export type {
   ConflictKind,
   ConflictRecord,
+  PendingUploadRecord,
+  StaleRemoteCopyRecord,
   UploadStats,
   UploadStatus,
 } from "./types";

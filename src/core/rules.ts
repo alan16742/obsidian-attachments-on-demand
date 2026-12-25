@@ -6,6 +6,16 @@ import type {
 
 export const RULE_TMP_DIR_NAME = ".aod-tmp";
 
+export function isInsideTempDir(path: string): boolean {
+  const norm = normalizeFolder(path);
+  return (
+    norm === RULE_TMP_DIR_NAME ||
+    norm.startsWith(`${RULE_TMP_DIR_NAME}/`) ||
+    norm.endsWith(`/${RULE_TMP_DIR_NAME}`) ||
+    norm.includes(`/${RULE_TMP_DIR_NAME}/`)
+  );
+}
+
 export function normalizeFolder(folder: string): string {
   return folder
     .trim()
@@ -287,6 +297,19 @@ export function findLongestMatchingRule(
 
   const relativePath = normalizedPath.slice(bestPrefixLen + 1);
   return relativePath ? { rule: bestRule, relativePath } : null;
+}
+
+/**
+ * Resolves the enabled FolderRule owning `folderPath` (either the rule root
+ * itself or a subfolder inside it, excluding `.aod-tmp`).
+ */
+export function findMatchingRuleForFolder(
+  folderPath: string,
+  rules: FolderRule[],
+): FolderRule | null {
+  const normalized = normalizeFolder(folderPath);
+  if (!normalized || isInsideTempDir(normalized)) return null;
+  return findLongestMatchingRule(`${normalized}/_`, rules)?.rule ?? null;
 }
 
 /**

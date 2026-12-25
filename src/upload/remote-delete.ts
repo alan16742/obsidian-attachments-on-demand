@@ -1,10 +1,12 @@
 import { TFile, TFolder, type App, type TAbstractFile, type Vault } from "obsidian";
 import {
+  buildRemoteUrlForRule,
+  findMatchingRuleForFolder,
   isExtensionAllowed,
+  isInsideTempDir,
   iterRuleFiles,
   normalizeFolder,
   resolveRemoteTarget,
-  RULE_TMP_DIR_NAME,
 } from "../core/rules";
 import type { SecretResolver } from "../core/secrets";
 import type {
@@ -15,6 +17,7 @@ import {
   getProviderForRule,
   type RequestUrlFn,
 } from "../providers";
+import type { StaleRemoteCopyRecord } from "./types";
 
 export const MAX_REMOTE_DELETE_FILES = 100;
 
@@ -54,16 +57,6 @@ export interface RemoteDeleteExecutionSummary {
   localFailed: Array<{ path: string; error: string }>;
 }
 
-function isInsideTempDir(path: string): boolean {
-  const normalized = normalizeFolder(path);
-  return (
-    normalized === RULE_TMP_DIR_NAME ||
-    normalized.startsWith(`${RULE_TMP_DIR_NAME}/`) ||
-    normalized.endsWith(`/${RULE_TMP_DIR_NAME}`) ||
-    normalized.includes(`/${RULE_TMP_DIR_NAME}/`)
-  );
-}
-
 /**
  * Matches a TFolder only if it is a strict subfolder inside an enabled FolderRule
  * (never a rule root itself) and does not contain any nested rule (enabled or disabled).
@@ -73,34 +66,24 @@ export function findStrictSubfolderRule(
   rules: FolderRule[],
 ): { rule: FolderRule; relativePath: string } | null {
   const normalized = normalizeFolder(folderPath);
-  if (!normalized || isInsideTempDir(normalized)) return null;
-
-  let bestRule: FolderRule | null = null;
-  let bestPrefixLen = -1;
-  for (const rule of rules) {
-    if (!rule.enabled) continue;
-    const ruleFolder = normalizeFolder(rule.localFolder);
-    if (!ruleFolder) continue;
-    if (
-      normalized.startsWith(`${ruleFolder}/`) &&
-      ruleFolder.length > bestPrefixLen
-    ) {
-      bestRule = rule;
-      bestPrefixLen = ruleFolder.length;
-    }
-  }
+  const bestRule = findMatchingRuleForFolder(normalized, rules);
   if (!bestRule) return null;
+
+  const ruleFolder = normalizeFolder(bestRule.localFolder);
+  if (normalized === ruleFolder) return null;
 
   const folderPrefix = `${normalized}/`;
   for (const other of rules) {
     const otherFolder = normalizeFolder(other.localFolder);
-    if (!otherFolder) continue;
-    if (otherFolder === normalized || otherFolder.startsWith(folderPrefix)) {
+    if (
+      otherFolder &&
+      (otherFolder === normalized || otherFolder.startsWith(folderPrefix))
+    ) {
       return null;
     }
   }
 
-  const relativePath = normalized.slice(bestPrefixLen + 1);
+  const relativePath = normalized.slice(ruleFolder.length + 1);
   return relativePath ? { rule: bestRule, relativePath } : null;
 }
 
@@ -129,8 +112,7 @@ export function resolveRemoteDeleteSelection(
         continue;
       }
       const resolved = resolveRemoteTarget(item.path, settings.rules);
-      if (!resolved) continue;
-      if (!byPath.has(item.path)) {
+      if (resolved && !byPath.has(item.path)) {
         byPath.set(item.path, {
           file: item,
           rule: resolved.rule,
@@ -140,10 +122,9 @@ export function resolveRemoteDeleteSelection(
     } else if (item instanceof TFolder) {
       const match = findStrictSubfolderRule(item.path, settings.rules);
       if (!match) continue;
-      const folderNorm = normalizeFolder(item.path);
-      const folderPrefix = `${folderNorm}/`;
+      const folderPrefix = `${normalizeFolder(item.path)}/`;
       const rulePrefix = `${normalizeFolder(match.rule.localFolder)}/`;
-      if (!allVaultFiles) allVaultFiles = vault.getFiles();
+      allVaultFiles ??= vault.getFiles();
 
       let addedFromFolder = 0;
       for (const { file } of iterRuleFiles(
@@ -177,12 +158,14 @@ export function resolveRemoteDeleteSelection(
   const targets = Array.from(byPath.values());
   if (targets.length === 0) return null;
 
-  const singleSubfolder =
-    items.length === 1 && expandedFolders.length === 1
-      ? expandedFolders[0]
-      : null;
-
-  return { targets, singleSubfolder, expandedFolders };
+  return {
+    targets,
+    singleSubfolder:
+      items.length === 1 && expandedFolders.length === 1
+        ? expandedFolders[0]
+        : null,
+    expandedFolders,
+  };
 }
 
 /**
@@ -197,12 +180,8 @@ export function countReferencingNotes(
 
   let count = 0;
   for (const links of Object.values(resolvedLinks)) {
-    if (!links) continue;
-    for (const linkedPath of Object.keys(links)) {
-      if (targetPaths.has(linkedPath)) {
-        count++;
-        break;
-      }
+    if (links && Object.keys(links).some((p) => targetPaths.has(p))) {
+      count++;
     }
   }
   return count;
@@ -222,9 +201,7 @@ async function removeEmptyFolderTree(
   try {
     if (typeof vault.adapter?.list === "function") {
       const listed = await vault.adapter.list(folder.path);
-      if (listed.files.length > 0 || listed.folders.length > 0) {
-        return;
-      }
+      if (listed.files.length > 0 || listed.folders.length > 0) return;
     } else if (Array.isArray(folder.children) && folder.children.length > 0) {
       return;
     }
@@ -232,6 +209,66 @@ async function removeEmptyFolderTree(
   } catch {
     // Best-effort empty folder cleanup; never fail deletion if folder cannot be removed.
   }
+}
+
+async function deleteGroupedByRule<T extends { relativePath: string }>(
+  items: Array<{ rule: FolderRule; path: string; item: T }>,
+  options: RemoteDeleteExecutionOptions,
+  folderForRule?: (rule: FolderRule) => string | undefined,
+): Promise<{
+  deleted: T[];
+  remoteFailed: Array<{ path: string; error: string }>;
+}> {
+  const { settings, secrets, isCancelled, log, requestFn, retryDelayBaseMs } =
+    options;
+  const byRule = new Map<
+    string,
+    { rule: FolderRule; entries: Array<{ path: string; item: T }> }
+  >();
+  for (const entry of items) {
+    let group = byRule.get(entry.rule.id);
+    if (!group) {
+      group = { rule: entry.rule, entries: [] };
+      byRule.set(entry.rule.id, group);
+    }
+    group.entries.push({ path: entry.path, item: entry.item });
+  }
+
+  const deleted: T[] = [];
+  const remoteFailed: Array<{ path: string; error: string }> = [];
+
+  for (const { rule, entries } of byRule.values()) {
+    if (isCancelled()) break;
+    const byRel = new Map<string, { path: string; item: T }>();
+    for (const e of entries) byRel.set(e.item.relativePath, e);
+
+    const batchRes = await getProviderForRule(rule).deleteObjects(
+      rule,
+      Array.from(byRel.keys()),
+      {
+        requestFn,
+        secrets,
+        isCancelled,
+        log,
+        retryDelayBaseMs,
+        folderRelativePath: folderForRule?.(rule),
+        concurrency: settings.maxConcurrentFiles,
+      },
+    );
+
+    for (const fail of batchRes.failed) {
+      remoteFailed.push({
+        path: byRel.get(fail.relativePath)?.path ?? fail.relativePath,
+        error: fail.error,
+      });
+    }
+    for (const rel of batchRes.deleted) {
+      const hit = byRel.get(rel);
+      if (hit) deleted.push(hit.item);
+    }
+  }
+
+  return { deleted, remoteFailed };
 }
 
 /**
@@ -243,98 +280,114 @@ export async function executeRemoteDelete(
   selection: RemoteDeleteSelection,
   options: RemoteDeleteExecutionOptions,
 ): Promise<RemoteDeleteExecutionSummary> {
-  const { app, settings, secrets, isCancelled, log, requestFn, retryDelayBaseMs } =
-    options;
-
-  const byRule = new Map<
-    string,
-    { rule: FolderRule; targets: RemoteDeleteTarget[] }
-  >();
-  for (const target of selection.targets) {
-    let group = byRule.get(target.rule.id);
-    if (!group) {
-      group = { rule: target.rule, targets: [] };
-      byRule.set(target.rule.id, group);
-    }
-    group.targets.push(target);
-  }
+  const { app, isCancelled } = options;
+  const { deleted: remoteDeleted, remoteFailed } = await deleteGroupedByRule(
+    selection.targets.map((t) => ({
+      rule: t.rule,
+      path: t.file.path,
+      item: t,
+    })),
+    options,
+    (rule) =>
+      selection.singleSubfolder?.rule.id === rule.id
+        ? selection.singleSubfolder.relativePath
+        : undefined,
+  );
 
   let deleted = 0;
-  const remoteFailed: Array<{ path: string; error: string }> = [];
   const localFailed: Array<{ path: string; error: string }> = [];
 
-  for (const { rule, targets } of byRule.values()) {
+  for (const target of remoteDeleted) {
     if (isCancelled()) break;
-
-    const provider = getProviderForRule(rule);
-    const byRel = new Map<string, RemoteDeleteTarget>();
-    for (const t of targets) byRel.set(t.relativePath, t);
-
-    const folderRelativePath =
-      selection.singleSubfolder && selection.singleSubfolder.rule.id === rule.id
-        ? selection.singleSubfolder.relativePath
-        : undefined;
-
-    const batchRes = await provider.deleteObjects(
-      rule,
-      Array.from(byRel.keys()),
-      {
-        requestFn,
-        secrets,
-        isCancelled,
-        log,
-        retryDelayBaseMs,
-        folderRelativePath,
-        concurrency: settings.maxConcurrentFiles,
-      },
-    );
-
-    for (const fail of batchRes.failed) {
-      const target = byRel.get(fail.relativePath);
-      remoteFailed.push({
-        path: target?.file.path ?? fail.relativePath,
-        error: fail.error,
-      });
+    const live = app.vault.getAbstractFileByPath(target.file.path);
+    if (!(live instanceof TFile)) {
+      deleted++;
+      continue;
     }
-
-    for (const rel of batchRes.deleted) {
-      if (isCancelled()) break;
-      const target = byRel.get(rel);
-      if (!target) continue;
-
-      const live = app.vault.getAbstractFileByPath(target.file.path);
-      if (!(live instanceof TFile)) {
-        // Already removed locally while remote delete ran.
-        deleted++;
-        continue;
+    try {
+      if (live.stat.size === 0) {
+        await app.vault.delete(live);
+      } else {
+        await app.fileManager.trashFile(live);
       }
-
-      try {
-        if (live.stat.size === 0) {
-          await app.vault.delete(live);
-        } else {
-          await app.fileManager.trashFile(live);
-        }
-        deleted++;
-      } catch (err) {
-        localFailed.push({
-          path: live.path,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
+      deleted++;
+    } catch (err) {
+      localFailed.push({
+        path: live.path,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
-  if (
-    !isCancelled() &&
-    remoteFailed.length === 0 &&
-    localFailed.length === 0 &&
-    selection.expandedFolders.length > 0
-  ) {
+  if (!isCancelled() && remoteFailed.length === 0 && localFailed.length === 0) {
     for (const expanded of selection.expandedFolders) {
       await removeEmptyFolderTree(app.vault, expanded.folder);
     }
   }
 
   return { deleted, remoteFailed, localFailed };
+}
+
+/**
+ * Deletes old remote objects left behind after local file moves.
+ * Verifies each entry's rule is still enabled and still resolves to the exact
+ * same remote URL before issuing DELETE. Only removes a local 0-byte placeholder
+ * at `oldPath` if one happens to exist after remote deletion succeeds; never
+ * touches a non-empty local file.
+ */
+export async function executeDeleteStaleRemoteCopies(
+  entries: StaleRemoteCopyRecord[],
+  options: RemoteDeleteExecutionOptions,
+): Promise<{
+  deletedPaths: string[];
+  remoteFailed: Array<{ path: string; error: string }>;
+}> {
+  const { app, settings, isCancelled, log } = options;
+  const valid: Array<{
+    rule: FolderRule;
+    path: string;
+    item: StaleRemoteCopyRecord;
+  }> = [];
+  const remoteFailed: Array<{ path: string; error: string }> = [];
+
+  for (const entry of entries) {
+    const resolved = resolveRemoteTarget(entry.oldPath, settings.rules);
+    if (
+      !resolved ||
+      resolved.rule.id !== entry.ruleId ||
+      resolved.relativePath !== entry.relativePath ||
+      buildRemoteUrlForRule(resolved.rule, resolved.relativePath) !==
+        entry.remoteUrl
+    ) {
+      remoteFailed.push({
+        path: entry.oldPath,
+        error: "Matching rule was changed, disabled, or removed.",
+      });
+      continue;
+    }
+    valid.push({ rule: resolved.rule, path: entry.oldPath, item: entry });
+  }
+
+  const batch = await deleteGroupedByRule(valid, options);
+  remoteFailed.push(...batch.remoteFailed);
+
+  const deletedPaths: string[] = [];
+  for (const entry of batch.deleted) {
+    if (isCancelled()) break;
+    deletedPaths.push(entry.oldPath);
+    const live = app.vault.getAbstractFileByPath(entry.oldPath);
+    if (live instanceof TFile && live.stat.size === 0) {
+      try {
+        await app.vault.delete(live);
+      } catch (err) {
+        log(
+          "Failed to remove 0-byte placeholder after deleting stale remote copy:",
+          entry.oldPath,
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+    }
+  }
+
+  return { deletedPaths, remoteFailed };
 }

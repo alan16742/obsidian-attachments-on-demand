@@ -16,10 +16,12 @@ import {
 } from "../src/providers";
 import {
   countReferencingNotes,
+  executeDeleteStaleRemoteCopies,
   executeRemoteDelete,
   findStrictSubfolderRule,
   MAX_REMOTE_DELETE_FILES,
   resolveRemoteDeleteSelection,
+  type StaleRemoteCopyRecord,
 } from "../src/upload";
 import { DEFAULT_SETTINGS } from "../src/ui/settings";
 
@@ -540,5 +542,85 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
       "_ignore/s3/trip",
     ]);
     expect(tfiles.has("_ignore/s3/trip")).toBe(false);
+  });
+
+  it("executeDeleteStaleRemoteCopies validates rule URL, cleans only 0-byte local placeholder, and preserves non-empty local files", async () => {
+    const zeroPlaceholder = new TFile("_ignore/assets/old-zero.png", 0);
+    const nonEmptyLocal = new TFile("_ignore/assets/old-nonempty.png", 1024);
+    const tfiles = new Map<string, TFile>([
+      [zeroPlaceholder.path, zeroPlaceholder],
+      [nonEmptyLocal.path, nonEmptyLocal],
+    ]);
+    const deletedLocal: string[] = [];
+    const deletedUrls: string[] = [];
+
+    const app = {
+      vault: {
+        getAbstractFileByPath: (p: string) => tfiles.get(p) ?? null,
+        async delete(f: TFile) {
+          deletedLocal.push(f.path);
+          tfiles.delete(f.path);
+        },
+      },
+    } as unknown as App;
+
+    const entries: StaleRemoteCopyRecord[] = [
+      {
+        oldPath: "_ignore/assets/old-zero.png",
+        ruleId: webDavRule.id,
+        relativePath: "old-zero.png",
+        remoteUrl: "https://example.com/dav/assets/old-zero.png",
+        newPath: "_ignore/assets/new-zero.png",
+        detectedAt: 1,
+      },
+      {
+        oldPath: "_ignore/assets/old-nonempty.png",
+        ruleId: webDavRule.id,
+        relativePath: "old-nonempty.png",
+        remoteUrl: "https://example.com/dav/assets/old-nonempty.png",
+        newPath: "_ignore/assets/new-nonempty.png",
+        detectedAt: 1,
+      },
+      {
+        oldPath: "_ignore/assets/changed-url.png",
+        ruleId: webDavRule.id,
+        relativePath: "changed-url.png",
+        remoteUrl: "https://other.example.com/dav/assets/changed-url.png",
+        newPath: "_ignore/assets/new-changed.png",
+        detectedAt: 1,
+      },
+    ];
+
+    const res = await executeDeleteStaleRemoteCopies(entries, {
+      app,
+      settings: makeSettings(),
+      secrets: sampleSecrets,
+      isCancelled: () => false,
+      log: () => {},
+      retryDelayBaseMs: 0,
+      requestFn: async (req): Promise<RequestUrlResponse> => {
+        deletedUrls.push(req.url);
+        return {
+          status: 204,
+          headers: {},
+          text: "",
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+
+    expect(deletedUrls.sort()).toEqual([
+      "https://example.com/dav/assets/old-nonempty.png",
+      "https://example.com/dav/assets/old-zero.png",
+    ]);
+    expect(res.deletedPaths.sort()).toEqual([
+      "_ignore/assets/old-nonempty.png",
+      "_ignore/assets/old-zero.png",
+    ]);
+    expect(res.remoteFailed).toHaveLength(1);
+    expect(res.remoteFailed[0].path).toBe("_ignore/assets/changed-url.png");
+    expect(deletedLocal).toEqual(["_ignore/assets/old-zero.png"]);
+    expect(tfiles.has("_ignore/assets/old-nonempty.png")).toBe(true);
   });
 });

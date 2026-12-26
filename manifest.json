@@ -1,7 +1,7 @@
 {
   "id": "attachments-on-demand",
   "name": "Attachments On-Demand",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "minAppVersion": "1.11.4",
   "description": "Load placeholder attachments on demand from remote storage, optionally upload new files, and reclaim local space.",
   "author": "alan16742",

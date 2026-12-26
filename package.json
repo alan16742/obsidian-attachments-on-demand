@@ -1,6 +1,6 @@
 {
   "name": "attachments-on-demand",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Load placeholder attachments on demand from remote storage, optionally upload new files, and reclaim local space.",
   "main": "main.js",
   "scripts": {

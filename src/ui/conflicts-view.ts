@@ -6,11 +6,20 @@ import type { AttachmentUploader, ConflictKind } from "../upload";
 
 export const CONFLICTS_VIEW_TYPE = "aod-conflicts-view";
 
+export type PanelFocusSection =
+  | "transfers"
+  | "conflicts"
+  | "local-only"
+  | "stale-copies";
+
+const DEFAULT_OPTIONAL_SECTION_LIMIT = 50;
+
 export interface ConflictsViewDeps {
   hydrator: Pick<PlaceholderHydrator, "getActiveDownloads">;
   uploader: Pick<
     AttachmentUploader,
     | "getConflicts"
+    | "getLocalOnlyFiles"
     | "getStaleRemoteCopies"
     | "getPendingRecords"
     | "getStats"
@@ -61,6 +70,9 @@ export class ConflictsView extends ItemView {
     string,
     { fillEl: HTMLElement; textEl: HTMLElement }
   >();
+  private readonly collapsedSections = new Set<PanelFocusSection>();
+  private readonly expandedLimits = new Set<PanelFocusSection>();
+  private readonly sectionEls = new Map<PanelFocusSection, HTMLElement>();
 
   constructor(leaf: WorkspaceLeaf, deps: ConflictsViewDeps) {
     super(leaf);
@@ -85,7 +97,17 @@ export class ConflictsView extends ItemView {
 
   async onClose(): Promise<void> {
     this.downloadRows.clear();
+    this.sectionEls.clear();
     this.contentEl.empty();
+  }
+
+  focusSection(section: PanelFocusSection): void {
+    this.collapsedSections.delete(section);
+    this.render();
+    const el = this.sectionEls.get(section);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ block: "nearest" });
+    }
   }
 
   updateDownloadProgress(): void {
@@ -110,13 +132,24 @@ export class ConflictsView extends ItemView {
     const { contentEl } = this;
     contentEl.empty();
     this.downloadRows.clear();
+    this.sectionEls.clear();
     contentEl.addClass("aod-panel");
 
     const { hydrator, uploader, actions } = this.deps;
     const conflicts = uploader.getConflicts();
+    const localOnlyFiles = uploader.getLocalOnlyFiles();
     const staleCopies = uploader.getStaleRemoteCopies();
     const allowUpload = this.deps.getAllowUpload();
     const stats = uploader.getStats();
+
+    if (localOnlyFiles.length === 0) {
+      this.collapsedSections.delete("local-only");
+      this.expandedLimits.delete("local-only");
+    }
+    if (staleCopies.length === 0) {
+      this.collapsedSections.delete("stale-copies");
+      this.expandedLimits.delete("stale-copies");
+    }
 
     const topBar = contentEl.createDiv({ cls: "aod-panel-actions" });
     this.addButton(topBar, {
@@ -144,6 +177,7 @@ export class ConflictsView extends ItemView {
     }
 
     const transfersSection = contentEl.createDiv({ cls: "aod-panel-section" });
+    this.sectionEls.set("transfers", transfersSection);
     transfersSection.createEl("h4", { text: "Transfers" });
 
     const downloads = hydrator.getActiveDownloads();
@@ -182,7 +216,7 @@ export class ConflictsView extends ItemView {
               : allowUpload
                 ? "Queued"
                 : "Paused",
-          badgeError: Boolean(rec.blocked || isFailed),
+          badgeTone: rec.blocked || isFailed ? "error" : "warning",
           path: rec.path,
           detail: rec.lastError ?? undefined,
           buttons: [
@@ -236,6 +270,7 @@ export class ConflictsView extends ItemView {
             },
           ]
         : [],
+      { sectionKey: "conflicts" },
     );
 
     if (conflicts.length === 0) {
@@ -273,12 +308,65 @@ export class ConflictsView extends ItemView {
       }
     }
 
+    if (localOnlyFiles.length > 0) {
+      const allLocalOnlyPaths = localOnlyFiles.map((e) => e.path);
+      this.renderOptionalSection(contentEl, {
+        sectionKey: "local-only",
+        title: `Local-only files (${localOnlyFiles.length})`,
+        items: localOnlyFiles,
+        hintText: !allowUpload
+          ? 'Uploads are disabled. Enable "Allow uploads" in settings to upload.'
+          : undefined,
+        headerButtons: [
+          {
+            text: this.batchBusy ? "Working..." : "Upload all",
+            cls: "mod-cta",
+            disabled: this.batchBusy || !allowUpload,
+            onClick: () =>
+              this.runBatchAction(() =>
+                actions.uploadLocalOnlyFiles(allLocalOnlyPaths),
+              ),
+          },
+          {
+            text: "Dismiss all",
+            disabled: this.batchBusy,
+            onClick: () => actions.dismissLocalOnlyFiles(allLocalOnlyPaths),
+          },
+        ],
+        renderItem: (list, entry) => {
+          const isBusy = this.batchBusy || this.busyPaths.has(entry.path);
+          this.renderItemCard(list, {
+            name: baseName(entry.path),
+            openPath: entry.path,
+            badge: "Local only",
+            badgeTone: "neutral",
+            path: entry.path,
+            detail: formatBytes(entry.size),
+            buttons: [
+              {
+                text: isBusy ? "Working..." : "Upload",
+                disabled: isBusy || !allowUpload,
+                asyncRowKey: entry.path,
+                onClick: () => actions.uploadLocalOnlyFile(entry.path),
+              },
+              {
+                text: "Dismiss",
+                disabled: isBusy,
+                onClick: () => actions.dismissLocalOnlyFiles([entry.path]),
+              },
+            ],
+          });
+        },
+      });
+    }
+
     if (staleCopies.length > 0) {
       const allOldPaths = staleCopies.map((e) => e.oldPath);
-      const staleSection = this.createSection(
-        contentEl,
-        `Old remote copies (${staleCopies.length})`,
-        [
+      this.renderOptionalSection(contentEl, {
+        sectionKey: "stale-copies",
+        title: `Old remote copies (${staleCopies.length})`,
+        items: staleCopies,
+        headerButtons: [
           {
             text: this.batchBusy ? "Working..." : "Delete all",
             cls: "mod-warning",
@@ -294,31 +382,30 @@ export class ConflictsView extends ItemView {
             onClick: () => actions.dismissStaleRemoteCopies(allOldPaths),
           },
         ],
-      );
-      const list = staleSection.createDiv({ cls: "aod-panel-list" });
-      for (const entry of staleCopies) {
-        const isBusy = this.batchBusy || this.busyPaths.has(entry.oldPath);
-        this.renderItemCard(list, {
-          name: baseName(entry.oldPath),
-          badge: "Moved",
-          path: entry.oldPath,
-          detail: `→ ${entry.newPath}`,
-          buttons: [
-            {
-              text: isBusy ? "Working..." : "Delete remote",
-              cls: "mod-warning",
-              disabled: isBusy || !allowUpload,
-              asyncRowKey: entry.oldPath,
-              onClick: () => actions.deleteStaleRemoteCopies([entry.oldPath]),
-            },
-            {
-              text: "Keep",
-              disabled: isBusy,
-              onClick: () => actions.dismissStaleRemoteCopies([entry.oldPath]),
-            },
-          ],
-        });
-      }
+        renderItem: (list, entry) => {
+          const isBusy = this.batchBusy || this.busyPaths.has(entry.oldPath);
+          this.renderItemCard(list, {
+            name: baseName(entry.oldPath),
+            badge: "Moved",
+            path: entry.oldPath,
+            detail: `→ ${entry.newPath}`,
+            buttons: [
+              {
+                text: isBusy ? "Working..." : "Delete remote",
+                cls: "mod-warning",
+                disabled: isBusy || !allowUpload,
+                asyncRowKey: entry.oldPath,
+                onClick: () => actions.deleteStaleRemoteCopies([entry.oldPath]),
+              },
+              {
+                text: "Keep",
+                disabled: isBusy,
+                onClick: () => actions.dismissStaleRemoteCopies([entry.oldPath]),
+              },
+            ],
+          });
+        },
+      });
     }
   }
 
@@ -340,15 +427,85 @@ export class ConflictsView extends ItemView {
     parent: HTMLElement,
     title: string,
     headerButtons: CardButtonSpec[],
+    options: { sectionKey?: PanelFocusSection; collapsible?: boolean } = {},
   ): HTMLElement {
     const section = parent.createDiv({ cls: "aod-panel-section" });
+    if (options.sectionKey) {
+      this.sectionEls.set(options.sectionKey, section);
+    }
     const header = section.createDiv({ cls: "aod-panel-section-header" });
-    header.createEl("h4", { text: title });
+    if (options.collapsible && options.sectionKey) {
+      const key = options.sectionKey;
+      const collapsed = this.collapsedSections.has(key);
+      const toggle = header.createEl("button", {
+        cls: "aod-section-toggle",
+        text: `${collapsed ? "▸" : "▾"} ${title}`,
+      });
+      toggle.setAttr("type", "button");
+      toggle.setAttr("aria-expanded", String(!collapsed));
+      toggle.addEventListener("click", () => {
+        if (this.collapsedSections.has(key)) {
+          this.collapsedSections.delete(key);
+        } else {
+          this.collapsedSections.add(key);
+        }
+        this.render();
+      });
+    } else {
+      header.createEl("h4", { text: title });
+    }
     if (headerButtons.length > 0) {
       const actions = header.createDiv({ cls: "aod-panel-inline-actions" });
       for (const btn of headerButtons) this.addButton(actions, btn);
     }
     return section;
+  }
+
+  private renderOptionalSection<T>(
+    parent: HTMLElement,
+    spec: {
+      sectionKey: PanelFocusSection;
+      title: string;
+      items: T[];
+      hintText?: string;
+      headerButtons: CardButtonSpec[];
+      renderItem: (list: HTMLElement, item: T) => void;
+    },
+  ): void {
+    const section = this.createSection(
+      parent,
+      spec.title,
+      spec.headerButtons,
+      { sectionKey: spec.sectionKey, collapsible: true },
+    );
+    if (this.collapsedSections.has(spec.sectionKey)) return;
+
+    if (spec.hintText) {
+      section.createDiv({
+        cls: "aod-panel-meta aod-panel-section-hint",
+        text: spec.hintText,
+      });
+    }
+
+    const showAll = this.expandedLimits.has(spec.sectionKey);
+    const visibleItems = showAll
+      ? spec.items
+      : spec.items.slice(0, DEFAULT_OPTIONAL_SECTION_LIMIT);
+    const list = section.createDiv({ cls: "aod-panel-list" });
+    for (const item of visibleItems) {
+      spec.renderItem(list, item);
+    }
+
+    if (spec.items.length > visibleItems.length) {
+      const moreRow = section.createDiv({ cls: "aod-panel-show-more" });
+      this.addButton(moreRow, {
+        text: `Show all (${spec.items.length})`,
+        onClick: () => {
+          this.expandedLimits.add(spec.sectionKey);
+          this.render();
+        },
+      });
+    }
   }
 
   private renderDownloadRow(
@@ -375,7 +532,7 @@ export class ConflictsView extends ItemView {
       name: string;
       openPath?: string;
       badge: string;
-      badgeError?: boolean;
+      badgeTone?: "warning" | "error" | "neutral";
       path: string;
       detail?: string;
       buttons: CardButtonSpec[];
@@ -401,10 +558,14 @@ export class ConflictsView extends ItemView {
       header.createSpan({ cls: "aod-transfer-name", text: spec.name });
     }
 
-    header.createSpan({
-      cls: spec.badgeError
+    const badgeCls =
+      spec.badgeTone === "error"
         ? "aod-conflict-badge aod-badge-error"
-        : "aod-conflict-badge",
+        : spec.badgeTone === "neutral"
+          ? "aod-conflict-badge aod-badge-neutral"
+          : "aod-conflict-badge";
+    header.createSpan({
+      cls: badgeCls,
       text: spec.badge,
     });
 

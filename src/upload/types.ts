@@ -48,6 +48,17 @@ export interface ConflictRecord {
   reason?: string;
 }
 
+export interface LocalOnlyFileRecord {
+  /** Vault-relative path of the non-empty local file confirmed absent from remote. */
+  path: string;
+  /** Rule ID owning this file at scan time. */
+  ruleId: string;
+  /** File size in bytes at detection time (for UI display). */
+  size: number;
+  /** Epoch ms when the scan detected it. */
+  detectedAt: number;
+}
+
 export interface StaleRemoteCopyRecord {
   /** Vault-relative path of the old remote object that still exists. */
   oldPath: string;

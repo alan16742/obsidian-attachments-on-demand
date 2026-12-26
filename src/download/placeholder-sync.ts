@@ -1,4 +1,4 @@
-import { requestUrl, type Vault } from "obsidian";
+import { requestUrl, type TFile, type Vault } from "obsidian";
 import { getProviderForRule, type RequestUrlFn } from "../providers";
 import type { RemoteEntry } from "../providers/types";
 import { iterRuleFiles, normalizeFolder } from "../core/rules";
@@ -47,6 +47,11 @@ export interface SyncRuleOptions {
    * dehydration will never truncate it).
    */
   onLocalOnlyFile?: (path: string) => void;
+  /**
+   * Optional callback invoked once after a complete, uncancelled remote scan with all
+   * non-empty unprotected local-only files for this rule (1:1 match with `summary.localOnlyFiles`).
+   */
+  onCompleteLocalOnlyFiles?: (files: TFile[]) => void;
   /**
    * Optional callback invoked once the remote listing completes cleanly with the
    * map of vault-relative paths -> remote entries (used for read-only conflict detection).
@@ -165,6 +170,7 @@ export async function syncPlaceholdersForRule(
     }
     options.onCompleteRemoteEntries?.(remoteByPath);
 
+    const localOnlyFiles: TFile[] = [];
     for (const { file } of iterRuleFiles(
       vault.getFiles(),
       rule,
@@ -188,9 +194,13 @@ export async function syncPlaceholdersForRule(
         }
       } else {
         options.onLocalOnlyFile?.(file.path);
+        localOnlyFiles.push(file);
         summary.localOnlyFiles++;
         log("Kept local-only non-empty file during sync:", file.path);
       }
+    }
+    if (!isCancelled()) {
+      options.onCompleteLocalOnlyFiles?.(localOnlyFiles);
     }
   } else if (!scanComplete) {
     log(

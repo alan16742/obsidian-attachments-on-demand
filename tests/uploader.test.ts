@@ -864,6 +864,7 @@ describe("Protection & persistent LRU integration", () => {
     });
     const pendingSet = new Set<string>();
     const localOnlyPaths: string[] = [];
+    let completedLocalOnlyPaths: string[] | null = null;
 
     const propfindXml = `<?xml version="1.0" encoding="utf-8"?>
       <D:multistatus xmlns:D="DAV:">
@@ -892,12 +893,18 @@ describe("Protection & persistent LRU integration", () => {
         },
         isProtected: (p) => pendingSet.has(p),
         onLocalOnlyFile: (p) => localOnlyPaths.push(p),
+        onCompleteLocalOnlyFiles: (files) => {
+          completedLocalOnlyPaths = files.map((f) => f.path);
+        },
       },
     );
 
     expect(summary.removedPlaceholders).toBe(1);
     expect(summary.localOnlyFiles).toBe(1);
     expect(localOnlyPaths).toEqual(["_ignore/assets/remote-deleted-cache.png"]);
+    expect(completedLocalOnlyPaths).toEqual([
+      "_ignore/assets/remote-deleted-cache.png",
+    ]);
     expect(env.storage.has("_ignore/assets/stale-placeholder.png")).toBe(false);
     expect(env.storage.get("_ignore/assets/remote-deleted-cache.png")?.byteLength).toBe(100);
     expect(env.storage.get("_ignore/assets/just-pasted.png")?.byteLength).toBe(500);
@@ -2443,6 +2450,213 @@ describe("Stale remote copy tracking on file move", () => {
     });
     expect(uploader.removePendingUpload("_ignore/a/manual.png")).toBe(true);
     expect(uploader.getPendingRecords()).toEqual([]);
+
+    uploader.destroy();
+  });
+
+  it("tracks local-only files across sync, edits, renames, rule disable, dismiss, and safe collision-checked upload", async () => {
+    const env = createMockEnv({
+      "_ignore/a/one.png": makeBytes(120, 1),
+      "_ignore/a/two.png": makeBytes(240, 2),
+      "_ignore/a/clash.png": makeBytes(300, 3),
+      "_ignore/a/queued.png": makeBytes(400, 4),
+    });
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+    queueStore.upsert({
+      path: "_ignore/a/queued.png",
+      ruleId: "dav-a",
+      createdAt: 1,
+      size: 400,
+      mtime: 1,
+      inFlight: false,
+      attempts: 0,
+      lastError: null,
+    });
+
+    let changeCount = 0;
+    const collisions: Array<[string, string]> = [];
+    const putUrls: string[] = [];
+
+    const uploader = new AttachmentUploader(
+      env.app,
+      { ...DEFAULT_SETTINGS, allowUpload: false, rules: [davRuleA] },
+      queueStore,
+      {
+        settleDelayMs: 0,
+        retryDelayBaseMs: 0,
+        now: () => 1_700_000_000_000,
+        onLocalOnlyFilesChange: () => {
+          changeCount++;
+        },
+        onCollisionRenamed: (oldP, newP) => collisions.push([oldP, newP]),
+        requestFn: async (req): Promise<RequestUrlResponse> => {
+          if (req.method === "PROPFIND") {
+            if (req.url.endsWith("/clash.png")) {
+              return {
+                status: 207,
+                headers: {},
+                text: `<D:multistatus xmlns:D="DAV:">
+                  <D:response><D:href>/a/clash.png</D:href><D:propstat><D:prop><D:getcontentlength>99</D:getcontentlength></D:prop></D:propstat></D:response>
+                </D:multistatus>`,
+                arrayBuffer: new ArrayBuffer(0),
+                json: null,
+              };
+            }
+            return {
+              status: 404,
+              headers: {},
+              text: "",
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          if (req.method === "PUT") {
+            putUrls.push(req.url);
+            return {
+              status: 201,
+              headers: { etag: '"v1"' },
+              text: "",
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          return {
+            status: 404,
+            headers: {},
+            text: "",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        },
+      },
+    );
+
+    // 1. Populate per rule; pending paths are skipped.
+    uploader.setLocalOnlyFilesForRule("dav-a", [
+      { path: "_ignore/a/one.png", size: 120 },
+      { path: "_ignore/a/two.png", size: 240 },
+      { path: "_ignore/a/clash.png", size: 300 },
+      { path: "_ignore/a/queued.png", size: 400 },
+    ]);
+    expect(uploader.getLocalOnlyFiles().map((r) => [r.path, r.size])).toEqual([
+      ["_ignore/a/clash.png", 300],
+      ["_ignore/a/one.png", 120],
+      ["_ignore/a/two.png", 240],
+    ]);
+    const afterInitialSet = changeCount;
+    // Idempotent repeat does not emit spurious change.
+    uploader.setLocalOnlyFilesForRule("dav-a", [
+      { path: "_ignore/a/one.png", size: 120 },
+      { path: "_ignore/a/two.png", size: 240 },
+      { path: "_ignore/a/clash.png", size: 300 },
+    ]);
+    expect(changeCount).toBe(afterInitialSet);
+
+    // 2. Local edit updates displayed size; rename while allowUpload=false updates path inside rule.
+    const oneFile = env.setFile("_ignore/a/one.png", makeBytes(180, 5));
+    uploader.onFileModified(oneFile);
+    expect(
+      uploader.getLocalOnlyFiles().find((r) => r.path === "_ignore/a/one.png")
+        ?.size,
+    ).toBe(180);
+
+    await env.vault.rename(oneFile, "_ignore/a/one-renamed.png");
+    uploader.onFileRenamed(oneFile, "_ignore/a/one.png");
+    expect(uploader.getLocalOnlyFiles().map((r) => r.path)).toEqual([
+      "_ignore/a/clash.png",
+      "_ignore/a/one-renamed.png",
+      "_ignore/a/two.png",
+    ]);
+
+    // 3. Dismiss removes from list without deleting local file; delete removes from list.
+    expect(uploader.dismissLocalOnlyFiles(["_ignore/a/two.png"])).toBe(1);
+    expect(env.storage.has("_ignore/a/two.png")).toBe(true);
+    uploader.onFileDeleted("_ignore/a/one-renamed.png");
+    expect(uploader.getLocalOnlyFiles().map((r) => r.path)).toEqual([
+      "_ignore/a/clash.png",
+    ]);
+
+    // 4. Disabling rule prunes its local-only records.
+    uploader.updateSettings({
+      ...DEFAULT_SETTINGS,
+      allowUpload: false,
+      rules: [{ ...davRuleA, enabled: false }],
+    });
+    expect(uploader.getLocalOnlyFiles()).toEqual([]);
+
+    // 5. Re-enable uploads and verify uploadLocalOnlyFile runs with skipRemoteCheck=false (collision-safe).
+    queueStore.clear();
+    uploader.updateSettings({
+      ...UPLOAD_ENABLED_SETTINGS,
+      rules: [davRuleA],
+    });
+    uploader.setLocalOnlyFilesForRule("dav-a", [
+      { path: "_ignore/a/clash.png", size: 300 },
+    ]);
+    const status = await uploader.uploadLocalOnlyFile("_ignore/a/clash.png");
+    expect(status).toBe("uploaded");
+    expect(uploader.getLocalOnlyFiles()).toEqual([]);
+    expect(collisions).toHaveLength(1);
+    expect(collisions[0][0]).toBe("_ignore/a/clash.png");
+    expect(putUrls).toHaveLength(1);
+    expect(putUrls[0]).toMatch(/\/a\/clash_\d{17}\.png$/);
+
+    uploader.destroy();
+  });
+
+  it("emits onPlaceholderRenamed only for unsuppressed 0-byte rule placeholders", async () => {
+    const env = createMockEnv({
+      "_ignore/a/ph.png": new Uint8Array(0),
+      "_ignore/a/real.png": makeBytes(64, 1),
+      "_ignore/a/note.md": new Uint8Array(0),
+      "outside/ph.png": new Uint8Array(0),
+    });
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+    const suppressor = new InternalWriteSuppressor();
+    const renamedPlaceholders: Array<[string, string]> = [];
+
+    const uploader = new AttachmentUploader(
+      env.app,
+      { ...DEFAULT_SETTINGS, allowUpload: false, rules: [davRuleA] },
+      queueStore,
+      {
+        suppressor,
+        onPlaceholderRenamed: (oldP, newP) =>
+          renamedPlaceholders.push([oldP, newP]),
+      },
+    );
+
+    const ph = env.tfiles.get("_ignore/a/ph.png")!;
+    await env.vault.rename(ph, "_ignore/a/sub/ph.png");
+    uploader.onFileRenamed(ph, "_ignore/a/ph.png");
+
+    // Non-empty file, disallowed extension, outside-rule file, and suppressed rename are ignored.
+    const real = env.tfiles.get("_ignore/a/real.png")!;
+    await env.vault.rename(real, "_ignore/a/real-moved.png");
+    uploader.onFileRenamed(real, "_ignore/a/real.png");
+
+    const md = env.tfiles.get("_ignore/a/note.md")!;
+    await env.vault.rename(md, "_ignore/a/note-moved.md");
+    uploader.onFileRenamed(md, "_ignore/a/note.md");
+
+    const outside = env.tfiles.get("outside/ph.png")!;
+    await env.vault.rename(outside, "outside/ph-moved.png");
+    uploader.onFileRenamed(outside, "outside/ph.png");
+
+    await suppressor.withSuppression("_ignore/a/sub/ph.png", async () => {
+      await suppressor.withSuppression("_ignore/a/suppressed.png", async () => {
+        await env.vault.rename(ph, "_ignore/a/suppressed.png");
+        uploader.onFileRenamed(ph, "_ignore/a/sub/ph.png");
+      });
+    });
+
+    expect(renamedPlaceholders).toEqual([
+      ["_ignore/a/ph.png", "_ignore/a/sub/ph.png"],
+    ]);
 
     uploader.destroy();
   });

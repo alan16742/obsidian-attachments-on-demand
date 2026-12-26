@@ -30,6 +30,7 @@ import { classifyExistingRemoteFile } from "./conflict";
 import { RemoteExistenceResolver } from "./remote-existence";
 import type {
   ConflictRecord,
+  LocalOnlyFileRecord,
   PendingUploadRecord,
   StaleRemoteCopyRecord,
   UploadStats,
@@ -73,8 +74,10 @@ export interface AttachmentUploaderOptions {
   onAdoptBaseline?: (path: string, meta: ManagedFileFingerprint) => void;
   onQueueChange?: (stats: UploadStats) => void;
   onConflictsChange?: (conflicts: ConflictRecord[]) => void;
+  onLocalOnlyFilesChange?: (entries: LocalOnlyFileRecord[]) => void;
   onStaleRemoteCopiesChange?: (entries: StaleRemoteCopyRecord[]) => void;
   onStaleRemoteCopyDetected?: (entry: StaleRemoteCopyRecord) => void;
+  onPlaceholderRenamed?: (oldPath: string, newPath: string) => void;
   onRemoteUpdatedFile?: (file: TFile) => Promise<boolean>;
   onFileRenamed?: (oldPath: string, newPath: string) => void;
   onCollisionRenamed?: (oldPath: string, newPath: string) => void;
@@ -99,11 +102,18 @@ export class AttachmentUploader {
   ) => void;
   private readonly onQueueChange?: (stats: UploadStats) => void;
   private readonly onConflictsChange?: (conflicts: ConflictRecord[]) => void;
+  private readonly onLocalOnlyFilesChange?: (
+    entries: LocalOnlyFileRecord[],
+  ) => void;
   private readonly onStaleRemoteCopiesChange?: (
     entries: StaleRemoteCopyRecord[],
   ) => void;
   private readonly onStaleRemoteCopyDetected?: (
     entry: StaleRemoteCopyRecord,
+  ) => void;
+  private readonly onPlaceholderRenamedCb?: (
+    oldPath: string,
+    newPath: string,
   ) => void;
   private readonly onRemoteUpdatedFile?: (file: TFile) => Promise<boolean>;
   private readonly onFileRenamedCb?: (oldPath: string, newPath: string) => void;
@@ -117,6 +127,7 @@ export class AttachmentUploader {
 
   private readonly activeUploads = new Map<string, Promise<UploadStatus>>();
   private readonly conflicts = new Map<string, ConflictRecord>();
+  private readonly localOnlyFiles = new Map<string, LocalOnlyFileRecord>();
   private readonly staleRemoteCopies = new Map<string, StaleRemoteCopyRecord>();
   private readonly settleTimers = new Map<
     string,
@@ -153,8 +164,10 @@ export class AttachmentUploader {
     this.onAdoptBaseline = options.onAdoptBaseline;
     this.onQueueChange = options.onQueueChange;
     this.onConflictsChange = options.onConflictsChange;
+    this.onLocalOnlyFilesChange = options.onLocalOnlyFilesChange;
     this.onStaleRemoteCopiesChange = options.onStaleRemoteCopiesChange;
     this.onStaleRemoteCopyDetected = options.onStaleRemoteCopyDetected;
+    this.onPlaceholderRenamedCb = options.onPlaceholderRenamed;
     this.onRemoteUpdatedFile = options.onRemoteUpdatedFile;
     this.onFileRenamedCb = options.onFileRenamed;
     this.onCollisionRenamedCb = options.onCollisionRenamed;
@@ -215,6 +228,20 @@ export class AttachmentUploader {
           this.scheduleSettle(rec.path, 0);
         }
       }
+    }
+
+    const enabledRuleIds = new Set(
+      settings.rules.filter((r) => r.enabled).map((r) => r.id),
+    );
+    let localOnlyPruned = false;
+    for (const [path, rec] of Array.from(this.localOnlyFiles.entries())) {
+      if (!enabledRuleIds.has(rec.ruleId)) {
+        this.localOnlyFiles.delete(path);
+        localOnlyPruned = true;
+      }
+    }
+    if (localOnlyPruned) {
+      this.emitLocalOnlyFilesChange();
     }
 
     this.emitQueueChange();
@@ -288,8 +315,82 @@ export class AttachmentUploader {
     this.onConflictsChange?.(this.getConflicts());
   }
 
+  private emitLocalOnlyFilesChange(): void {
+    this.onLocalOnlyFilesChange?.(this.getLocalOnlyFiles());
+  }
+
   private emitStaleRemoteCopiesChange(): void {
     this.onStaleRemoteCopiesChange?.(this.getStaleRemoteCopies());
+  }
+
+  getLocalOnlyFiles(): LocalOnlyFileRecord[] {
+    return Array.from(this.localOnlyFiles.values()).sort((a, b) =>
+      a.path.localeCompare(b.path),
+    );
+  }
+
+  setLocalOnlyFilesForRule(
+    ruleId: string,
+    files: ReadonlyArray<{ path: string; size: number }>,
+  ): void {
+    let changed = false;
+    const nextByPath = new Map<string, { path: string; size: number }>();
+    for (const f of files) {
+      if (f.size > 0 && !this.isPathPending(f.path)) {
+        nextByPath.set(f.path, f);
+      }
+    }
+    for (const [path, rec] of Array.from(this.localOnlyFiles.entries())) {
+      if (rec.ruleId === ruleId && !nextByPath.has(path)) {
+        this.localOnlyFiles.delete(path);
+        changed = true;
+      }
+    }
+    const now = this.now ? this.now() : Date.now();
+    for (const [path, f] of nextByPath) {
+      const prev = this.localOnlyFiles.get(path);
+      if (!prev || prev.ruleId !== ruleId || prev.size !== f.size) {
+        this.localOnlyFiles.set(path, {
+          path,
+          ruleId,
+          size: f.size,
+          detectedAt: prev?.detectedAt ?? now,
+        });
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.emitLocalOnlyFilesChange();
+    }
+  }
+
+  dismissLocalOnlyFiles(paths: Iterable<string>): number {
+    let removed = 0;
+    for (const path of paths) {
+      if (this.localOnlyFiles.delete(path)) removed++;
+    }
+    if (removed > 0) this.emitLocalOnlyFilesChange();
+    return removed;
+  }
+
+  async uploadLocalOnlyFile(path: string): Promise<UploadStatus> {
+    if (!this.settings.allowUpload) return "skipped";
+    const abstract = this.app.vault.getAbstractFileByPath(path);
+    if (!(abstract instanceof TFile) || abstract.stat.size <= 0) {
+      if (this.localOnlyFiles.delete(path)) {
+        this.emitLocalOnlyFilesChange();
+      }
+      return "skipped";
+    }
+    // Keep skipRemoteCheck=false so a newly arrived remote object since the last refresh
+    // goes through normal collision protection rather than blind overwrite.
+    const enqueued = this.enqueueFile(abstract, {
+      immediate: true,
+      skipRemoteCheck: false,
+    });
+    if (!enqueued) return "skipped";
+    const task = this.activeUploads.get(path);
+    return task ? await task : "skipped";
   }
 
   getStaleRemoteCopies(): StaleRemoteCopyRecord[] {
@@ -413,6 +514,20 @@ export class AttachmentUploader {
       }
     }
 
+    const localOnly = this.localOnlyFiles.get(file.path);
+    if (localOnly) {
+      if (file.stat.size <= 0) {
+        this.localOnlyFiles.delete(file.path);
+        this.emitLocalOnlyFilesChange();
+      } else if (localOnly.size !== file.stat.size) {
+        this.localOnlyFiles.set(file.path, {
+          ...localOnly,
+          size: file.stat.size,
+        });
+        this.emitLocalOnlyFilesChange();
+      }
+    }
+
     // If a previously blocked/pending file changed locally, refresh its snapshot and retry when uploads are enabled.
     const existing = this.queueStore.get(file.path);
     if (existing && file.stat.size > 0) {
@@ -445,6 +560,9 @@ export class AttachmentUploader {
     this.recentZeroByteCreates.delete(path);
     this.cancelSettleTimer(path);
     this.clearConflict(path);
+    if (this.localOnlyFiles.delete(path)) {
+      this.emitLocalOnlyFilesChange();
+    }
     if (this.queueStore.delete(path)) {
       this.logFn("Removed pending upload record for deleted file:", path);
       this.emitQueueChange();
@@ -470,6 +588,19 @@ export class AttachmentUploader {
     const newRule = this.matchRule(file.path);
     if (oldPath !== file.path) {
       this.updateStaleLinksOnRename(oldPath, file.path);
+      const prevLocalOnly = this.localOnlyFiles.get(oldPath);
+      if (prevLocalOnly) {
+        this.localOnlyFiles.delete(oldPath);
+        if (!this.settings.allowUpload && newRule && file.stat.size > 0) {
+          this.localOnlyFiles.set(file.path, {
+            ...prevLocalOnly,
+            path: file.path,
+            ruleId: newRule.id,
+            size: file.stat.size,
+          });
+        }
+        this.emitLocalOnlyFilesChange();
+      }
     }
 
     if (hadPending) {
@@ -488,6 +619,18 @@ export class AttachmentUploader {
         this.queueStore.delete(oldPath);
       }
       this.emitQueueChange();
+      return;
+    }
+
+    if (
+      oldPath !== file.path &&
+      file.stat.size === 0 &&
+      !this.suppressor.isSuppressed(oldPath) &&
+      !this.suppressor.isSuppressed(file.path) &&
+      isExtensionAllowed(oldPath, this.settings.extensions) &&
+      resolveRemoteTarget(oldPath, this.settings.rules)
+    ) {
+      this.onPlaceholderRenamedCb?.(oldPath, file.path);
       return;
     }
 
@@ -568,6 +711,9 @@ export class AttachmentUploader {
       });
     }
 
+    if (this.localOnlyFiles.delete(file.path)) {
+      this.emitLocalOnlyFilesChange();
+    }
     this.emitQueueChange();
 
     if (options.immediate || this.settleDelayMs === 0) {
@@ -917,6 +1063,7 @@ export class AttachmentUploader {
         },
       });
       skippedRemoteExisting += adopted;
+      this.setLocalOnlyFilesForRule(rule.id, []);
     }
 
     this.emitConflictsChange();

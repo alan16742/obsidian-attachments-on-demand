@@ -157,6 +157,28 @@
   margin: 0;
 }
 
+.aod-section-toggle {
+  all: unset;
+  cursor: pointer;
+  font-size: var(--font-ui-small);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.aod-section-toggle:hover {
+  color: var(--text-normal);
+}
+
+.aod-panel-section-hint {
+  margin-bottom: 8px;
+}
+
+.aod-panel-show-more {
+  margin-top: 8px;
+}
+
 .aod-panel-inline-actions {
   display: flex;
   gap: 6px;
@@ -212,6 +234,10 @@
 
 .aod-badge-error {
   color: var(--text-error);
+}
+
+.aod-badge-neutral {
+  color: var(--text-muted);
 }
 
 .aod-conflict-path,

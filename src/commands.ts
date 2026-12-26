@@ -41,6 +41,7 @@ import {
   type RemoteDeleteSelection,
 } from "./upload";
 import { confirmDialog } from "./ui/confirm-modal";
+import type { PanelFocusSection } from "./ui/conflicts-view";
 import type { InternalWriteSuppressor } from "./core/write-suppressor";
 
 export interface PluginActionsContext {
@@ -52,7 +53,9 @@ export interface PluginActionsContext {
   suppressor: InternalWriteSuppressor;
   isUnloading: () => boolean;
   onManualUpdateAll?: () => void;
-  onOpenConflictsPanel?: () => Promise<void> | void;
+  onOpenConflictsPanel?: (
+    focusSection?: PanelFocusSection,
+  ) => Promise<void> | void;
 }
 
 function plural(
@@ -120,6 +123,8 @@ export class PluginActions {
   private isSyncingPlaceholders = false;
   private staleNoticeTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly pendingStaleNoticePaths = new Set<string>();
+  private placeholderRenameTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly pendingPlaceholderRenamePaths = new Set<string>();
 
   constructor(ctx: PluginActionsContext) {
     this.ctx = ctx;
@@ -131,6 +136,11 @@ export class PluginActions {
       this.staleNoticeTimer = null;
     }
     this.pendingStaleNoticePaths.clear();
+    if (this.placeholderRenameTimer) {
+      clearTimeout(this.placeholderRenameTimer);
+      this.placeholderRenameTimer = null;
+    }
+    this.pendingPlaceholderRenamePaths.clear();
   }
 
   private isPathProtected(path: string): boolean {
@@ -201,7 +211,24 @@ export class PluginActions {
         paths.length === 1
           ? `Attachments On-Demand: moved "${baseName(paths[0])}". Old remote copy still exists — click to open AOD Sync.`
           : `Attachments On-Demand: ${paths.length} files moved. Old remote copies still exist — click to open AOD Sync.`;
-      showClickableNotice(msg, () => void this.openConflictsPanel());
+      showClickableNotice(msg, () => void this.openConflictsPanel("stale-copies"));
+    }, 500);
+  }
+
+  notifyPlaceholderRenamed(oldPath: string): void {
+    if (this.ctx.isUnloading()) return;
+    this.pendingPlaceholderRenamePaths.add(oldPath);
+    if (this.placeholderRenameTimer) clearTimeout(this.placeholderRenameTimer);
+    this.placeholderRenameTimer = setTimeout(() => {
+      this.placeholderRenameTimer = null;
+      const paths = Array.from(this.pendingPlaceholderRenamePaths);
+      this.pendingPlaceholderRenamePaths.clear();
+      if (this.ctx.isUnloading() || paths.length === 0) return;
+      const msg =
+        paths.length === 1
+          ? `Attachments On-Demand: moved 0-byte placeholder "${baseName(paths[0])}". Remote file was not moved — rename it on remote storage or download before moving.`
+          : `Attachments On-Demand: ${paths.length} 0-byte placeholders moved. Remote files were not moved — rename them on remote storage or download before moving.`;
+      new Notice(msg, 8000);
     }, 500);
   }
 
@@ -359,6 +386,12 @@ export class PluginActions {
         suppressor,
         secrets,
         onLocalOnlyFile: (path) => hydrator.unmarkManaged(path),
+        onCompleteLocalOnlyFiles: (files) => {
+          this.ctx.uploader.setLocalOnlyFilesForRule(
+            rule.id,
+            files.map((f) => ({ path: f.path, size: f.stat.size })),
+          );
+        },
         onCompleteRemoteEntries: (entriesByPath) => {
           detectedConflicts = this.ctx.uploader.reconcileConflictsForRule(
             rule,
@@ -373,16 +406,19 @@ export class PluginActions {
       summary.removedPlaceholders > 0 ||
       detectedConflicts > 0;
     const hasErrors = summary.errors.length > 0;
-    const canOpenForLocalOnly =
-      summary.localOnlyFiles > 0 && settings.allowUpload;
+    const canOpenPanel = detectedConflicts > 0 || summary.localOnlyFiles > 0;
+    const focusSection: PanelFocusSection =
+      detectedConflicts > 0 ? "conflicts" : "local-only";
 
     if (!quiet || hasChanges || (hasErrors && settings.showErrorNotices)) {
       const msg =
         formatSyncSummaryNotice(label, summary, detectedConflicts) +
-        (canOpenForLocalOnly ? " Click to open AOD Sync." : "");
+        (canOpenPanel ? " Click to open AOD Sync." : "");
       showClickableNotice(
         msg,
-        canOpenForLocalOnly ? () => void this.openConflictsPanel() : undefined,
+        canOpenPanel
+          ? () => void this.openConflictsPanel(focusSection)
+          : undefined,
       );
     }
     if (hasErrors) {
@@ -419,7 +455,7 @@ export class PluginActions {
         if (summary) results.push(summary);
       }
       if (!quiet && this.ctx.uploader.getConflicts().length > 0) {
-        await this.ctx.onOpenConflictsPanel?.();
+        await this.ctx.onOpenConflictsPanel?.("conflicts");
       }
       return results;
     } finally {
@@ -602,7 +638,9 @@ export class PluginActions {
     const totalFailed = retryRes.failed + scanRes.failed;
     const blockedCount = uploader.getStats().blocked;
 
-    if (scanRes.conflicts > 0) await this.ctx.onOpenConflictsPanel?.();
+    if (scanRes.conflicts > 0) {
+      await this.ctx.onOpenConflictsPanel?.("conflicts");
+    }
 
     const skipped = [
       scanRes.skippedPending > 0 &&
@@ -642,8 +680,42 @@ export class PluginActions {
     new Notice(`Attachments On-Demand: ${parts.join(", ")}.`);
   }
 
-  async openConflictsPanel(): Promise<void> {
-    await this.ctx.onOpenConflictsPanel?.();
+  async openConflictsPanel(focusSection?: PanelFocusSection): Promise<void> {
+    await this.ctx.onOpenConflictsPanel?.(focusSection);
+  }
+
+  dismissLocalOnlyFiles(paths: string[]): void {
+    this.ctx.uploader.dismissLocalOnlyFiles(paths);
+  }
+
+  async uploadLocalOnlyFile(path: string): Promise<void> {
+    if (!this.requireUploadsEnabled()) return;
+    this.notifyUploadOutcome(
+      path,
+      await this.ctx.uploader.uploadLocalOnlyFile(path),
+    );
+  }
+
+  async uploadLocalOnlyFiles(paths: string[]): Promise<void> {
+    if (!this.requireUploadsEnabled()) return;
+    if (paths.length === 0) return;
+
+    const outcomes = await Promise.all(
+      paths.map((path) =>
+        this.ctx.isUnloading()
+          ? Promise.resolve("cancelled" as const)
+          : this.ctx.uploader.uploadLocalOnlyFile(path),
+      ),
+    );
+    const uploaded = outcomes.filter((s) => s === "uploaded").length;
+    const failed = outcomes.filter((s) => s === "failed").length;
+    if (uploaded === 0 && failed === 0) {
+      new Notice("Attachments On-Demand: no local-only files to upload.");
+      return;
+    }
+    const parts = [`${uploaded} uploaded`];
+    if (failed > 0) parts.push(`${failed} failed`);
+    new Notice(`Attachments On-Demand: ${parts.join(", ")}.`);
   }
 
   async resolveConflictByDownload(path: string): Promise<void> {

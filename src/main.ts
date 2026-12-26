@@ -16,6 +16,7 @@ import type { AttachmentsOnDemandSettings } from "./core/types";
 import {
   CONFLICTS_VIEW_TYPE,
   ConflictsView,
+  type PanelFocusSection,
 } from "./ui/conflicts-view";
 import {
   AttachmentsOnDemandSettingTab,
@@ -110,9 +111,12 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
           this.refreshConflictsViews();
         },
         onConflictsChange: () => this.refreshConflictsViews(),
+        onLocalOnlyFilesChange: () => this.refreshConflictsViews(),
         onStaleRemoteCopiesChange: () => this.refreshConflictsViews(),
         onStaleRemoteCopyDetected: (entry) =>
           this.actions.notifyStaleRemoteCopy(entry.oldPath),
+        onPlaceholderRenamed: (oldPath) =>
+          this.actions.notifyPlaceholderRenamed(oldPath),
         onRemoteUpdatedFile: async (file) =>
           (await this.hydrator.overwriteLocalFromRemote(file)).ok,
         onFileRenamed: (oldPath, newPath) =>
@@ -138,7 +142,8 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       suppressor: this.suppressor,
       isUnloading: () => this.unloading,
       onManualUpdateAll: () => this.clearStartupUpdateTimer(),
-      onOpenConflictsPanel: () => this.openConflictsPanel(),
+      onOpenConflictsPanel: (focusSection) =>
+        this.openConflictsPanel(focusSection),
     });
 
     this.registerView(
@@ -235,12 +240,20 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     }
   }
 
-  async openConflictsPanel(): Promise<void> {
+  async openConflictsPanel(focusSection?: PanelFocusSection): Promise<void> {
     if (this.unloading) return;
     await this.app.workspace.ensureSideLeaf(CONFLICTS_VIEW_TYPE, "right", {
       reveal: true,
     });
-    this.refreshConflictsViews();
+    if (focusSection) {
+      for (const leaf of this.app.workspace.getLeavesOfType(CONFLICTS_VIEW_TYPE)) {
+        if (leaf.view instanceof ConflictsView) {
+          leaf.view.focusSection(focusSection);
+        }
+      }
+    } else {
+      this.refreshConflictsViews();
+    }
   }
 
   private handleUploadQueuePersistError(err: Error): void {

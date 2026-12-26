@@ -20,6 +20,7 @@ export {
 export type {
   ConflictKind,
   ConflictRecord,
+  LocalOnlyFileRecord,
   PendingUploadRecord,
   StaleRemoteCopyRecord,
   UploadStats,

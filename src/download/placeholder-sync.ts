@@ -1,14 +1,17 @@
 import { requestUrl, type TFile, type Vault } from "obsidian";
 import { getProviderForRule, type RequestUrlFn } from "../providers";
 import type { RemoteEntry } from "../providers/types";
-import { iterRuleFiles, normalizeFolder } from "../core/rules";
+import { errorMessage, iterRuleFiles, normalizeFolder } from "../core/rules";
 import {
   EMPTY_SECRET_RESOLVER,
   redactRuleSecrets,
   type SecretResolver,
 } from "../core/secrets";
 import type { FolderRule, SyncRuleSummary } from "../core/types";
-import type { InternalWriteSuppressor } from "../core/write-suppressor";
+import {
+  withOptionalSuppression,
+  type InternalWriteSuppressor,
+} from "../core/write-suppressor";
 
 async function ensureVaultFolderTree(
   vault: Vault,
@@ -119,9 +122,8 @@ export async function syncPlaceholdersForRule(
     remoteEntries = listResult.entries;
     remotePaths = listResult.entries.map((entry) => entry.relativePath);
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
     summary.errors.push(
-      `Remote list failed: ${redactRuleSecrets(rawMsg, rule, secrets)}`,
+      `Remote list failed: ${redactRuleSecrets(errorMessage(err), rule, secrets)}`,
     );
   }
 
@@ -149,17 +151,12 @@ export async function syncPlaceholdersForRule(
     }
 
     try {
-      const createPlaceholder = () => vault.createBinary(localPath, emptyBuf);
-      if (options.suppressor) {
-        await options.suppressor.withSuppression(localPath, createPlaceholder);
-      } else {
-        await createPlaceholder();
-      }
+      await withOptionalSuppression(options.suppressor, localPath, () =>
+        vault.createBinary(localPath, emptyBuf),
+      );
       summary.created++;
     } catch (err) {
-      summary.errors.push(
-        `Create ${localPath} failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      summary.errors.push(`Create ${localPath} failed: ${errorMessage(err)}`);
     }
   }
 
@@ -189,7 +186,7 @@ export async function syncPlaceholdersForRule(
           log("Deleted stale 0-byte placeholder:", file.path);
         } catch (err) {
           summary.errors.push(
-            `Remove ${file.path} failed: ${err instanceof Error ? err.message : String(err)}`,
+            `Remove ${file.path} failed: ${errorMessage(err)}`,
           );
         }
       } else {

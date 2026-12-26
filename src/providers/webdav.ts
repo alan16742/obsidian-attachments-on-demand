@@ -1,9 +1,11 @@
 import {
   areSafeRelativeSegments,
   encodePathSegments,
+  errorMessage,
   getParentRelativeDir,
   isExtensionAllowed,
   normalizeBaseUrl,
+  trimSlashes,
 } from "../core/rules";
 import { redactRuleSecrets, type SecretResolver } from "../core/secrets";
 import type { WebDavRule } from "../core/types";
@@ -84,8 +86,7 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
   try {
     parsedRoot = parseXmlRoot(xmlText, { namespaceFilter: isDavNamespace });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`Invalid WebDAV PROPFIND XML response: ${msg}`);
+    throw new Error(`Invalid WebDAV PROPFIND XML response: ${errorMessage(err)}`);
   }
 
   if (
@@ -223,7 +224,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
   buildCollectionUrl(rule: WebDavRule, relativeDir: string): string {
     const baseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
     if (!baseUrl) return "";
-    const trimmed = relativeDir.replace(/^\/+|\/+$/g, "");
+    const trimmed = trimSlashes(relativeDir);
     return trimmed ? `${baseUrl}/${encodePathSegments(trimmed)}/` : `${baseUrl}/`;
   }
 
@@ -269,7 +270,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
 
     const parsed = parsePropfindXml(res.text);
     if (parsed.length === 0) return { exists: false };
-    const normalizedTarget = relativePath.replace(/^\/+|\/+$/g, "");
+    const normalizedTarget = trimSlashes(relativePath);
     const matched =
       parsed.find(
         (entry) =>
@@ -296,7 +297,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
   ): Promise<Map<string, RemoteObjectStat>> {
     const remoteBaseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
     if (!remoteBaseUrl) throw new Error(WEBDAV_URL_ERROR);
-    const cleanDir = relativeDir.replace(/^\/+|\/+$/g, "");
+    const cleanDir = trimSlashes(relativeDir);
     const dirUrl = cleanDir
       ? `${remoteBaseUrl}/${encodePathSegments(cleanDir)}/`
       : `${remoteBaseUrl}/`;
@@ -566,7 +567,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
       };
     }
 
-    const cleanDir = ctx.folderRelativePath?.replace(/^\/+|\/+$/g, "") ?? "";
+    const cleanDir = ctx.folderRelativePath ? trimSlashes(ctx.folderRelativePath) : "";
     if (cleanDir) {
       const targetSet = new Set(uniquePaths);
       const verifiedDirs = this.getVerifiedDirSet(ctx.cacheScope);
@@ -676,9 +677,8 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
       try {
         parsed = parsePropfindXml(res.text);
       } catch (err) {
-        const rawMsg = err instanceof Error ? err.message : String(err);
         errors.push(
-          `PROPFIND ${relDir || "/"} parse error: ${redactRuleSecrets(rawMsg, rule, ctx.secrets)}`,
+          `PROPFIND ${relDir || "/"} parse error: ${redactRuleSecrets(errorMessage(err), rule, ctx.secrets)}`,
         );
         return;
       }
@@ -718,9 +718,8 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
               if (err instanceof TransferCancelledError || ctx.isCancelled()) {
                 return;
               }
-              const rawMsg = err instanceof Error ? err.message : String(err);
               errors.push(
-                `PROPFIND ${nextDir || "/"} error: ${redactRuleSecrets(rawMsg, rule, ctx.secrets)}`,
+                `PROPFIND ${nextDir || "/"} error: ${redactRuleSecrets(errorMessage(err), rule, ctx.secrets)}`,
               );
             })
             .finally(() => {

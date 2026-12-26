@@ -1,4 +1,4 @@
-import type { KeyValueTable } from "./indexed-db";
+import { BufferedKeyValueStore, type KeyValueTable } from "./indexed-db";
 
 const DEFAULT_DEBOUNCE_MS = 3_000;
 
@@ -7,13 +7,9 @@ const DEFAULT_DEBOUNCE_MS = 3_000;
  * Only written on confirmed hydration or upload; local-only files are never stored.
  */
 export interface LruManagedEntry {
-  /** Last access timestamp (ms), updated on hydration, upload, or file open/render. */
   accessedAt: number;
-  /** Local file byte size at the time remote existence was confirmed. */
   size: number;
-  /** Local file mtime (ms) at the time remote existence was confirmed. */
   mtime: number;
-  /** Resolved remote URL for which this local file version is known to exist remotely. */
   remoteUrl: string;
   /** Opaque remote version token (`etag:...`, `lm:<size>:<lastModified>`, or `size:<size>`). */
   remoteVersion: string;
@@ -31,11 +27,14 @@ export function isLruManagedMatch(
   stat: { size: number; mtime: number },
   remoteUrl: string,
 ): boolean {
-  if (!entry) return false;
-  if (stat.size <= 0 || entry.size !== stat.size) return false;
-  if (Math.round(entry.mtime) !== Math.round(stat.mtime)) return false;
-  if (!remoteUrl || entry.remoteUrl !== remoteUrl) return false;
-  return true;
+  return Boolean(
+    entry &&
+      stat.size > 0 &&
+      entry.size === stat.size &&
+      Math.round(entry.mtime) === Math.round(stat.mtime) &&
+      remoteUrl &&
+      entry.remoteUrl === remoteUrl,
+  );
 }
 
 function isValidEntry(raw: unknown): raw is LruManagedEntry {
@@ -64,86 +63,55 @@ export interface LruAccessStoreOptions {
 }
 
 /**
- * Persists per-file LRU access timestamps and managed-file fingerprints in an
- * IndexedDB object store via incremental per-key delta writes.
- * Hot-path `touch()` updates an in-memory Map synchronously (only for already-managed
- * paths) and flushes only changed/deleted keys in a single async transaction after a
- * short debounce.
- * Best-effort cache: persistence failures are logged and never block vault ops; losing
- * entries fails safe by excluding those files from automatic cache eviction.
+ * Persists per-file LRU access timestamps and managed-file fingerprints in IndexedDB
+ * via debounced incremental delta writes. Best-effort cache: losing entries fails safe
+ * by excluding those files from automatic cache eviction.
  */
 export class LruAccessStore {
-  private readonly table: KeyValueTable<LruManagedEntry>;
-  private readonly debounceMs: number;
-  private readonly log?: (msg: string, ...args: unknown[]) => void;
-  private readonly map = new Map<string, LruManagedEntry>();
-  private readonly dirtyPuts = new Map<string, LruManagedEntry>();
-  private readonly dirtyDeletes = new Set<string>();
-  private flushTimer: ReturnType<typeof setTimeout> | null = null;
-  private writeChain: Promise<void> = Promise.resolve();
+  private readonly store: BufferedKeyValueStore<LruManagedEntry>;
 
   constructor(
     table: KeyValueTable<LruManagedEntry>,
     options: LruAccessStoreOptions = {},
   ) {
-    this.table = table;
-    this.debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_DEBOUNCE_MS);
-    this.log = options.log;
+    this.store = new BufferedKeyValueStore(table, {
+      debounceMs: options.debounceMs ?? DEFAULT_DEBOUNCE_MS,
+      onError: (err) =>
+        options.log?.(
+          "Failed to persist LRU access state (best-effort cache):",
+          err.message,
+        ),
+    });
   }
 
   async load(): Promise<void> {
-    try {
-      const entries = await this.table.getAll();
-      let droppedInvalid = 0;
-      for (const [path, raw] of entries) {
-        if (typeof path !== "string" || !path) continue;
-        if (isValidEntry(raw)) {
-          this.map.set(path, {
-            accessedAt: raw.accessedAt,
-            size: raw.size,
-            mtime: raw.mtime,
-            remoteUrl: raw.remoteUrl,
-            remoteVersion: raw.remoteVersion,
-          });
-        } else {
-          this.dirtyDeletes.add(path);
-          droppedInvalid++;
-        }
+    let droppedInvalid = 0;
+    await this.store.loadEntries((path, raw) => {
+      if (typeof path !== "string" || !path) return;
+      if (isValidEntry(raw)) {
+        this.store.items.set(path, {
+          accessedAt: raw.accessedAt,
+          size: raw.size,
+          mtime: raw.mtime,
+          remoteUrl: raw.remoteUrl,
+          remoteVersion: raw.remoteVersion,
+        });
+      } else {
+        this.store.stageDelete(path);
+        droppedInvalid++;
       }
-      if (droppedInvalid > 0) {
-        this.scheduleFlush();
-      }
-    } catch (err) {
-      this.log?.(
-        "Failed to load LRU access state (best-effort cache):",
-        err instanceof Error ? err.message : String(err),
-      );
-    }
-  }
-
-  private scheduleFlush(): void {
-    if (this.debounceMs === 0) {
-      void this.flush();
-      return;
-    }
-    if (this.flushTimer !== null) return;
-    this.flushTimer = setTimeout(() => {
-      this.flushTimer = null;
-      void this.flush();
-    }, this.debounceMs);
+    }, "Failed to load LRU access state");
+    if (droppedInvalid > 0) this.store.scheduleFlush();
   }
 
   get(path: string): LruManagedEntry | undefined {
-    return this.map.get(path);
+    return this.store.items.get(path);
   }
 
   size(): number {
-    return this.map.size;
+    return this.store.items.size;
   }
 
-  /**
-   * Records or updates a managed cache entry after confirmed hydration or upload.
-   */
   markManaged(
     path: string,
     meta: ManagedFileFingerprint,
@@ -157,8 +125,8 @@ export class LruAccessStore {
       remoteUrl: meta.remoteUrl,
       remoteVersion: meta.remoteVersion || `size:${meta.size}`,
     };
-    const prev = this.map.get(path);
-    this.map.set(path, next);
+    const prev = this.store.items.get(path);
+    this.store.items.set(path, next);
     if (
       !prev ||
       prev.accessedAt !== next.accessedAt ||
@@ -167,91 +135,49 @@ export class LruAccessStore {
       prev.remoteUrl !== next.remoteUrl ||
       prev.remoteVersion !== next.remoteVersion
     ) {
-      this.dirtyDeletes.delete(path);
-      this.dirtyPuts.set(path, next);
-      this.scheduleFlush();
+      this.store.stagePut(path, next);
+      this.store.scheduleFlush();
     }
   }
 
-  /**
-   * Updates `accessedAt` ONLY if `path` is already tracked as managed.
-   * Never creates a new entry, so viewing a local-only file never makes it evictable.
-   */
+  /** Updates `accessedAt` ONLY if `path` is already tracked as managed. */
   touch(path: string, now = Date.now()): boolean {
-    const prev = this.map.get(path);
+    const prev = this.store.items.get(path);
     if (!prev) return false;
     if (prev.accessedAt === now) return true;
     const next: LruManagedEntry = { ...prev, accessedAt: now };
-    this.map.set(path, next);
-    this.dirtyDeletes.delete(path);
-    this.dirtyPuts.set(path, next);
-    this.scheduleFlush();
+    this.store.items.set(path, next);
+    this.store.stagePut(path, next);
+    this.store.scheduleFlush();
     return true;
   }
 
   delete(path: string): boolean {
-    if (this.map.delete(path)) {
-      this.dirtyPuts.delete(path);
-      this.dirtyDeletes.add(path);
-      this.scheduleFlush();
-      return true;
-    }
-    return false;
+    if (!this.store.items.delete(path)) return false;
+    this.store.stageDelete(path);
+    this.store.scheduleFlush();
+    return true;
   }
 
-  /**
-   * Removes entries for which `shouldKeep(path, entry)` returns false.
-   */
   prune(shouldKeep: (path: string, entry: LruManagedEntry) => boolean): number {
     let removed = 0;
-    for (const [path, entry] of Array.from(this.map.entries())) {
+    for (const [path, entry] of Array.from(this.store.items.entries())) {
       if (!shouldKeep(path, entry)) {
-        this.map.delete(path);
-        this.dirtyPuts.delete(path);
-        this.dirtyDeletes.add(path);
+        this.store.items.delete(path);
+        this.store.stageDelete(path);
         removed++;
       }
     }
-    if (removed > 0) {
-      this.scheduleFlush();
-    }
+    if (removed > 0) this.store.scheduleFlush();
     return removed;
   }
 
   asReadonlyMap(): ReadonlyMap<string, LruManagedEntry> {
-    return this.map;
+    return this.store.items;
   }
 
-  flush(): Promise<void> {
-    if (this.flushTimer !== null) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = null;
-    }
-
-    const run = this.writeChain.then(async () => {
-      if (this.dirtyPuts.size === 0 && this.dirtyDeletes.size === 0) {
-        return;
-      }
-      const puts = Array.from(this.dirtyPuts.entries());
-      const deletes = Array.from(this.dirtyDeletes);
-      this.dirtyPuts.clear();
-      this.dirtyDeletes.clear();
-
-      try {
-        await this.table.applyBatch({
-          puts: puts.length > 0 ? puts : undefined,
-          deletes: deletes.length > 0 ? deletes : undefined,
-        });
-      } catch (err) {
-        this.log?.(
-          "Failed to persist LRU access state (best-effort cache):",
-          err instanceof Error ? err.message : String(err),
-        );
-      }
-    });
-
-    this.writeChain = run;
-    return run;
+  async flush(): Promise<void> {
+    await this.store.flush();
   }
 
   destroy(): Promise<void> {

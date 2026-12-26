@@ -13,6 +13,8 @@ import {
   type PlaceholderHydrator,
 } from "./download";
 import {
+  baseName,
+  errorMessage,
   findMatchingRuleForFolder,
   formatBytes,
   isExtensionAllowed,
@@ -66,8 +68,46 @@ function plural(
   return count === 1 ? singular : pluralForm;
 }
 
-function baseName(path: string): string {
-  return path.split("/").pop() ?? path;
+function formatOutcomeNotice(
+  okCount: number,
+  verb: string,
+  failedCount: number,
+): string {
+  const parts = [`${okCount} ${verb}`];
+  if (failedCount > 0) parts.push(`${failedCount} failed`);
+  return `Attachments On-Demand: ${parts.join(", ")}.`;
+}
+
+interface DebouncedPathBatch {
+  add: (path: string) => void;
+  clear: () => void;
+}
+
+function createDebouncedPathBatch(
+  isDisabled: () => boolean,
+  onFlush: (paths: string[]) => void,
+  delayMs = 500,
+): DebouncedPathBatch {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const paths = new Set<string>();
+  return {
+    add(path: string) {
+      if (isDisabled()) return;
+      paths.add(path);
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        const batch = Array.from(paths);
+        paths.clear();
+        if (!isDisabled() && batch.length > 0) onFlush(batch);
+      }, delayMs);
+    },
+    clear() {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      paths.clear();
+    },
+  };
 }
 
 function showClickableNotice(
@@ -121,26 +161,36 @@ function formatSyncSummaryNotice(
 export class PluginActions {
   private readonly ctx: PluginActionsContext;
   private isSyncingPlaceholders = false;
-  private staleNoticeTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly pendingStaleNoticePaths = new Set<string>();
-  private placeholderRenameTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly pendingPlaceholderRenamePaths = new Set<string>();
+  private readonly staleCopyNotifier: DebouncedPathBatch;
+  private readonly placeholderRenameNotifier: DebouncedPathBatch;
 
   constructor(ctx: PluginActionsContext) {
     this.ctx = ctx;
+    this.staleCopyNotifier = createDebouncedPathBatch(
+      () => this.ctx.isUnloading() || !this.ctx.getSettings().allowUpload,
+      (paths) =>
+        showClickableNotice(
+          paths.length === 1
+            ? `Attachments On-Demand: moved "${baseName(paths[0])}". Old remote copy still exists — click to open AOD Sync.`
+            : `Attachments On-Demand: ${paths.length} files moved. Old remote copies still exist — click to open AOD Sync.`,
+          () => void this.openConflictsPanel("stale-copies"),
+        ),
+    );
+    this.placeholderRenameNotifier = createDebouncedPathBatch(
+      () => this.ctx.isUnloading(),
+      (paths) =>
+        new Notice(
+          paths.length === 1
+            ? `Attachments On-Demand: moved 0-byte placeholder "${baseName(paths[0])}". Remote file was not moved — rename it on remote storage or download before moving.`
+            : `Attachments On-Demand: ${paths.length} 0-byte placeholders moved. Remote files were not moved — rename them on remote storage or download before moving.`,
+          8000,
+        ),
+    );
   }
 
   destroy(): void {
-    if (this.staleNoticeTimer) {
-      clearTimeout(this.staleNoticeTimer);
-      this.staleNoticeTimer = null;
-    }
-    this.pendingStaleNoticePaths.clear();
-    if (this.placeholderRenameTimer) {
-      clearTimeout(this.placeholderRenameTimer);
-      this.placeholderRenameTimer = null;
-    }
-    this.pendingPlaceholderRenamePaths.clear();
+    this.staleCopyNotifier.clear();
+    this.placeholderRenameNotifier.clear();
   }
 
   private isPathProtected(path: string): boolean {
@@ -193,43 +243,11 @@ export class PluginActions {
   }
 
   notifyStaleRemoteCopy(oldPath: string): void {
-    if (this.ctx.isUnloading() || !this.ctx.getSettings().allowUpload) return;
-    this.pendingStaleNoticePaths.add(oldPath);
-    if (this.staleNoticeTimer) clearTimeout(this.staleNoticeTimer);
-    this.staleNoticeTimer = setTimeout(() => {
-      this.staleNoticeTimer = null;
-      const paths = Array.from(this.pendingStaleNoticePaths);
-      this.pendingStaleNoticePaths.clear();
-      if (
-        this.ctx.isUnloading() ||
-        !this.ctx.getSettings().allowUpload ||
-        paths.length === 0
-      ) {
-        return;
-      }
-      const msg =
-        paths.length === 1
-          ? `Attachments On-Demand: moved "${baseName(paths[0])}". Old remote copy still exists — click to open AOD Sync.`
-          : `Attachments On-Demand: ${paths.length} files moved. Old remote copies still exist — click to open AOD Sync.`;
-      showClickableNotice(msg, () => void this.openConflictsPanel("stale-copies"));
-    }, 500);
+    this.staleCopyNotifier.add(oldPath);
   }
 
   notifyPlaceholderRenamed(oldPath: string): void {
-    if (this.ctx.isUnloading()) return;
-    this.pendingPlaceholderRenamePaths.add(oldPath);
-    if (this.placeholderRenameTimer) clearTimeout(this.placeholderRenameTimer);
-    this.placeholderRenameTimer = setTimeout(() => {
-      this.placeholderRenameTimer = null;
-      const paths = Array.from(this.pendingPlaceholderRenamePaths);
-      this.pendingPlaceholderRenamePaths.clear();
-      if (this.ctx.isUnloading() || paths.length === 0) return;
-      const msg =
-        paths.length === 1
-          ? `Attachments On-Demand: moved 0-byte placeholder "${baseName(paths[0])}". Remote file was not moved — rename it on remote storage or download before moving.`
-          : `Attachments On-Demand: ${paths.length} 0-byte placeholders moved. Remote files were not moved — rename them on remote storage or download before moving.`;
-      new Notice(msg, 8000);
-    }, 500);
+    this.placeholderRenameNotifier.add(oldPath);
   }
 
   populateContextMenu(menu: Menu, items: TAbstractFile[]): void {
@@ -550,8 +568,10 @@ export class PluginActions {
             : `Connected (${result.size} top-level ${plural(result.size, "object")} visible).`,
       };
     } catch (err) {
-      const raw = err instanceof Error ? err.message : String(err);
-      return { ok: false, message: redactRuleSecrets(raw, rule, secrets) };
+      return {
+        ok: false,
+        message: redactRuleSecrets(errorMessage(err), rule, secrets),
+      };
     }
   }
 
@@ -602,7 +622,7 @@ export class PluginActions {
       new Notice(`Attachments On-Demand: copied remote URL for "${file.name}".`);
     } catch (err) {
       new Notice(
-        `Attachments On-Demand: failed to copy URL (${err instanceof Error ? err.message : String(err)}).`,
+        `Attachments On-Demand: failed to copy URL (${errorMessage(err)}).`,
       );
     }
   }
@@ -713,9 +733,7 @@ export class PluginActions {
       new Notice("Attachments On-Demand: no local-only files to upload.");
       return;
     }
-    const parts = [`${uploaded} uploaded`];
-    if (failed > 0) parts.push(`${failed} failed`);
-    new Notice(`Attachments On-Demand: ${parts.join(", ")}.`);
+    new Notice(formatOutcomeNotice(uploaded, "uploaded", failed));
   }
 
   async resolveConflictByDownload(path: string): Promise<void> {
@@ -764,9 +782,7 @@ export class PluginActions {
     );
     const ok = results.filter((r) => r === "ok").length;
     const failed = results.filter((r) => r === "failed").length;
-    const parts = [`${ok} ${verb}`];
-    if (failed > 0) parts.push(`${failed} failed`);
-    new Notice(`Attachments On-Demand: ${parts.join(", ")}.`);
+    new Notice(formatOutcomeNotice(ok, verb, failed));
   }
 
   async resolveAllConflictsByDownload(): Promise<void> {

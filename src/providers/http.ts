@@ -3,7 +3,7 @@ import {
   type RequestUrlParam,
   type RequestUrlResponse,
 } from "obsidian";
-import { buildRemoteVersion } from "../core/rules";
+import { buildRemoteVersion, errorMessage } from "../core/rules";
 import { ConcurrencyLimiter } from "../core/concurrency-limiter";
 import {
   EMPTY_SECRET_RESOLVER,
@@ -201,11 +201,7 @@ export async function requestWithRetry(
       if (err instanceof TransferCancelledError || isCancelled()) {
         throw createCancelError();
       }
-      const safeErr = formatProviderError(
-        err instanceof Error ? err.message : String(err),
-        rule,
-        secrets,
-      );
+      const safeErr = formatProviderError(errorMessage(err), rule, secrets);
       if (attempt === MAX_ATTEMPTS) throw safeErr;
       log(
         `${label}: network error (attempt ${attempt}/${MAX_ATTEMPTS}), retrying...`,
@@ -328,10 +324,9 @@ export async function deleteObjectsIndividually<TRule extends FolderRule>(
         if (err instanceof TransferCancelledError || ctx.isCancelled?.()) {
           return;
         }
-        const rawMsg = err instanceof Error ? err.message : String(err);
         failed.push({
           relativePath,
-          error: redactRuleSecrets(rawMsg, rule, secrets),
+          error: redactRuleSecrets(errorMessage(err), rule, secrets),
         });
       } finally {
         limiter.release();

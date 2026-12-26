@@ -10,10 +10,10 @@ import {
   getProviderForRule,
   parseContentRange,
   requestWithRetry,
+  toPutObjectResult,
   type RequestUrlFn,
 } from "../providers";
 import {
-  buildRemoteVersion,
   normalizeFolder,
   RULE_TMP_DIR_NAME,
 } from "../core/rules";
@@ -23,7 +23,10 @@ import type {
   ExtendedDataAdapter,
   FolderRule,
 } from "../core/types";
-import type { InternalWriteSuppressor } from "../core/write-suppressor";
+import {
+  withOptionalSuppression,
+  type InternalWriteSuppressor,
+} from "../core/write-suppressor";
 import { validateDownloadPayload } from "./payload";
 
 export interface DownloadProgress {
@@ -228,41 +231,42 @@ export async function downloadAndHydrateFile(
   );
 
   const runSuppressed = <T>(fn: () => Promise<T>): Promise<T> =>
-    ctx.suppressor ? ctx.suppressor.withSuppression(file.path, fn) : fn();
+    withOptionalSuppression(ctx.suppressor, file.path, fn);
 
-  const buildRangeRequest = async (rangeHeader: string): Promise<RequestUrlParam> => {
-    const prepared = await provider.prepareRequest(
-      rule,
-      {
-        url,
-        method: "GET",
-        headers: {
-          "Accept-Encoding": "identity",
-          Range: rangeHeader,
-        },
+  const fetchRangeChunk = (rangeHeader: string, label: string) =>
+    requestWithRetry({
+      doRequest,
+      buildParam: async (): Promise<RequestUrlParam> => {
+        const prepared = await provider.prepareRequest(
+          rule,
+          {
+            url,
+            method: "GET",
+            headers: { "Accept-Encoding": "identity", Range: rangeHeader },
+          },
+          secrets,
+        );
+        return {
+          url: prepared.url,
+          method: "GET",
+          headers: prepared.headers,
+          throw: false,
+        };
       },
+      rule,
       secrets,
-    );
-    return {
-      url: prepared.url,
-      method: "GET",
-      headers: prepared.headers,
-      throw: false,
-    };
-  };
+      isCancelled,
+      log,
+      label,
+      createCancelError: () => new HydrationCancelledError(),
+    });
 
   log("Starting Range probe:", file.path, "->", url);
 
-  const firstRes = await requestWithRetry({
-    doRequest,
-    buildParam: () => buildRangeRequest(`bytes=0-${chunkSize - 1}`),
-    rule,
-    secrets,
-    isCancelled,
-    log,
-    label: `${file.name} chunk 0`,
-    createCancelError: () => new HydrationCancelledError(),
-  });
+  const firstRes = await fetchRangeChunk(
+    `bytes=0-${chunkSize - 1}`,
+    `${file.name} chunk 0`,
+  );
 
   if (isCancelled()) {
     throw new HydrationCancelledError();
@@ -286,17 +290,11 @@ export async function downloadAndHydrateFile(
       );
     }
     await runSuppressed(() => vault.modifyBinary(file, buf));
-    const etag = getHeaderIgnoreCase(firstRes.headers, "etag")?.trim() || undefined;
-    const lastModified =
-      getHeaderIgnoreCase(firstRes.headers, "last-modified")?.trim() || undefined;
     return {
       bytesWritten: buf.byteLength,
       streamed: false,
-      remoteVersion: buildRemoteVersion({
-        etag,
-        size: buf.byteLength,
-        lastModified,
-      }),
+      remoteVersion: toPutObjectResult(firstRes.headers, buf.byteLength)
+        .remoteVersion,
     };
   }
 
@@ -333,11 +331,6 @@ export async function downloadAndHydrateFile(
     );
   }
 
-  const firstEtag =
-    getHeaderIgnoreCase(firstRes.headers, "etag")?.trim() || undefined;
-  const firstLastModified =
-    getHeaderIgnoreCase(firstRes.headers, "last-modified")?.trim() || undefined;
-
   // Fast path: entire file arrived in the very first Range request.
   if (rangeInfo.end + 1 === rangeInfo.total) {
     await runSuppressed(() => vault.modifyBinary(file, firstBuf));
@@ -345,11 +338,8 @@ export async function downloadAndHydrateFile(
     return {
       bytesWritten: firstBuf.byteLength,
       streamed: false,
-      remoteVersion: buildRemoteVersion({
-        etag: firstEtag,
-        size: firstBuf.byteLength,
-        lastModified: firstLastModified,
-      }),
+      remoteVersion: toPutObjectResult(firstRes.headers, firstBuf.byteLength)
+        .remoteVersion,
     };
   }
 
@@ -423,16 +413,10 @@ export async function downloadAndHydrateFile(
         const job = ranges[jobIdx];
 
         try {
-          const res = await requestWithRetry({
-            doRequest,
-            buildParam: () => buildRangeRequest(`bytes=${job.start}-${job.end}`),
-            rule,
-            secrets,
-            isCancelled,
-            log,
-            label: `${file.name} chunk ${job.index}`,
-            createCancelError: () => new HydrationCancelledError(),
-          });
+          const res = await fetchRangeChunk(
+            `bytes=${job.start}-${job.end}`,
+            `${file.name} chunk ${job.index}`,
+          );
           if (isCancelled()) {
             firstError = new HydrationCancelledError();
             break;
@@ -503,11 +487,8 @@ export async function downloadAndHydrateFile(
     return {
       bytesWritten: totalSize,
       streamed: true,
-      remoteVersion: buildRemoteVersion({
-        etag: firstEtag,
-        size: totalSize,
-        lastModified: firstLastModified,
-      }),
+      remoteVersion: toPutObjectResult(firstRes.headers, totalSize)
+        .remoteVersion,
     };
   } finally {
     if (!committed) {

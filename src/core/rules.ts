@@ -16,12 +16,20 @@ export function isInsideTempDir(path: string): boolean {
   );
 }
 
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export function baseName(path: string): string {
+  return path.split("/").pop() ?? path;
+}
+
+export function trimSlashes(value: string): string {
+  return value.replace(/^\/+|\/+$/g, "");
+}
+
 export function normalizeFolder(folder: string): string {
-  return folder
-    .trim()
-    .replace(/\\/g, "/")
-    .replace(/^\/+/, "")
-    .replace(/\/+$/, "");
+  return trimSlashes(folder.trim().replace(/\\/g, "/"));
 }
 
 export function areSafeRelativeSegments(segments: string[]): boolean {
@@ -49,7 +57,7 @@ export function isSafeRelativePath(path: unknown): path is string {
 }
 
 export function getParentRelativeDir(relativePath: string): string {
-  const clean = relativePath.replace(/^\/+|\/+$/g, "");
+  const clean = trimSlashes(relativePath);
   const slash = clean.lastIndexOf("/");
   return slash > 0 ? clean.slice(0, slash) : "";
 }
@@ -127,7 +135,7 @@ export function encodeS3PathSegments(path: string): string {
 }
 
 export function normalizeS3Bucket(bucket: string): string {
-  return bucket.trim().replace(/^\/+/, "").replace(/\/+$/, "");
+  return trimSlashes(bucket.trim());
 }
 
 export function normalizeS3Prefix(prefix: string): string {

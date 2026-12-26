@@ -1,6 +1,6 @@
 import { ItemView, TFile, type WorkspaceLeaf } from "obsidian";
 import type { PluginActions } from "../commands";
-import { formatBytes } from "../core/rules";
+import { baseName, formatBytes } from "../core/rules";
 import type { ActiveDownloadInfo, PlaceholderHydrator } from "../download";
 import type { AttachmentUploader, ConflictKind } from "../upload";
 
@@ -42,10 +42,6 @@ const CONFLICT_LABELS: Record<ConflictKind, string> = {
   unknown_remote: "Remote exists (no baseline)",
   weak_remote_version: "Weak remote version",
 };
-
-function baseName(path: string): string {
-  return path.split("/").pop() ?? path;
-}
 
 function formatDownloadProgress(info: ActiveDownloadInfo): {
   label: string;

@@ -17,6 +17,37 @@ export type RemoteSyncClassification =
   | { kind: "fast_forward_upload"; remoteVersion: string }
   | { kind: "conflict"; conflict: ConflictRecord };
 
+export function classifyBaselineUpload(
+  path: string,
+  ruleId: string,
+  baselineRemoteVersion: string,
+  remoteVersion: string | undefined,
+  detectedAt: number,
+):
+  | { kind: "fast_forward_upload"; remoteVersion: string }
+  | { kind: "conflict"; conflict: ConflictRecord } {
+  const strongBoth =
+    isStrongRemoteVersion(baselineRemoteVersion) &&
+    isStrongRemoteVersion(remoteVersion);
+  if (strongBoth && baselineRemoteVersion === remoteVersion) {
+    return { kind: "fast_forward_upload", remoteVersion: remoteVersion! };
+  }
+  return {
+    kind: "conflict",
+    conflict: {
+      path,
+      ruleId,
+      kind: strongBoth ? "both_modified" : "weak_remote_version",
+      detectedAt,
+      remoteVersion,
+      baselineRemoteVersion,
+      reason: strongBoth
+        ? "Both local and remote versions changed since the last sync."
+        : "Remote server did not provide an ETag or Last-Modified version token.",
+    },
+  };
+}
+
 /**
  * Classifies a non-empty local file that also exists on remote against its local baseline.
  * - No baseline + matching byte size => adopt baseline (avoids unnecessary re-download on initial sync).
@@ -75,26 +106,13 @@ export function classifyExistingRemoteFile(params: {
     return { kind: "synced" };
   }
 
-  const strongBoth =
-    isStrongRemoteVersion(baseline!.remoteVersion) &&
-    isStrongRemoteVersion(remoteVersion);
-  if (strongBoth && remoteMatches) {
-    return { kind: "fast_forward_upload", remoteVersion: remoteVersion! };
-  }
-  return {
-    kind: "conflict",
-    conflict: {
-      path,
-      ruleId,
-      kind: strongBoth ? "both_modified" : "weak_remote_version",
-      detectedAt,
-      remoteVersion,
-      baselineRemoteVersion: baseline!.remoteVersion,
-      reason: strongBoth
-        ? "Both local and remote versions changed since the last sync."
-        : "Remote server did not provide an ETag or Last-Modified version token.",
-    },
-  };
+  return classifyBaselineUpload(
+    path,
+    ruleId,
+    baseline!.remoteVersion,
+    remoteVersion,
+    detectedAt,
+  );
 }
 
 let lastCollisionTimestampMs = 0;

@@ -8,6 +8,7 @@ export {
   getHeaderIgnoreCase,
   parseContentRange,
   requestWithRetry,
+  toPutObjectResult,
   TransferCancelledError,
 } from "./http";
 export type {

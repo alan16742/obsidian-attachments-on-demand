@@ -1,6 +1,7 @@
 import { TFile, TFolder, type App, type TAbstractFile, type Vault } from "obsidian";
 import {
   buildRemoteUrlForRule,
+  errorMessage,
   findMatchingRuleForFolder,
   isExtensionAllowed,
   isInsideTempDir,
@@ -312,10 +313,7 @@ export async function executeRemoteDelete(
       }
       deleted++;
     } catch (err) {
-      localFailed.push({
-        path: live.path,
-        error: err instanceof Error ? err.message : String(err),
-      });
+      localFailed.push({ path: live.path, error: errorMessage(err) });
     }
   }
 
@@ -383,7 +381,7 @@ export async function executeDeleteStaleRemoteCopies(
         log(
           "Failed to remove 0-byte placeholder after deleting stale remote copy:",
           entry.oldPath,
-          err instanceof Error ? err.message : String(err),
+          errorMessage(err),
         );
       }
     }

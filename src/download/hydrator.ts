@@ -9,6 +9,7 @@ import {
 } from "./downloader";
 import {
   buildRemoteUrlForRule,
+  errorMessage,
   findLongestMatchingRule,
   getLowerExtension,
   isExtensionAllowed,
@@ -321,10 +322,7 @@ export class PlaceholderHydrator {
     void this.enforceCacheLimit(protectedPath, {
       respectGracePeriod: true,
     }).catch((err) => {
-      this.log(
-        "Async cache eviction failed:",
-        err instanceof Error ? err.message : String(err),
-      );
+      this.log("Async cache eviction failed:", errorMessage(err));
     });
   }
 
@@ -520,6 +518,46 @@ export class PlaceholderHydrator {
     return latestFile;
   }
 
+  private async downloadTracked(
+    file: TFile,
+    target: ResolvedRemoteTarget,
+  ): Promise<{
+    latestFile: TFile;
+    bytesWritten: number;
+    streamed: boolean;
+    remoteVersion?: string;
+  }> {
+    this.startActiveDownload(file);
+    try {
+      const result = await downloadAndHydrateFile(
+        file,
+        target.remoteUrl,
+        target.rule,
+        {
+          vault: this.app.vault,
+          settings: this.settings,
+          isCancelled: () => this.destroyed,
+          log: (m, ...a) => this.log(m, ...a),
+          onProgress: (p) => this.updateActiveDownload(file.path, p),
+          requestFn: this.requestFn,
+          secrets: this.secrets,
+          activeTempPaths: this.activeTempPaths,
+          suppressor: this.suppressor,
+        },
+      );
+      this.finishActiveDownload(file.path);
+      const latestFile = await this.commitDownload(
+        file,
+        target,
+        result.bytesWritten,
+        result.remoteVersion,
+      );
+      return { latestFile, ...result };
+    } finally {
+      this.finishActiveDownload(file.path);
+    }
+  }
+
   /**
    * Re-downloads a file from remote, overwriting the local copy and refreshing its
    * baseline record (used for silent remote updates and conflict resolution).
@@ -538,66 +576,35 @@ export class PlaceholderHydrator {
       return { ok: false, error: "No enabled rule matches this file" };
     }
 
-    let resolveOutcome!: (res: {
+    const run = async (): Promise<{
       ok: boolean;
       error?: string;
       remoteVersion?: string;
-    }) => void;
-    const task = (async () => {
+    }> => {
       await this.limiter.acquire();
       try {
-        if (this.destroyed) {
-          resolveOutcome({ ok: false, error: "Plugin is unloading" });
-          return;
-        }
+        if (this.destroyed) return { ok: false, error: "Plugin is unloading" };
         const latestAbs = this.app.vault.getAbstractFileByPath(file.path);
         const currentFile = latestAbs instanceof TFile ? latestAbs : file;
-        this.startActiveDownload(currentFile);
-
-        const result = await downloadAndHydrateFile(
-          currentFile,
-          target.remoteUrl,
-          target.rule,
-          {
-            vault: this.app.vault,
-            settings: this.settings,
-            isCancelled: () => this.destroyed,
-            log: (m, ...a) => this.log(m, ...a),
-            onProgress: (p) => this.updateActiveDownload(currentFile.path, p),
-            requestFn: this.requestFn,
-            secrets: this.secrets,
-            activeTempPaths: this.activeTempPaths,
-            suppressor: this.suppressor,
-          },
-        );
-
-        await this.commitDownload(
+        const { remoteVersion } = await this.downloadTracked(
           currentFile,
           target,
-          result.bytesWritten,
-          result.remoteVersion,
         );
-        resolveOutcome({ ok: true, remoteVersion: result.remoteVersion });
+        return { ok: true, remoteVersion };
       } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        resolveOutcome({ ok: false, error: reason });
+        return { ok: false, error: errorMessage(err) };
       } finally {
-        this.finishActiveDownload(file.path);
         this.limiter.release();
       }
-    })();
+    };
 
-    const outcomePromise = new Promise<{
-      ok: boolean;
-      error?: string;
-      remoteVersion?: string;
-    }>((resolve) => {
-      resolveOutcome = resolve;
-    });
-
+    const outcomePromise = run();
     this.pending.set(
       file.path,
-      task.finally(() => {
+      outcomePromise.then(
+        () => undefined,
+        () => undefined,
+      ).finally(() => {
         this.pending.delete(file.path);
       }),
     );
@@ -626,32 +633,8 @@ export class PlaceholderHydrator {
           return;
         }
 
-        this.startActiveDownload(currentFile);
-        const result = await downloadAndHydrateFile(
-          currentFile,
-          target.remoteUrl,
-          target.rule,
-          {
-            vault: this.app.vault,
-            settings: this.settings,
-            isCancelled: () => this.destroyed,
-            log: (m, ...a) => this.log(m, ...a),
-            onProgress: (p) => this.updateActiveDownload(currentFile.path, p),
-            requestFn: this.requestFn,
-            secrets: this.secrets,
-            activeTempPaths: this.activeTempPaths,
-            suppressor: this.suppressor,
-          },
-        );
-
-        this.finishActiveDownload(currentFile.path);
-
-        const latestFile = await this.commitDownload(
-          currentFile,
-          target,
-          result.bytesWritten,
-          result.remoteVersion,
-        );
+        const { latestFile, bytesWritten, streamed } =
+          await this.downloadTracked(currentFile, target);
 
         const newUrl = original(latestFile);
         this.sentinels.markResolved(latestFile.path, sentinel, newUrl);
@@ -662,18 +645,16 @@ export class PlaceholderHydrator {
         }
 
         this.log(
-          `Hydrated ${latestFile.path} (${result.bytesWritten} bytes, streamed=${result.streamed})`,
+          `Hydrated ${latestFile.path} (${bytesWritten} bytes, streamed=${streamed})`,
         );
       } finally {
-        this.finishActiveDownload(file.path);
         this.limiter.release();
       }
     } catch (err) {
-      this.finishActiveDownload(file.path);
       if (err instanceof HydrationCancelledError || this.destroyed) {
         return;
       }
-      const reason = err instanceof Error ? err.message : String(err);
+      const reason = errorMessage(err);
       this.failed.set(file.path, Date.now());
       const errUrl = this.sentinels.markFailed(file.path, sentinel);
       this.applyDomReplacement(sentinel, errUrl);

@@ -2,10 +2,12 @@ import { AwsV4Signer } from "aws4fetch";
 import {
   buildS3BucketBaseUrl,
   buildS3ObjectUrl,
+  errorMessage,
   getParentRelativeDir,
   isExtensionAllowed,
   isSafeRelativePath,
   normalizeS3Prefix,
+  trimSlashes,
 } from "../core/rules";
 import {
   redactRuleSecrets,
@@ -256,7 +258,7 @@ export function extractRelativePathFromS3Key(
 }
 
 function buildS3FullKey(rule: S3Rule, relativePath: string): string {
-  const cleanRel = relativePath.replace(/^\/+|\/+$/g, "");
+  const cleanRel = trimSlashes(relativePath);
   const prefix = normalizeS3Prefix(rule.prefix);
   return prefix ? `${prefix}/${cleanRel}` : cleanRel;
 }
@@ -459,6 +461,60 @@ export class S3Provider implements RemoteProvider<S3Rule> {
       : { exists: false };
   }
 
+  private async paginateListObjects(
+    rule: S3Rule,
+    ctx: ObjectTransferContext & { maxKeysPerPage?: number; maxPages?: number },
+    baseOptions: Omit<BuildS3ListUrlOptions, "continuationToken" | "maxKeys">,
+    pageLabel: (pageNum: number, maxPages: number) => string,
+    errorPrefix: (pageNum: number) => string,
+    onObject: (obj: ListObjectsV2Page["objects"][number]) => void,
+  ): Promise<{ scannedPages: number; complete: boolean; error?: string }> {
+    const maxPages = Math.max(1, ctx.maxPages ?? DEFAULT_MAX_PAGES);
+    const seenTokens = new Set<string>();
+    let continuationToken: string | undefined;
+    let scannedPages = 0;
+
+    while (!ctx.isCancelled?.()) {
+      if (scannedPages >= maxPages) {
+        return {
+          scannedPages,
+          complete: false,
+          error: `S3 ListObjectsV2 exceeded max page limit (${maxPages})`,
+        };
+      }
+      const pageNum = scannedPages + 1;
+      const page = await this.fetchListPage(
+        rule,
+        { ...baseOptions, continuationToken, maxKeys: ctx.maxKeysPerPage },
+        ctx,
+        pageLabel(pageNum, maxPages),
+        errorPrefix(pageNum),
+      );
+      scannedPages++;
+      for (const obj of page.objects) onObject(obj);
+
+      if (!page.isTruncated) return { scannedPages, complete: true };
+      if (!page.nextContinuationToken) {
+        return {
+          scannedPages,
+          complete: false,
+          error: `S3 ListObjectsV2 page ${scannedPages} was truncated without NextContinuationToken`,
+        };
+      }
+      if (seenTokens.has(page.nextContinuationToken)) {
+        return {
+          scannedPages,
+          complete: false,
+          error: "S3 ListObjectsV2 pagination token loop detected",
+        };
+      }
+      seenTokens.add(page.nextContinuationToken);
+      continuationToken = page.nextContinuationToken;
+    }
+
+    return { scannedPages, complete: false };
+  }
+
   /**
    * Shallowly lists direct objects inside `relativeDir` via `ListObjectsV2(prefix=<dir/>, delimiter=/)`.
    * Returns null if pagination exceeds `ctx.maxPages` (or pagination metadata is invalid) so the caller
@@ -469,59 +525,36 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     relativeDir: string,
     ctx: DirectoryListContext = {},
   ): Promise<Map<string, RemoteObjectStat> | null> {
-    const cleanDir = relativeDir.replace(/^\/+|\/+$/g, "");
+    const cleanDir = trimSlashes(relativeDir);
     const dirPrefix = [normalizeS3Prefix(rule.prefix), cleanDir]
       .filter(Boolean)
       .join("/");
     const rawPrefix = dirPrefix ? `${dirPrefix}/` : "";
-    const maxPages = Math.max(1, ctx.maxPages ?? DEFAULT_MAX_PAGES);
-
     const entries = new Map<string, RemoteObjectStat>();
-    const seenTokens = new Set<string>();
-    let continuationToken: string | undefined;
-    let scannedPages = 0;
 
-    while (!ctx.isCancelled?.()) {
-      const page = await this.fetchListPage(
-        rule,
-        {
-          rawPrefix,
-          delimiter: "/",
-          continuationToken,
-          maxKeys: ctx.maxKeysPerPage,
-        },
-        ctx,
-        `S3 LIST-DIR ${cleanDir || "/"} page ${scannedPages + 1}/${maxPages}`,
-        "S3 directory list",
-      );
-      scannedPages++;
-
-      for (const obj of page.objects) {
+    const res = await this.paginateListObjects(
+      rule,
+      ctx,
+      { rawPrefix, delimiter: "/" },
+      (n, max) => `S3 LIST-DIR ${cleanDir || "/"} page ${n}/${max}`,
+      () => "S3 directory list",
+      (obj) => {
         const rel = extractRelativePathFromS3Key(obj.key, rule.prefix);
-        if (!rel || getParentRelativeDir(rel) !== cleanDir) continue;
+        if (!rel || getParentRelativeDir(rel) !== cleanDir) return;
         entries.set(rel, {
           exists: true,
           contentLength: obj.size,
           etag: obj.etag,
           lastModified: obj.lastModified,
         });
-      }
-
-      if (!page.isTruncated) return entries;
-      if (scannedPages >= maxPages) {
-        ctx.log?.(
-          `S3 batch dir "${cleanDir || "/"}" exceeded maxPages budget (${maxPages}); falling back to per-file probe`,
-        );
-        return null;
-      }
-      if (!page.nextContinuationToken || seenTokens.has(page.nextContinuationToken)) {
-        return null;
-      }
-      seenTokens.add(page.nextContinuationToken);
-      continuationToken = page.nextContinuationToken;
+      },
+    );
+    if (!res.complete && res.error?.includes("max page limit")) {
+      ctx.log?.(
+        `S3 batch dir "${cleanDir || "/"}" exceeded maxPages budget (${Math.max(1, ctx.maxPages ?? DEFAULT_MAX_PAGES)}); falling back to per-file probe`,
+      );
     }
-
-    return null;
+    return res.complete ? entries : null;
   }
 
   async putObject(
@@ -681,7 +714,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
           break;
         }
         const msg = formatProviderError(
-          err instanceof Error ? err.message : String(err),
+          errorMessage(err),
           rule,
           ctx.secrets,
         ).message;
@@ -697,62 +730,34 @@ export class S3Provider implements RemoteProvider<S3Rule> {
   async list(rule: S3Rule, ctx: ListContext): Promise<RemoteListResult> {
     const errors: string[] = [];
     const entriesByPath = new Map<string, RemoteEntry>();
-    const seenTokens = new Set<string>();
-    let continuationToken: string | undefined;
     let scannedPages = 0;
     let complete = false;
 
-    while (!ctx.isCancelled()) {
-      if (scannedPages >= DEFAULT_MAX_PAGES) {
-        errors.push(`S3 ListObjectsV2 exceeded max page limit (${DEFAULT_MAX_PAGES})`);
-        break;
+    try {
+      const res = await this.paginateListObjects(
+        rule,
+        ctx,
+        {},
+        (n) => `S3 ListObjectsV2 page ${n}`,
+        (n) => `S3 ListObjectsV2 page ${n}`,
+        (obj) => {
+          const rel = extractRelativePathFromS3Key(obj.key, rule.prefix);
+          if (!rel || !isExtensionAllowed(rel, ctx.extensions)) return;
+          entriesByPath.set(rel, {
+            relativePath: rel,
+            size: obj.size,
+            etag: obj.etag,
+            lastModified: obj.lastModified,
+          });
+        },
+      );
+      scannedPages = res.scannedPages;
+      complete = res.complete;
+      if (res.error) errors.push(res.error);
+    } catch (err) {
+      if (!(err instanceof TransferCancelledError) && !ctx.isCancelled()) {
+        errors.push(redactRuleSecrets(errorMessage(err), rule, ctx.secrets));
       }
-
-      const pageLabel = `S3 ListObjectsV2 page ${scannedPages + 1}`;
-      let page: ListObjectsV2Page;
-      try {
-        page = await this.fetchListPage(
-          rule,
-          { continuationToken, maxKeys: ctx.maxKeysPerPage },
-          ctx,
-          pageLabel,
-          pageLabel,
-        );
-      } catch (err) {
-        if (err instanceof TransferCancelledError || ctx.isCancelled()) break;
-        const msg = err instanceof Error ? err.message : String(err);
-        errors.push(redactRuleSecrets(msg, rule, ctx.secrets));
-        break;
-      }
-
-      scannedPages++;
-      for (const obj of page.objects) {
-        const rel = extractRelativePathFromS3Key(obj.key, rule.prefix);
-        if (!rel || !isExtensionAllowed(rel, ctx.extensions)) continue;
-        entriesByPath.set(rel, {
-          relativePath: rel,
-          size: obj.size,
-          etag: obj.etag,
-          lastModified: obj.lastModified,
-        });
-      }
-
-      if (!page.isTruncated) {
-        complete = true;
-        break;
-      }
-      if (!page.nextContinuationToken) {
-        errors.push(
-          `S3 ListObjectsV2 page ${scannedPages} was truncated without NextContinuationToken`,
-        );
-        break;
-      }
-      if (seenTokens.has(page.nextContinuationToken)) {
-        errors.push("S3 ListObjectsV2 pagination token loop detected");
-        break;
-      }
-      seenTokens.add(page.nextContinuationToken);
-      continuationToken = page.nextContinuationToken;
     }
 
     const entries = Array.from(entriesByPath.values()).sort((a, b) =>

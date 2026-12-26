@@ -67,3 +67,11 @@ export class InternalWriteSuppressor {
     this.cooldownUntil.clear();
   }
 }
+
+export function withOptionalSuppression<T>(
+  suppressor: InternalWriteSuppressor | undefined,
+  path: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  return suppressor ? suppressor.withSuppression(path, fn) : fn();
+}

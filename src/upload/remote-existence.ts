@@ -5,7 +5,7 @@ import {
   type RemoteObjectStat,
   type RemoteProvider,
 } from "../providers";
-import { getParentRelativeDir, normalizeFolder } from "../core/rules";
+import { errorMessage, getParentRelativeDir, normalizeFolder } from "../core/rules";
 import { redactRuleSecrets, type SecretResolver } from "../core/secrets";
 import type { FolderRule } from "../core/types";
 import type { PendingUploadRecord } from "./types";
@@ -153,9 +153,8 @@ export class RemoteExistenceResolver {
           if (err instanceof TransferCancelledError || this.deps.isDestroyed()) {
             throw err;
           }
-          const rawMsg = err instanceof Error ? err.message : String(err);
           this.deps.log(
-            `Batch directory list for "${parentDir || "/"}" failed (${redactRuleSecrets(rawMsg, rule, this.deps.secrets)}); falling back to per-file stat`,
+            `Batch directory list for "${parentDir || "/"}" failed (${redactRuleSecrets(errorMessage(err), rule, this.deps.secrets)}); falling back to per-file stat`,
           );
           return null;
         });

@@ -1,12 +1,16 @@
 import type { TFile, Vault } from "obsidian";
 import {
+  errorMessage,
   isExtensionAllowed,
   iterRuleFiles,
   resolveRemoteTarget,
 } from "../core/rules";
 import { isLruManagedMatch, type LruManagedEntry } from "../storage";
 import type { DehydrateSummary, FolderRule } from "../core/types";
-import type { InternalWriteSuppressor } from "../core/write-suppressor";
+import {
+  withOptionalSuppression,
+  type InternalWriteSuppressor,
+} from "../core/write-suppressor";
 
 export interface DehydrateRuleOptions {
   /** All configured rules, used to avoid dehydrating files owned by a more specific nested rule. */
@@ -92,18 +96,15 @@ async function dehydrateOne(
 ): Promise<number> {
   const prevSize = file.stat.size;
   try {
-    const truncate = () => vault.modifyBinary(file, new ArrayBuffer(0));
-    if (options.suppressor) {
-      await options.suppressor.withSuppression(file.path, truncate);
-    } else {
-      await truncate();
-    }
+    await withOptionalSuppression(options.suppressor, file.path, () =>
+      vault.modifyBinary(file, new ArrayBuffer(0)),
+    );
     options.onDehydrated?.(file.path);
     return prevSize;
   } catch (err) {
     options.log?.(
       `Failed to dehydrate ${file.path}${errorSuffix}:`,
-      err instanceof Error ? err.message : String(err),
+      errorMessage(err),
     );
     return 0;
   }

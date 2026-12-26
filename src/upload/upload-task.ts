@@ -6,8 +6,9 @@ import {
   type RequestUrlFn,
 } from "../providers";
 import {
+  baseName,
   buildRemoteVersion,
-  isStrongRemoteVersion,
+  errorMessage,
   resolveRemoteTarget,
 } from "../core/rules";
 import { redactRuleSecrets, type SecretResolver } from "../core/secrets";
@@ -15,6 +16,7 @@ import type { LruManagedEntry, UploadQueueStore } from "../storage";
 import type { AttachmentsOnDemandSettings } from "../core/types";
 import type { InternalWriteSuppressor } from "../core/write-suppressor";
 import {
+  classifyBaselineUpload,
   isCrashRecoveryMatch,
   resolveLocalCollisionRename,
 } from "./conflict";
@@ -309,33 +311,23 @@ export async function executeUploadTask(
         );
 
         if (hasMatchingBaseline) {
-          const strongBaseline = isStrongRemoteVersion(baseline!.remoteVersion);
-          const strongRemote = isStrongRemoteVersion(remoteVersion);
-          if (
-            strongBaseline &&
-            strongRemote &&
-            baseline!.remoteVersion === remoteVersion
-          ) {
+          const decision = classifyBaselineUpload(
+            currentPath,
+            rule.id,
+            baseline!.remoteVersion,
+            remoteVersion,
+            ctx.now ? ctx.now() : Date.now(),
+          );
+          if (decision.kind === "fast_forward_upload") {
             ctx.log(
               "Fast-forward overwrite: remote version matches baseline:",
               currentPath,
             );
           } else {
-            const isWeak = !strongBaseline || !strongRemote;
             ctx.queueStore.delete(currentPath);
-            ctx.onConflict?.({
-              path: currentPath,
-              ruleId: rule.id,
-              kind: isWeak ? "weak_remote_version" : "both_modified",
-              detectedAt: ctx.now ? ctx.now() : Date.now(),
-              remoteVersion,
-              baselineRemoteVersion: baseline!.remoteVersion,
-              reason: isWeak
-                ? "Remote server did not provide an ETag or Last-Modified version token."
-                : "Both local and remote versions changed since the last sync.",
-            });
+            ctx.onConflict?.(decision.conflict);
             ctx.log(
-              `Upload paused due to ${isWeak ? "weak remote version" : "conflict"}:`,
+              `Upload paused due to ${decision.conflict.kind === "weak_remote_version" ? "weak remote version" : "conflict"}:`,
               currentPath,
             );
             return "conflict";
@@ -436,7 +428,7 @@ export async function executeUploadTask(
     }
 
     const matched = resolveRemoteTarget(currentPath, ctx.getSettings().rules);
-    const rawReason = err instanceof Error ? err.message : String(err);
+    const rawReason = errorMessage(err);
     const safeReason = matched
       ? redactRuleSecrets(rawReason, matched.rule, ctx.secrets)
       : rawReason;
@@ -454,10 +446,7 @@ export async function executeUploadTask(
       currentPath,
       safeReason,
     );
-    ctx.onErrorNotice(
-      currentPath.split("/").pop() ?? currentPath,
-      safeReason,
-    );
+    ctx.onErrorNotice(baseName(currentPath), safeReason);
     return "failed";
   }
 }

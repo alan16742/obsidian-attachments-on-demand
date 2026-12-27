@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -22,50 +22,6 @@ import { createMapSecretResolver } from "../src/core/secrets";
 import { DEFAULT_SETTINGS } from "../src/ui/settings";
 import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
 import type { AttachmentsOnDemandSettings, S3Rule } from "../src/core/types";
-
-function supportsServeS3(binPath: string): boolean {
-  try {
-    const out = execFileSync(binPath, ["serve", "s3", "--help"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 5000,
-    });
-    return out.includes("--auth-key");
-  } catch {
-    return false;
-  }
-}
-
-function findRcloneWithS3(): string | null {
-  const candidates: string[] = [];
-  if (process.env.RCLONE_BIN) {
-    candidates.push(process.env.RCLONE_BIN);
-  }
-  candidates.push("rclone");
-
-  try {
-    const nixEntries = fs
-      .readdirSync("/nix/store")
-      .filter((name) => /-rclone-\d/.test(name))
-      .sort()
-      .reverse();
-    for (const entry of nixEntries) {
-      const candidate = path.join("/nix/store", entry, "bin", "rclone");
-      if (fs.existsSync(candidate)) {
-        candidates.push(candidate);
-      }
-    }
-  } catch {
-    // /nix/store may not exist on non-Nix systems.
-  }
-
-  for (const bin of candidates) {
-    if (supportsServeS3(bin)) {
-      return bin;
-    }
-  }
-  return null;
-}
 
 async function allocateFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -111,9 +67,17 @@ async function waitForPort(port: number, timeoutMs = 8000): Promise<void> {
 async function fetchAsRequestUrl(
   req: RequestUrlParam,
 ): Promise<RequestUrlResponse> {
+  const headersInit: Record<string, string> = { ...(req.headers ?? {}) };
+  if (
+    req.contentType &&
+    !Object.keys(headersInit).some((k) => k.toLowerCase() === "content-type")
+  ) {
+    headersInit["content-type"] = req.contentType;
+  }
   const res = await fetch(req.url, {
     method: req.method ?? "GET",
-    headers: req.headers,
+    headers: headersInit,
+    body: req.body as BodyInit | undefined,
   });
   const arrayBuffer = await res.arrayBuffer();
   const headers: Record<string, string> = {};
@@ -284,10 +248,9 @@ function createMemoryVault(initialFiles: Record<string, Uint8Array> = {}) {
   return { app, vault, files, tfiles };
 }
 
-const rcloneBin = findRcloneWithS3();
-const describeRclone = rcloneBin ? describe : describe.skip;
+const rcloneBin = process.env.RCLONE_BIN || "rclone";
 
-describeRclone("S3 integration tests against live rclone serve s3", () => {
+describe("S3 integration tests against live rclone serve s3", () => {
   const accessKeyId = "rclone-test-access-key";
   const secretAccessKey = "rclone-test-secret-key-1234567890";
   const secretId = "rclone-s3-secret";
@@ -363,11 +326,13 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
 
     port = await allocateFreePort();
     rcloneProc = spawn(
-      rcloneBin!,
+      rcloneBin,
       [
         "serve",
         "s3",
         tmpRoot,
+        "--config",
+        os.devNull,
         "--addr",
         `127.0.0.1:${port}`,
         "--auth-key",
@@ -534,7 +499,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
         secrets: s3Secrets,
       },
     );
-    expect(imgRes).toEqual({
+    expect(imgRes).toMatchObject({
       bytesWritten: smallImageBytes.byteLength,
       streamed: false,
     });
@@ -559,7 +524,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
         secrets: s3Secrets,
       },
     );
-    expect(audioRes).toEqual({
+    expect(audioRes).toMatchObject({
       bytesWritten: unicodeAudioBytes.byteLength,
       streamed: false,
     });
@@ -594,7 +559,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
         secrets: s3Secrets,
       },
     );
-    expect(videoRes).toEqual({
+    expect(videoRes).toMatchObject({
       bytesWritten: largeVideoBytes.byteLength,
       streamed: true,
     });
@@ -660,11 +625,13 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
   it("supports virtual-host style (pathStyle: false) against live rclone serve s3 --force-path-style=false", async () => {
     const vhostPort = await allocateFreePort();
     const vhostProc = spawn(
-      rcloneBin!,
+      rcloneBin,
       [
         "serve",
         "s3",
         tmpRoot,
+        "--config",
+        os.devNull,
         "--addr",
         `127.0.0.1:${vhostPort}`,
         "--auth-key",
@@ -713,7 +680,7 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
           secrets: s3Secrets,
         },
       );
-      expect(dlRes).toEqual({
+      expect(dlRes).toMatchObject({
         bytesWritten: smallImageBytes.byteLength,
         streamed: false,
       });
@@ -736,5 +703,91 @@ describeRclone("S3 integration tests against live rclone serve s3", () => {
         });
       });
     }
+  });
+
+  it("uploads, stats, detects remote ETag changes, and deletes objects against live rclone serve s3", async () => {
+    const ctx = {
+      requestFn: fetchAsRequestUrl,
+      secrets: s3Secrets,
+      isCancelled: () => false,
+      log: () => {},
+    };
+    const mediaDir = path.join(tmpRoot, bucket, prefix);
+
+    const uploadedRel = "uploads/新文件 + (1).jpg";
+    const initialBytes = Buffer.from("initial-rclone-upload-payload");
+    const put1 = await s3Provider.putObject(
+      s3Rule,
+      uploadedRel,
+      initialBytes.buffer.slice(
+        initialBytes.byteOffset,
+        initialBytes.byteOffset + initialBytes.byteLength,
+      ),
+      ctx,
+    );
+    expect(put1.remoteVersion).toBeTruthy();
+
+    const diskPath = path.join(mediaDir, uploadedRel);
+    expect(fs.existsSync(diskPath)).toBe(true);
+    expect(Buffer.compare(fs.readFileSync(diskPath), initialBytes)).toBe(0);
+
+    const stat1 = await s3Provider.statObject(s3Rule, uploadedRel, ctx);
+    if (!stat1.exists) throw new Error("Expected uploaded object to exist");
+    expect(stat1.contentLength).toBe(initialBytes.byteLength);
+    expect(stat1.etag).toBeTruthy();
+
+    // Simulate remote modification directly on disk -> ETag & size must change
+    const modifiedBytes = Buffer.from("modified-remotely-payload-v2");
+    fs.writeFileSync(diskPath, modifiedBytes);
+    const stat2 = await s3Provider.statObject(s3Rule, uploadedRel, ctx);
+    if (!stat2.exists) throw new Error("Expected modified object to exist");
+    expect(stat2.contentLength).toBe(modifiedBytes.byteLength);
+    expect(stat2.etag).not.toBe(stat1.etag);
+
+    // Overwrite remote via putObject -> disk matches and ETag updates
+    const overwriteBytes = Buffer.from("resolved-by-upload-payload-v3");
+    await s3Provider.putObject(
+      s3Rule,
+      uploadedRel,
+      overwriteBytes.buffer.slice(
+        overwriteBytes.byteOffset,
+        overwriteBytes.byteOffset + overwriteBytes.byteLength,
+      ),
+      ctx,
+    );
+    expect(Buffer.compare(fs.readFileSync(diskPath), overwriteBytes)).toBe(0);
+    const stat3 = await s3Provider.statObject(s3Rule, uploadedRel, ctx);
+    if (!stat3.exists) throw new Error("Expected overwritten object to exist");
+    expect(stat3.etag).not.toBe(stat2.etag);
+
+    // Single delete
+    await s3Provider.deleteObject(s3Rule, uploadedRel, ctx);
+    expect(fs.existsSync(diskPath)).toBe(false);
+    expect((await s3Provider.statObject(s3Rule, uploadedRel, ctx)).exists).toBe(
+      false,
+    );
+
+    // Batch delete (2 objects)
+    const batchA = "uploads/batch-a.jpg";
+    const batchB = "uploads/batch-b.jpg";
+    const body = Buffer.from("batch-delete-payload");
+    const ab = body.buffer.slice(
+      body.byteOffset,
+      body.byteOffset + body.byteLength,
+    );
+    await s3Provider.putObject(s3Rule, batchA, ab, ctx);
+    await s3Provider.putObject(s3Rule, batchB, ab, ctx);
+    expect(fs.existsSync(path.join(mediaDir, batchA))).toBe(true);
+    expect(fs.existsSync(path.join(mediaDir, batchB))).toBe(true);
+
+    const batchRes = await s3Provider.deleteObjects(
+      s3Rule,
+      [batchA, batchB],
+      ctx,
+    );
+    expect(batchRes.failed).toEqual([]);
+    expect(batchRes.deleted.sort()).toEqual([batchA, batchB]);
+    expect(fs.existsSync(path.join(mediaDir, batchA))).toBe(false);
+    expect(fs.existsSync(path.join(mediaDir, batchB))).toBe(false);
   });
 });

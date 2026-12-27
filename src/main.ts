@@ -25,6 +25,7 @@ import {
 import { UploadStatusBar } from "./ui/status-bar";
 import { AttachmentUploader } from "./upload";
 import { InternalWriteSuppressor } from "./core/write-suppressor";
+import { t } from "./i18n";
 
 export default class AttachmentsOnDemandPlugin extends Plugin {
   settings!: AttachmentsOnDemandSettings;
@@ -263,9 +264,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     );
     if (Date.now() - this.lastPersistNoticeAt > 5000) {
       this.lastPersistNoticeAt = Date.now();
-      new Notice(
-        `Attachments On-Demand: failed to save pending upload queue (${err.message}). Pending uploads remain active in memory until Obsidian restarts.`,
-      );
+      new Notice(t("notice.persistError", { error: err.message }));
     }
     this.renderStatusBar();
   }

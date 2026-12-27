@@ -1,4 +1,5 @@
 import { App, Modal } from "obsidian";
+import { t } from "../i18n";
 
 export interface ConfirmDialogConfig {
   title: string;
@@ -48,7 +49,7 @@ class ConfirmDialogModal extends Modal {
 
     const actions = contentEl.createDiv({ cls: "aod-confirm-actions" });
     actions
-      .createEl("button", { text: "Cancel" })
+      .createEl("button", { text: t("common.cancel") })
       .addEventListener("click", () => {
         this.settle(false);
         this.close();

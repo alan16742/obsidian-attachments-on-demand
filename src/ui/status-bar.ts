@@ -1,3 +1,4 @@
+import { t } from "../i18n";
 import type { UploadStats } from "../upload";
 
 export class UploadStatusBar {
@@ -28,36 +29,29 @@ export class UploadStatusBar {
     }
     const failedTotal = stats.failed + stats.blocked;
     if (stats.persistError) {
-      parts.push(`↑ ${stats.pending} (save failed)`);
+      parts.push(t("statusBar.saveFailed", { pending: stats.pending }));
       this.el.setAttribute(
         "title",
-        `Attachments On-Demand: failed to save upload queue (${stats.persistError}). Click to open AOD Sync panel.`,
+        t("statusBar.saveFailedTitle", { error: stats.persistError }),
       );
     } else if (hasUpload && !allowUpload && stats.active === 0) {
-      parts.push(`↑ ${stats.pending} (paused)`);
-      this.el.setAttribute(
-        "title",
-        "Attachments On-Demand: uploads paused. Click to open AOD Sync panel.",
-      );
+      parts.push(t("statusBar.paused", { pending: stats.pending }));
+      this.el.setAttribute("title", t("statusBar.pausedTitle"));
     } else if (hasUpload && failedTotal > 0) {
-      parts.push(`↑ ${stats.pending} (${failedTotal} failed)`);
-      this.el.setAttribute(
-        "title",
-        "Attachments On-Demand: click to open AOD Sync panel.",
+      parts.push(
+        t("statusBar.failed", { pending: stats.pending, failed: failedTotal }),
       );
+      this.el.setAttribute("title", t("statusBar.defaultTitle"));
     } else if (hasUpload) {
       parts.push(`↑ ${stats.pending}`);
       this.el.setAttribute(
         "title",
         stats.active > 0
-          ? "Attachments On-Demand: uploading attachments. Click to open AOD Sync panel."
-          : "Attachments On-Demand: uploads queued. Click to open AOD Sync panel.",
+          ? t("statusBar.uploadingTitle")
+          : t("statusBar.queuedTitle"),
       );
     } else {
-      this.el.setAttribute(
-        "title",
-        "Attachments On-Demand: downloading attachments. Click to open AOD Sync panel.",
-      );
+      this.el.setAttribute("title", t("statusBar.downloadingTitle"));
     }
 
     this.el.setText(`AOD ${parts.join(" ")}`);

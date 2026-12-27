@@ -69,6 +69,10 @@ export class SecretComponent {
   }
 }
 
+export function getLanguage(): string {
+  return "en";
+}
+
 export async function requestUrl(): Promise<never> {
   throw new Error("requestUrl mock should be overridden via requestFn");
 }

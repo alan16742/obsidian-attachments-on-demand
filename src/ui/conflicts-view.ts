@@ -2,6 +2,7 @@ import { ItemView, TFile, type WorkspaceLeaf } from "obsidian";
 import type { PluginActions } from "../commands";
 import { baseName, formatBytes } from "../core/rules";
 import type { ActiveDownloadInfo, PlaceholderHydrator } from "../download";
+import { t, type TranslationKey } from "../i18n";
 import type { AttachmentUploader, ConflictKind } from "../upload";
 
 export const CONFLICTS_VIEW_TYPE = "aod-conflicts-view";
@@ -32,22 +33,23 @@ export interface ConflictsViewDeps {
 interface CardButtonSpec {
   text: string;
   cls?: string;
+  busy?: boolean;
   disabled?: boolean;
   onClick: () => Promise<void> | void;
   asyncRowKey?: string;
 }
 
-const CONFLICT_LABELS: Record<ConflictKind, string> = {
-  both_modified: "Both modified",
-  unknown_remote: "Remote exists (no baseline)",
-  weak_remote_version: "Weak remote version",
-};
+const CONFLICT_LABEL_KEYS = {
+  both_modified: "panel.conflict.bothModified",
+  unknown_remote: "panel.conflict.unknownRemote",
+  weak_remote_version: "panel.conflict.weakRemoteVersion",
+} as const satisfies Record<ConflictKind, TranslationKey>;
 
 function formatDownloadProgress(info: ActiveDownloadInfo): {
   label: string;
   pct: number;
 } {
-  if (info.totalBytes <= 0) return { label: "Downloading...", pct: 0 };
+  if (info.totalBytes <= 0) return { label: t("panel.downloading"), pct: 0 };
   const pct = Math.min(
     100,
     Math.round((info.downloadedBytes / info.totalBytes) * 100),
@@ -80,7 +82,7 @@ export class ConflictsView extends ItemView {
   }
 
   getDisplayText(): string {
-    return "AOD Sync";
+    return t("panel.title");
   }
 
   getIcon(): string {
@@ -149,19 +151,21 @@ export class ConflictsView extends ItemView {
 
     const topBar = contentEl.createDiv({ cls: "aod-panel-actions" });
     this.addButton(topBar, {
-      text: this.batchBusy ? "Working..." : "Refresh",
+      text: t("common.refresh"),
+      busy: this.batchBusy,
       disabled: this.batchBusy,
       onClick: () => this.runBatchAction(() => actions.refreshAllPlaceholders()),
     });
     this.addButton(topBar, {
-      text: this.batchBusy ? "Working..." : "Upload",
+      text: t("common.upload"),
       cls: "mod-cta",
+      busy: this.batchBusy,
       disabled: this.batchBusy || !allowUpload,
       onClick: () =>
         this.runBatchAction(() => actions.uploadNonConflictingFiles()),
     });
     this.addButton(topBar, {
-      text: "Clear queue",
+      text: t("common.clearQueue"),
       disabled: this.batchBusy || stats.pending === 0,
       onClick: () => this.runBatchAction(() => actions.clearPendingUploads()),
     });
@@ -169,12 +173,12 @@ export class ConflictsView extends ItemView {
     if (stats.persistError) {
       contentEl
         .createDiv({ cls: "aod-warning-box aod-danger-box" })
-        .setText(`Upload queue save failed: ${stats.persistError}`);
+        .setText(t("panel.persistError", { error: stats.persistError }));
     }
 
     const transfersSection = contentEl.createDiv({ cls: "aod-panel-section" });
     this.sectionEls.set("transfers", transfersSection);
-    transfersSection.createEl("h4", { text: "Transfers" });
+    transfersSection.createEl("h4", { text: t("panel.transfers") });
 
     const downloads = hydrator.getActiveDownloads();
     const activeUploads = uploader.getActiveUploadPaths();
@@ -197,7 +201,10 @@ export class ConflictsView extends ItemView {
           cls: "aod-transfer-name",
           text: `↑ ${baseName(path)}`,
         });
-        header.createSpan({ cls: "aod-transfer-meta", text: "Uploading..." });
+        header.createSpan({
+          cls: "aod-transfer-meta",
+          text: t("panel.uploading"),
+        });
       }
       for (const rec of queuedRecords) {
         const isBusy = this.batchBusy || this.busyPaths.has(rec.path);
@@ -206,24 +213,25 @@ export class ConflictsView extends ItemView {
         this.renderItemCard(list, {
           name: baseName(rec.path),
           badge: rec.blocked
-            ? "Blocked"
+            ? t("panel.badge.blocked")
             : isFailed
-              ? "Failed"
+              ? t("panel.badge.failed")
               : allowUpload
-                ? "Queued"
-                : "Paused",
+                ? t("panel.badge.queued")
+                : t("panel.badge.paused"),
           badgeTone: rec.blocked || isFailed ? "error" : "warning",
           path: rec.path,
           detail: rec.lastError ?? undefined,
           buttons: [
             {
-              text: isBusy ? "Working..." : "Retry",
+              text: t("common.retry"),
+              busy: isBusy,
               disabled: isBusy || !allowUpload,
               asyncRowKey: rec.path,
               onClick: () => actions.retryPendingUpload(rec.path),
             },
             {
-              text: "Remove",
+              text: t("common.remove"),
               disabled: isBusy,
               onClick: () => actions.removePendingUpload(rec.path),
             },
@@ -234,12 +242,23 @@ export class ConflictsView extends ItemView {
 
     const summaryParts: string[] = [];
     if (downloads.length > 0) {
-      summaryParts.push(`${downloads.length} downloading`);
+      summaryParts.push(
+        t("panel.summary.downloading", { count: downloads.length }),
+      );
     }
-    summaryParts.push(`${stats.pending} queued`, `${stats.active} uploading`);
-    if (stats.failed > 0) summaryParts.push(`${stats.failed} failed`);
-    if (stats.blocked > 0) summaryParts.push(`${stats.blocked} blocked`);
-    if (!allowUpload && stats.pending > 0) summaryParts.push("paused");
+    summaryParts.push(
+      t("panel.summary.queued", { count: stats.pending }),
+      t("panel.summary.uploading", { count: stats.active }),
+    );
+    if (stats.failed > 0) {
+      summaryParts.push(t("panel.summary.failed", { count: stats.failed }));
+    }
+    if (stats.blocked > 0) {
+      summaryParts.push(t("panel.summary.blocked", { count: stats.blocked }));
+    }
+    if (!allowUpload && stats.pending > 0) {
+      summaryParts.push(t("panel.summary.paused"));
+    }
     transfersSection.createDiv({
       cls: "aod-panel-meta",
       text: summaryParts.join(" · "),
@@ -247,19 +266,21 @@ export class ConflictsView extends ItemView {
 
     const conflictSection = this.createSection(
       contentEl,
-      `Conflicts (${conflicts.length})`,
+      t("panel.conflictsTitle", { count: conflicts.length }),
       conflicts.length > 0
         ? [
             {
-              text: this.batchBusy ? "Working..." : "Download all",
+              text: t("common.downloadAll"),
               cls: "mod-warning",
+              busy: this.batchBusy,
               disabled: this.batchBusy,
               onClick: () =>
                 this.runBatchAction(() => actions.resolveAllConflictsByDownload()),
             },
             {
-              text: this.batchBusy ? "Working..." : "Upload all",
+              text: t("common.uploadAll"),
               cls: "mod-warning",
+              busy: this.batchBusy,
               disabled: this.batchBusy || !allowUpload,
               onClick: () =>
                 this.runBatchAction(() => actions.resolveAllConflictsByUpload()),
@@ -272,29 +293,32 @@ export class ConflictsView extends ItemView {
     if (conflicts.length === 0) {
       conflictSection.createDiv({
         cls: "aod-panel-empty",
-        text: "No conflicts detected.",
+        text: t("panel.conflictsEmpty"),
       });
     } else {
       const list = conflictSection.createDiv({ cls: "aod-panel-list" });
       for (const item of conflicts) {
         const isBusy = this.batchBusy || this.busyPaths.has(item.path);
+        const labelKey = CONFLICT_LABEL_KEYS[item.kind];
         this.renderItemCard(list, {
           name: baseName(item.path),
           openPath: item.path,
-          badge: CONFLICT_LABELS[item.kind] ?? item.kind,
+          badge: labelKey ? t(labelKey) : item.kind,
           path: item.path,
           detail: item.reason,
           buttons: [
             {
-              text: isBusy ? "Working..." : "Download",
+              text: t("common.download"),
               cls: "mod-warning",
+              busy: isBusy,
               disabled: isBusy,
               asyncRowKey: item.path,
               onClick: () => actions.resolveConflictByDownload(item.path),
             },
             {
-              text: isBusy ? "Working..." : "Upload",
+              text: t("common.upload"),
               cls: "mod-warning",
+              busy: isBusy,
               disabled: isBusy || !allowUpload,
               asyncRowKey: item.path,
               onClick: () => actions.resolveConflictByUpload(item.path),
@@ -308,15 +332,14 @@ export class ConflictsView extends ItemView {
       const allLocalOnlyPaths = localOnlyFiles.map((e) => e.path);
       this.renderOptionalSection(contentEl, {
         sectionKey: "local-only",
-        title: `Local-only files (${localOnlyFiles.length})`,
+        title: t("panel.localOnlyTitle", { count: localOnlyFiles.length }),
         items: localOnlyFiles,
-        hintText: !allowUpload
-          ? 'Uploads are disabled. Enable "Allow uploads" in settings to upload.'
-          : undefined,
+        hintText: !allowUpload ? t("panel.localOnlyHint") : undefined,
         headerButtons: [
           {
-            text: this.batchBusy ? "Working..." : "Upload all",
+            text: t("common.uploadAll"),
             cls: "mod-cta",
+            busy: this.batchBusy,
             disabled: this.batchBusy || !allowUpload,
             onClick: () =>
               this.runBatchAction(() =>
@@ -324,7 +347,7 @@ export class ConflictsView extends ItemView {
               ),
           },
           {
-            text: "Dismiss all",
+            text: t("common.dismissAll"),
             disabled: this.batchBusy,
             onClick: () => actions.dismissLocalOnlyFiles(allLocalOnlyPaths),
           },
@@ -334,19 +357,20 @@ export class ConflictsView extends ItemView {
           this.renderItemCard(list, {
             name: baseName(entry.path),
             openPath: entry.path,
-            badge: "Local only",
+            badge: t("panel.badge.localOnly"),
             badgeTone: "neutral",
             path: entry.path,
             detail: formatBytes(entry.size),
             buttons: [
               {
-                text: isBusy ? "Working..." : "Upload",
+                text: t("common.upload"),
+                busy: isBusy,
                 disabled: isBusy || !allowUpload,
                 asyncRowKey: entry.path,
                 onClick: () => actions.uploadLocalOnlyFile(entry.path),
               },
               {
-                text: "Dismiss",
+                text: t("common.dismiss"),
                 disabled: isBusy,
                 onClick: () => actions.dismissLocalOnlyFiles([entry.path]),
               },
@@ -360,12 +384,13 @@ export class ConflictsView extends ItemView {
       const allOldPaths = staleCopies.map((e) => e.oldPath);
       this.renderOptionalSection(contentEl, {
         sectionKey: "stale-copies",
-        title: `Old remote copies (${staleCopies.length})`,
+        title: t("panel.staleCopiesTitle", { count: staleCopies.length }),
         items: staleCopies,
         headerButtons: [
           {
-            text: this.batchBusy ? "Working..." : "Delete all",
+            text: t("common.deleteAll"),
             cls: "mod-warning",
+            busy: this.batchBusy,
             disabled: this.batchBusy || !allowUpload,
             onClick: () =>
               this.runBatchAction(() =>
@@ -373,7 +398,7 @@ export class ConflictsView extends ItemView {
               ),
           },
           {
-            text: "Keep all",
+            text: t("common.keepAll"),
             disabled: this.batchBusy,
             onClick: () => actions.dismissStaleRemoteCopies(allOldPaths),
           },
@@ -382,19 +407,20 @@ export class ConflictsView extends ItemView {
           const isBusy = this.batchBusy || this.busyPaths.has(entry.oldPath);
           this.renderItemCard(list, {
             name: baseName(entry.oldPath),
-            badge: "Moved",
+            badge: t("panel.badge.moved"),
             path: entry.oldPath,
             detail: `→ ${entry.newPath}`,
             buttons: [
               {
-                text: isBusy ? "Working..." : "Delete remote",
+                text: t("common.deleteRemote"),
                 cls: "mod-warning",
+                busy: isBusy,
                 disabled: isBusy || !allowUpload,
                 asyncRowKey: entry.oldPath,
                 onClick: () => actions.deleteStaleRemoteCopies([entry.oldPath]),
               },
               {
-                text: "Keep",
+                text: t("common.keep"),
                 disabled: isBusy,
                 onClick: () => actions.dismissStaleRemoteCopies([entry.oldPath]),
               },
@@ -406,7 +432,10 @@ export class ConflictsView extends ItemView {
   }
 
   private addButton(parent: HTMLElement, spec: CardButtonSpec): void {
-    const btn = parent.createEl("button", { text: spec.text, cls: spec.cls });
+    const btn = parent.createEl("button", {
+      text: spec.busy ? t("common.working") : spec.text,
+      cls: spec.cls,
+    });
     btn.disabled = Boolean(spec.disabled);
     btn.addEventListener("click", () => {
       if (spec.asyncRowKey) {
@@ -495,7 +524,7 @@ export class ConflictsView extends ItemView {
     if (spec.items.length > visibleItems.length) {
       const moreRow = section.createDiv({ cls: "aod-panel-show-more" });
       this.addButton(moreRow, {
-        text: `Show all (${spec.items.length})`,
+        text: t("panel.showAll", { count: spec.items.length }),
         onClick: () => {
           this.expandedLimits.add(spec.sectionKey);
           this.render();

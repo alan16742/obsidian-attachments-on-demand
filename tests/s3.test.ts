@@ -439,7 +439,7 @@ describe("S3 ListObjectsV2 XML parsing", () => {
 
 describe("S3Provider pagination, sync safety & credential redaction", () => {
   it("handles multi-page pagination, empty intermediate page, duplicate keys, folder markers, and local cleanup", async () => {
-    const { vault, files, tfiles } = createFakeVault({
+    const { vault, files } = createFakeVault({
       "_ignore/s3/stale.png": new Uint8Array(0),
       "_ignore/s3/local-only.jpg": new Uint8Array(2048),
       "_ignore/s3/existing.jpg": new Uint8Array(4096),

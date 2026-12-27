@@ -1,5 +1,6 @@
 import { Notice, TFile, type App, type TAbstractFile } from "obsidian";
 import { ConcurrencyLimiter } from "../core/concurrency-limiter";
+import { t } from "../i18n";
 import {
   cleanupTempDir,
   downloadAndHydrateFile,
@@ -665,7 +666,7 @@ export class PlaceholderHydrator {
         Date.now() - this.lastNoticeAt > 3000
       ) {
         this.lastNoticeAt = Date.now();
-        new Notice(`Attachments On-Demand: failed to load ${file.name} (${reason})`);
+        new Notice(t("notice.loadFailed", { fileName: file.name, reason }));
       }
     }
   }

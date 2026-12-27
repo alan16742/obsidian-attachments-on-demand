@@ -6,6 +6,7 @@ import {
   type TAbstractFile,
 } from "obsidian";
 import { ConcurrencyLimiter } from "../core/concurrency-limiter";
+import { t } from "../i18n";
 import { getProviderForRule, type RequestUrlFn } from "../providers";
 import {
   isExtensionAllowed,
@@ -1055,9 +1056,7 @@ export class AttachmentUploader {
       Date.now() - this.lastErrorNoticeAt > 3000
     ) {
       this.lastErrorNoticeAt = Date.now();
-      new Notice(
-        `Attachments On-Demand: failed to upload ${fileName} (${reason})`,
-      );
+      new Notice(t("notice.uploadFailed", { fileName, reason }));
     }
   }
 

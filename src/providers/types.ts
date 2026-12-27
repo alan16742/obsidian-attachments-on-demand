@@ -68,6 +68,21 @@ export interface ObjectTransferContext {
   retryDelayBaseMs?: number;
 }
 
+export interface MultipartUploadConfig {
+  /** Target part size in bytes. */
+  chunkSizeBytes: number;
+  /** Maximum concurrent multipart part uploads per file (default: 3). */
+  chunkConcurrency?: number;
+}
+
+export interface PutObjectOptions extends ObjectTransferContext {
+  /**
+   * When set, the caller requests multipart/chunked upload for this payload.
+   * Providers that support it use it; others may fall back to a regular single PUT.
+   */
+  multipart?: MultipartUploadConfig;
+}
+
 export interface DirectoryListContext extends ObjectTransferContext {
   /** Safety limit on maximum pages fetched in paginated directory listings; returns null if exceeded. */
   maxPages?: number;
@@ -118,12 +133,15 @@ export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
     ctx?: DirectoryListContext,
   ): Promise<Map<string, RemoteObjectStat> | null>;
 
-  /** Uploads raw binary bytes to relativePath, handling any provider-specific prerequisites (e.g. WebDAV MKCOL). */
+  /**
+   * Uploads raw binary bytes to relativePath, handling provider-specific prerequisites
+   * (e.g. WebDAV MKCOL) and optionally using multipart upload when `ctx.multipart` is set.
+   */
   putObject(
     rule: TRule,
     relativePath: string,
     body: ArrayBuffer,
-    ctx?: ObjectTransferContext,
+    ctx?: PutObjectOptions,
   ): Promise<PutObjectResult>;
 
   /** Deletes a single remote object at relativePath (idempotent: 404 is treated as success). */

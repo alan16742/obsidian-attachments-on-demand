@@ -1,5 +1,7 @@
 import { AwsV4Signer } from "aws4fetch";
+import { ConcurrencyLimiter } from "../core/concurrency-limiter";
 import {
+  buildRemoteVersion,
   buildS3BucketBaseUrl,
   buildS3ObjectUrl,
   errorMessage,
@@ -32,9 +34,11 @@ import type {
   DeleteObjectsOptions,
   DirectoryListContext,
   ListContext,
+  MultipartUploadConfig,
   ObjectTransferContext,
   PreparedRequest,
   PrepareRequestInput,
+  PutObjectOptions,
   PutObjectResult,
   RemoteDeleteBatchResult,
   RemoteEntry,
@@ -45,6 +49,55 @@ import type {
 import { asXmlArray, asXmlText, isXmlRecord, parseXmlRoot } from "./xml";
 
 const S3_URL_ERROR = "Invalid S3 endpoint or bucket configuration";
+const S3_MAX_MULTIPART_PARTS = 10_000;
+
+function parseInitiateMultipartUploadId(xmlText: string): string {
+  const { rootName, value } = parseXmlRoot(xmlText);
+  if (
+    (rootName !== "initiatemultipartuploadresult" &&
+      rootName !== "initiatemultipartupload") ||
+    !isXmlRecord(value)
+  ) {
+    throw new Error("Invalid S3 InitiateMultipartUpload response");
+  }
+  const uploadId = asXmlText(value.uploadid)?.trim();
+  if (!uploadId) {
+    throw new Error("Missing UploadId in S3 InitiateMultipartUpload response");
+  }
+  return uploadId;
+}
+
+function buildCompleteMultipartUploadXml(
+  parts: Array<{ partNumber: number; etag: string }>,
+): string {
+  const items = parts
+    .map(
+      (part) =>
+        `<Part><PartNumber>${part.partNumber}</PartNumber><ETag>${escapeXmlText(part.etag)}</ETag></Part>`,
+    )
+    .join("");
+  return `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${items}</CompleteMultipartUpload>`;
+}
+
+function parseCompleteMultipartUploadResult(xmlText: string): {
+  etag?: string;
+  error?: string;
+} {
+  const { rootName, value } = parseXmlRoot(xmlText);
+  if (rootName === "error" && isXmlRecord(value)) {
+    const code = asXmlText(value.code)?.trim() ?? "Error";
+    const msg = asXmlText(value.message)?.trim() ?? "";
+    return { error: msg ? `${code}: ${msg}` : code };
+  }
+  if (
+    (rootName === "completemultipartuploadresult" ||
+      rootName === "completemultipartupload") &&
+    isXmlRecord(value)
+  ) {
+    return { etag: asXmlText(value.etag)?.trim() || undefined };
+  }
+  return {};
+}
 
 export const EMPTY_PAYLOAD_SHA256 =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -561,10 +614,21 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     rule: S3Rule,
     relativePath: string,
     body: ArrayBuffer,
-    ctx: ObjectTransferContext = {},
+    ctx: PutObjectOptions = {},
   ): Promise<PutObjectResult> {
     const url = this.buildObjectUrl(rule, relativePath);
     if (!url) throw new Error(S3_URL_ERROR);
+
+    if (ctx.multipart) {
+      return this.putObjectMultipart(
+        rule,
+        url,
+        relativePath,
+        body,
+        ctx.multipart,
+        ctx,
+      );
+    }
 
     const res = await sendPutObject(this, rule, url, relativePath, body, ctx);
     if (!isOkStatus(res.status)) {
@@ -575,6 +639,182 @@ export class S3Provider implements RemoteProvider<S3Rule> {
       );
     }
     return toPutObjectResult(res.headers, body.byteLength);
+  }
+
+  private async putObjectMultipart(
+    rule: S3Rule,
+    url: string,
+    relativePath: string,
+    body: ArrayBuffer,
+    multipart: MultipartUploadConfig,
+    ctx: ObjectTransferContext,
+  ): Promise<PutObjectResult> {
+    const chunkSizeBytes = multipart.chunkSizeBytes;
+    const initRes = await providerRequest(this, rule, ctx, {
+      url: `${url}?uploads`,
+      method: "POST",
+      contentType: "application/octet-stream",
+      label: `S3 InitiateMultipartUpload ${relativePath}`,
+    });
+    if (!isOkStatus(initRes.status)) {
+      throw formatProviderError(
+        `HTTP ${initRes.status} while initiating multipart upload for ${relativePath}`,
+        rule,
+        ctx.secrets,
+      );
+    }
+
+    let uploadId: string;
+    try {
+      uploadId = parseInitiateMultipartUploadId(initRes.text);
+    } catch (err) {
+      throw formatProviderError(errorMessage(err), rule, ctx.secrets);
+    }
+
+    const encodedUploadId = encodeURIComponent(uploadId);
+    const effectiveChunkSize = Math.max(
+      Math.floor(chunkSizeBytes),
+      Math.ceil(body.byteLength / S3_MAX_MULTIPART_PARTS),
+    );
+    const partCount = Math.ceil(body.byteLength / effectiveChunkSize);
+    const concurrency = Math.max(
+      1,
+      Math.floor(multipart.chunkConcurrency ?? 3),
+    );
+    const limiter = new ConcurrencyLimiter(() => concurrency);
+
+    ctx.log?.(
+      `S3 multipart upload started for ${relativePath}: ${body.byteLength} bytes across ${partCount} part(s) (chunk=${effectiveChunkSize}, concurrency=${concurrency})`,
+    );
+
+    const abortQuietly = async (): Promise<void> => {
+      try {
+        await providerRequest(
+          this,
+          rule,
+          {
+            ...ctx,
+            // Always try to abort even when the caller cancelled the upload.
+            isCancelled: () => false,
+          },
+          {
+            url: `${url}?uploadId=${encodedUploadId}`,
+            method: "DELETE",
+            label: `S3 AbortMultipartUpload ${relativePath}`,
+          },
+        );
+      } catch (abortErr) {
+        ctx.log?.(
+          `S3 AbortMultipartUpload failed for ${relativePath}:`,
+          redactRuleSecrets(errorMessage(abortErr), rule, ctx.secrets),
+        );
+      }
+    };
+
+    try {
+      const partTasks: Array<Promise<{ partNumber: number; etag: string }>> = [];
+      for (let i = 0; i < partCount; i++) {
+        const partNumber = i + 1;
+        const start = i * effectiveChunkSize;
+        const end = Math.min(body.byteLength, start + effectiveChunkSize);
+        const partBody = body.slice(start, end);
+
+        partTasks.push(
+          (async () => {
+            await limiter.acquire();
+            try {
+              if (ctx.isCancelled?.()) {
+                throw new TransferCancelledError();
+              }
+              const partRes = await providerRequest(this, rule, ctx, {
+                url: `${url}?partNumber=${partNumber}&uploadId=${encodedUploadId}`,
+                method: "PUT",
+                body: partBody,
+                contentType: "application/octet-stream",
+                label: `S3 UploadPart ${relativePath} #${partNumber}/${partCount}`,
+              });
+              if (!isOkStatus(partRes.status)) {
+                throw formatProviderError(
+                  `HTTP ${partRes.status} while uploading part ${partNumber} of ${relativePath}`,
+                  rule,
+                  ctx.secrets,
+                );
+              }
+              const etag = getHeaderIgnoreCase(partRes.headers, "etag")?.trim();
+              if (!etag) {
+                throw formatProviderError(
+                  `Missing ETag for part ${partNumber} of ${relativePath}`,
+                  rule,
+                  ctx.secrets,
+                );
+              }
+              return { partNumber, etag };
+            } finally {
+              limiter.release();
+            }
+          })(),
+        );
+      }
+
+      const uploadedParts = await Promise.all(partTasks);
+      uploadedParts.sort((a, b) => a.partNumber - b.partNumber);
+
+      if (ctx.isCancelled?.()) {
+        throw new TransferCancelledError();
+      }
+
+      const xmlBytes = new TextEncoder().encode(
+        buildCompleteMultipartUploadXml(uploadedParts),
+      );
+      const completeBody = xmlBytes.buffer.slice(
+        xmlBytes.byteOffset,
+        xmlBytes.byteOffset + xmlBytes.byteLength,
+      );
+      const completeRes = await providerRequest(this, rule, ctx, {
+        url: `${url}?uploadId=${encodedUploadId}`,
+        method: "POST",
+        body: completeBody,
+        contentType: "application/xml",
+        label: `S3 CompleteMultipartUpload ${relativePath}`,
+      });
+      if (!isOkStatus(completeRes.status)) {
+        throw formatProviderError(
+          `HTTP ${completeRes.status} while completing multipart upload for ${relativePath}`,
+          rule,
+          ctx.secrets,
+        );
+      }
+
+      const parsed = completeRes.text?.trim()
+        ? parseCompleteMultipartUploadResult(completeRes.text)
+        : {};
+      if (parsed.error) {
+        throw formatProviderError(
+          `S3 CompleteMultipartUpload failed for ${relativePath}: ${parsed.error}`,
+          rule,
+          ctx.secrets,
+        );
+      }
+
+      const etag =
+        parsed.etag ??
+        (getHeaderIgnoreCase(completeRes.headers, "etag")?.trim() || undefined);
+      const lastModified =
+        getHeaderIgnoreCase(completeRes.headers, "last-modified")?.trim() ||
+        undefined;
+      return {
+        etag,
+        lastModified,
+        remoteVersion: buildRemoteVersion({
+          etag,
+          size: body.byteLength,
+          lastModified,
+        }),
+      };
+    } catch (err) {
+      await abortQuietly();
+      throw err;
+    }
   }
 
   async deleteObject(

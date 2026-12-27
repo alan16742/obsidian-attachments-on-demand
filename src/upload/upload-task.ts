@@ -394,11 +394,21 @@ export async function executeUploadTask(
       "->",
       provider.buildObjectUrl(rule, targetRelativePath),
     );
+    const uploadSettings = ctx.getSettings();
+    const chunkSizeBytes = uploadSettings.chunkSizeMB * 1024 * 1024;
     const putResult = await provider.putObject(
       rule,
       targetRelativePath,
       bytes,
-      transferCtx,
+      bytes.byteLength > chunkSizeBytes
+        ? {
+            ...transferCtx,
+            multipart: {
+              chunkSizeBytes,
+              chunkConcurrency: uploadSettings.chunkConcurrency,
+            },
+          }
+        : transferCtx,
     );
     ctx.existenceResolver.recordUploaded(
       rule.id,

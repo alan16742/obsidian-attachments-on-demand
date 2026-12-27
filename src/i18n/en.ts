@@ -100,7 +100,7 @@ export const en = {
   "settings.section.storage": "Storage & Transfers",
   "settings.maxCache.name": "Max local cache size (MiB)",
   "settings.maxCache.desc":
-    "Soft cap across managed cache files in enabled rule folders (0 = unlimited, max {max} MiB). Excess LRU files are dehydrated back to 0-byte placeholders; unmanaged files, pending transfers, and files hydrated or uploaded within the last 10s are skipped. Currently using {bytes} across {count} file(s).",
+    "Soft cap for cached attachments (0 = unlimited, max {max} MiB). Excess files are dehydrated to 0-byte placeholders. Using {bytes} across {count} file(s).",
   "settings.maxCache.trimNow": "Trim now",
   "settings.maxCache.unlimitedNotice": "Max local cache size is 0 (unlimited).",
   "settings.maxCache.trimmedNotice":
@@ -109,28 +109,28 @@ export const en = {
     "Local cache is already within the configured limit.",
   "settings.autoUpdateDelay.name": "Startup auto-refresh delay (seconds)",
   "settings.autoUpdateDelay.desc":
-    "Run a quiet placeholder refresh once after Obsidian loads (0 = disabled, max {max} s; takes effect on next startup). Creates missing 0-byte placeholders, deletes stale 0-byte placeholders, and detects conflicts; non-empty local files are never deleted.",
+    "Auto-refresh placeholders after startup (0 = disabled, max {max} s). Takes effect next startup.",
   "settings.extensions.name": "Allowed extensions",
   "settings.extensions.desc":
-    "File extensions (without dots, separated by commas or whitespace) eligible for placeholder sync, hydration, uploads, dehydration, and remote delete.",
-  "settings.chunkSize.name": "Range chunk size (MiB)",
+    "File extensions (without dots, comma- or space-separated) managed by this plugin.",
+  "settings.chunkSize.name": "Chunk size (MiB)",
   "settings.chunkSize.desc":
-    "Size of each HTTP Range chunk for large files ({min}–{max} MiB).",
+    "Chunk size for large file transfers when supported by the backend ({min}–{max} MiB).",
   "settings.chunkConcurrency.name": "Chunk concurrency per file",
   "settings.chunkConcurrency.desc":
-    "Concurrent HTTP Range requests when streaming a large file ({min}–{max}).",
+    "Concurrent chunk requests when downloading or uploading a large file ({min}–{max}).",
   "settings.maxConcurrentFiles.name": "Max concurrent files",
   "settings.maxConcurrentFiles.desc":
     "Global maximum number of files hydrating or uploading simultaneously ({min}–{max}).",
   "settings.allowUpload.name": "Allow uploads",
   "settings.allowUpload.desc":
-    "Upload newly created, moved, renamed, or edited non-empty attachments observed while Obsidian is running (offline changes require the manual upload command). Existing remote files are fast-forward updated only when their remote version matches the local baseline; conflicts never auto-overwrite. Disabling pauses queued uploads without canceling uploads already in progress.",
+    "Automatically upload newly created, moved, or edited attachments. Conflicts are never auto-overwritten; disabling pauses queued uploads.",
   "settings.maxUploadSize.name": "Max upload file size (MiB)",
   "settings.maxUploadSize.desc":
-    "Maximum size of a single local file allowed for upload ({min}–{max} MiB). Files above this limit remain local and protected.",
+    "Maximum size of a single uploaded file ({min}–{max} MiB). Larger files stay local.",
   "settings.maxNonRangeFallback.name": "Non-Range fallback limit (MiB)",
   "settings.maxNonRangeFallback.desc":
-    "Maximum file size accepted if a server ignores Range and returns HTTP 200 with the full body ({min}–{max} MiB).",
+    "Maximum file size accepted when the server ignores Range requests ({min}–{max} MiB).",
   "settings.failureCooldown.name": "Failure retry cooldown (seconds)",
   "settings.failureCooldown.desc":
     "Minimum wait before a failed placeholder can be retried on next view ({min}–{max} s).",
@@ -171,7 +171,7 @@ export const en = {
   "settings.rule.provider.s3": "S3-compatible",
   "settings.rule.customHeaders.name": "Custom headers",
   "settings.rule.customHeaders.desc":
-    "Optional extra HTTP headers sent with every request. Values are stored in data.json in plain text.",
+    "Extra HTTP headers sent with requests. Stored in plain text in data.json.",
   "settings.rule.customHeaders.add": "Add header",
   "settings.rule.customHeaders.namePlaceholder": "Header name",
   "settings.rule.customHeaders.valuePlaceholder": "Header value",
@@ -189,7 +189,7 @@ export const en = {
   "settings.webdav.username.name": "Username",
   "settings.webdav.password.name": "Password",
   "settings.webdav.password.desc":
-    "Stored in Obsidian SecretStorage (never saved to data.json).",
+    "Stored in Obsidian SecretStorage.",
 
   // S3 fields
   "settings.s3.endpoint.name": "Endpoint URL",
@@ -199,16 +199,16 @@ export const en = {
   "settings.s3.bucket.name": "Bucket",
   "settings.s3.prefix.name": "Prefix (optional)",
   "settings.s3.prefix.desc":
-    "Optional key prefix inside the bucket mapped to the local folder (leave empty for bucket root).",
+    "Optional key prefix inside the bucket (empty for root).",
   "settings.s3.accessKeyId.name": "Access Key ID",
   "settings.s3.accessKeyId.desc":
-    "Credentials with list and read permissions; add write and delete permissions if Allow uploads is enabled.",
+    "Requires list/read permissions (plus write/delete if uploads are enabled).",
   "settings.s3.secretAccessKey.name": "Secret Access Key",
   "settings.s3.secretAccessKey.desc":
-    "Stored in Obsidian SecretStorage (never saved to data.json).",
+    "Stored in Obsidian SecretStorage.",
   "settings.s3.sessionToken.name": "Session Token (optional)",
   "settings.s3.sessionToken.desc":
-    "Optional temporary STS session token stored in Obsidian SecretStorage.",
+    "Optional STS token stored in Obsidian SecretStorage.",
   "settings.s3.pathStyle.name": "Path-style addressing",
   "settings.s3.pathStyle.desc":
     "Use endpoint/bucket/key instead of bucket.endpoint/key.",

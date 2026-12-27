@@ -808,7 +808,7 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
     const neighborOnly = await s3Provider.statObject(baseS3Rule, "pics/photo.jpg", {
       secrets: baseS3Secrets,
       retryDelayBaseMs: 0,
-      requestFn: async (req) => {
+      requestFn: async (req): Promise<RequestUrlResponse> => {
         seenUrls.push(req.url);
         expect(req.method).toBe("GET");
         expect(req.headers?.Authorization).toMatch(/^AWS4-HMAC-SHA256 /);
@@ -971,5 +971,239 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
     expect(res.entries).toEqual([
       { relativePath: "ok.jpg", size: 456, etag: undefined },
     ]);
+  });
+});
+
+describe("S3 multipart upload (s3Provider.putObject with ctx.multipart)", () => {
+  const rule: S3Rule = {
+    id: "s3-mp",
+    provider: "s3",
+    localFolder: "_ignore/assets",
+    enabled: true,
+    endpoint: "https://s3.us-east-1.amazonaws.com",
+    region: "us-east-1",
+    bucket: "my-bucket",
+    prefix: "vault/assets",
+    accessKeyId: "AKIAEXAMPLE123",
+    secretAccessKeySecretId: "s3-secret",
+    pathStyle: true,
+    customHeaders: {},
+  };
+  const secrets = createMapSecretResolver({
+    "s3-secret": "secret-access-key-value-123",
+  });
+
+  function makeBuffer(size: number): ArrayBuffer {
+    const u8 = new Uint8Array(size);
+    for (let i = 0; i < size; i++) u8[i] = i % 251;
+    return u8.buffer;
+  }
+
+  it("uses single PUT when ctx.multipart is not provided", async () => {
+    const calls: string[] = [];
+    const res = await s3Provider.putObject(rule, "small.bin", makeBuffer(1024), {
+      secrets,
+      requestFn: async (req) => {
+        calls.push(`${req.method ?? "GET"} ${req.url}`);
+        return {
+          status: 200,
+          headers: { etag: '"single-etag"' },
+          text: "",
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        };
+      },
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(/^PUT /);
+    expect(calls[0]).not.toContain("uploadId=");
+    expect(res.etag).toBe('"single-etag"');
+    expect(res.remoteVersion).toBe("etag:single-etag");
+  });
+
+  it("initiates, uploads parts with concurrency, and completes multipart upload when body exceeds chunkSizeBytes", async () => {
+    const body = makeBuffer(2500);
+    const seenParts = new Map<number, Uint8Array>();
+    let completeXml = "";
+    let initCalls = 0;
+    let completeCalls = 0;
+    let abortCalls = 0;
+
+    const res = await s3Provider.putObject(rule, "big.bin", body, {
+      secrets,
+      multipart: { chunkSizeBytes: 1000, chunkConcurrency: 2 },
+      retryDelayBaseMs: 0,
+      requestFn: async (req): Promise<RequestUrlResponse> => {
+        const url = new URL(req.url);
+        const method = req.method ?? "GET";
+        if (method === "POST" && url.searchParams.has("uploads")) {
+          initCalls++;
+          return {
+            status: 200,
+            headers: {},
+            text: `<?xml version="1.0" encoding="UTF-8"?>
+              <InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <Bucket>my-bucket</Bucket>
+                <Key>vault/assets/big.bin</Key>
+                <UploadId>upload-123</UploadId>
+              </InitiateMultipartUploadResult>`,
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        }
+        if (method === "PUT" && url.searchParams.has("partNumber")) {
+          const partNumber = Number(url.searchParams.get("partNumber"));
+          expect(url.searchParams.get("uploadId")).toBe("upload-123");
+          seenParts.set(partNumber, new Uint8Array(req.body as ArrayBuffer));
+          return {
+            status: 200,
+            headers: { etag: `"part-etag-${partNumber}"` },
+            text: "",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        }
+        if (method === "POST" && url.searchParams.get("uploadId") === "upload-123") {
+          completeCalls++;
+          completeXml = new TextDecoder().decode(req.body as ArrayBuffer);
+          return {
+            status: 200,
+            headers: {},
+            text: `<?xml version="1.0" encoding="UTF-8"?>
+              <CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <ETag>"final-mp-etag-3"</ETag>
+              </CompleteMultipartUploadResult>`,
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        }
+        if (method === "DELETE" && url.searchParams.get("uploadId") === "upload-123") {
+          abortCalls++;
+        }
+        throw new Error(`Unexpected request: ${method} ${req.url}`);
+      },
+    });
+
+    expect(initCalls).toBe(1);
+    expect(completeCalls).toBe(1);
+    expect(abortCalls).toBe(0);
+    expect(Array.from(seenParts.keys()).sort()).toEqual([1, 2, 3]);
+    expect(seenParts.get(1)!.byteLength).toBe(1000);
+    expect(seenParts.get(2)!.byteLength).toBe(1000);
+    expect(seenParts.get(3)!.byteLength).toBe(500);
+    expect(completeXml).toContain("<PartNumber>1</PartNumber>");
+    expect(completeXml).toContain("<PartNumber>2</PartNumber>");
+    expect(completeXml).toContain("<PartNumber>3</PartNumber>");
+    expect(completeXml).toContain("&quot;part-etag-1&quot;");
+    expect(res.etag).toBe('"final-mp-etag-3"');
+    expect(res.remoteVersion).toBe("etag:final-mp-etag-3");
+  });
+
+  it("aborts multipart upload when a part fails", async () => {
+    let aborted = false;
+    await expect(
+      s3Provider.putObject(rule, "fail.bin", makeBuffer(2500), {
+        secrets,
+        multipart: { chunkSizeBytes: 1000, chunkConcurrency: 1 },
+        retryDelayBaseMs: 0,
+        requestFn: async (req): Promise<RequestUrlResponse> => {
+          const url = new URL(req.url);
+          const method = req.method ?? "GET";
+          if (method === "POST" && url.searchParams.has("uploads")) {
+            return {
+              status: 200,
+              headers: {},
+              text: `<InitiateMultipartUploadResult><UploadId>abort-me</UploadId></InitiateMultipartUploadResult>`,
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          if (method === "PUT" && url.searchParams.get("partNumber") === "1") {
+            return {
+              status: 200,
+              headers: { etag: '"p1"' },
+              text: "",
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          if (method === "PUT" && url.searchParams.get("partNumber") === "2") {
+            return {
+              status: 403,
+              headers: {},
+              text: "Forbidden",
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          if (method === "DELETE" && url.searchParams.get("uploadId") === "abort-me") {
+            aborted = true;
+            return {
+              status: 204,
+              headers: {},
+              text: "",
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          throw new Error(`Unexpected request: ${method} ${req.url}`);
+        },
+      }),
+    ).rejects.toThrow("HTTP 403");
+    expect(aborted).toBe(true);
+  });
+
+  it("throws and aborts when CompleteMultipartUpload returns HTTP 200 with XML <Error>", async () => {
+    let aborted = false;
+    await expect(
+      s3Provider.putObject(rule, "err200.bin", makeBuffer(2000), {
+        secrets,
+        multipart: { chunkSizeBytes: 1000, chunkConcurrency: 2 },
+        retryDelayBaseMs: 0,
+        requestFn: async (req): Promise<RequestUrlResponse> => {
+          const url = new URL(req.url);
+          const method = req.method ?? "GET";
+          if (method === "POST" && url.searchParams.has("uploads")) {
+            return {
+              status: 200,
+              headers: {},
+              text: `<InitiateMultipartUploadResult><UploadId>err-200</UploadId></InitiateMultipartUploadResult>`,
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          if (method === "PUT" && url.searchParams.has("partNumber")) {
+            return {
+              status: 200,
+              headers: { etag: `"p-${url.searchParams.get("partNumber")}"` },
+              text: "",
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          if (method === "POST" && url.searchParams.get("uploadId") === "err-200") {
+            return {
+              status: 200,
+              headers: {},
+              text: `<Error><Code>InternalError</Code><Message>Boom</Message></Error>`,
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          if (method === "DELETE" && url.searchParams.get("uploadId") === "err-200") {
+            aborted = true;
+            return {
+              status: 204,
+              headers: {},
+              text: "",
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          throw new Error(`Unexpected request: ${method} ${req.url}`);
+        },
+      }),
+    ).rejects.toThrow("InternalError: Boom");
+    expect(aborted).toBe(true);
   });
 });

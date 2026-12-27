@@ -790,4 +790,51 @@ describe("S3 integration tests against live rclone serve s3", () => {
     expect(fs.existsSync(path.join(mediaDir, batchA))).toBe(false);
     expect(fs.existsSync(path.join(mediaDir, batchB))).toBe(false);
   });
+
+  it("performs multipart upload against live rclone serve s3 when payload exceeds chunkSizeBytes", async () => {
+    const mediaDir = path.join(tmpRoot, bucket, prefix);
+    const relPath = "uploads/multipart-test.bin";
+    const total = 300 * 1024 + 777;
+    const payload = Buffer.alloc(total);
+    for (let i = 0; i < total; i++) payload[i] = (i * 13) % 256;
+
+    const seenMethods: string[] = [];
+    const trackingFetch = async (
+      req: RequestUrlParam,
+    ): Promise<RequestUrlResponse> => {
+      const url = new URL(req.url);
+      if (url.searchParams.has("uploads") || url.searchParams.has("uploadId")) {
+        seenMethods.push(`${req.method ?? "GET"}:${url.searchParams.has("partNumber") ? `part-${url.searchParams.get("partNumber")}` : url.searchParams.has("uploads") ? "init" : "complete"}`);
+      }
+      return fetchAsRequestUrl(req);
+    };
+
+    const putRes = await s3Provider.putObject(
+      s3Rule,
+      relPath,
+      payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength),
+      {
+        requestFn: trackingFetch,
+        secrets: s3Secrets,
+        multipart: { chunkSizeBytes: 128 * 1024, chunkConcurrency: 2 },
+      },
+    );
+
+    expect(seenMethods).toContain("POST:init");
+    expect(seenMethods).toContain("PUT:part-1");
+    expect(seenMethods).toContain("PUT:part-2");
+    expect(seenMethods).toContain("PUT:part-3");
+    expect(seenMethods).toContain("POST:complete");
+    expect(putRes.etag).toBeTruthy();
+
+    const diskPath = path.join(mediaDir, relPath);
+    expect(fs.existsSync(diskPath)).toBe(true);
+    expect(Buffer.compare(fs.readFileSync(diskPath), payload)).toBe(0);
+
+    await s3Provider.deleteObject(s3Rule, relPath, {
+      requestFn: fetchAsRequestUrl,
+      secrets: s3Secrets,
+    });
+    expect(fs.existsSync(diskPath)).toBe(false);
+  });
 });

@@ -101,35 +101,35 @@ export const zhCN: Record<TranslationKey, string> = {
   "settings.section.storage": "存储与传输",
   "settings.maxCache.name": "最大本地缓存大小（MiB）",
   "settings.maxCache.desc":
-    "已启用规则文件夹内受管缓存文件的软上限（0 = 不限制，最大 {max} MiB）。超出的最近最少使用（LRU）文件将被脱水为 0 字节占位符；未受管文件、待传输文件以及 10 秒内刚下载或上传的文件会被跳过。当前已使用 {bytes}（共 {count} 个文件）。",
+    "缓存附件软上限（0 = 不限制，最大 {max} MiB），超出部分将脱水为 0 字节占位符。当前已用 {bytes}（{count} 个文件）。",
   "settings.maxCache.trimNow": "立即清理",
   "settings.maxCache.unlimitedNotice": "最大本地缓存大小为 0（不限制）。",
   "settings.maxCache.trimmedNotice": "已清理 {count} 个文件，释放 {bytes}。",
   "settings.maxCache.withinLimitNotice": "本地缓存当前未超过设定上限。",
   "settings.autoUpdateDelay.name": "启动自动刷新延迟（秒）",
   "settings.autoUpdateDelay.desc":
-    "Obsidian 加载完成后静默执行一次占位符刷新（0 = 禁用，最大 {max} 秒；下次启动生效）。会创建缺失的 0 字节占位符、删除失效的 0 字节占位符并检测冲突；不会删除非空的本地文件。",
+    "启动后自动刷新占位符的延迟时间（0 = 禁用，最大 {max} 秒），下次启动生效。",
   "settings.extensions.name": "允许的扩展名",
   "settings.extensions.desc":
-    "允许参与占位符同步、下载、上传、脱水和远程删除的文件扩展名（不含点号，用逗号或空格分隔）。",
-  "settings.chunkSize.name": "Range 分片大小（MiB）",
+    "由本插件管理的文件扩展名（不含点号，逗号或空格分隔）。",
+  "settings.chunkSize.name": "分片大小（MiB）",
   "settings.chunkSize.desc":
-    "大文件每次 HTTP Range 请求的分片大小（{min}–{max} MiB）。",
+    "大文件分片传输的单片大小（{min}–{max} MiB，需后端支持）。",
   "settings.chunkConcurrency.name": "单文件分片并发数",
   "settings.chunkConcurrency.desc":
-    "流式下载大文件时的并发 HTTP Range 请求数（{min}–{max}）。",
+    "大文件分片下载或上传时的并发请求数（{min}–{max}）。",
   "settings.maxConcurrentFiles.name": "最大并发文件数",
   "settings.maxConcurrentFiles.desc":
     "全局同时下载或上传的文件数上限（{min}–{max}）。",
   "settings.allowUpload.name": "允许上传",
   "settings.allowUpload.desc":
-    "自动上传 Obsidian 运行期间新建、移动、重命名或修改的非空附件（离线改动需要手动执行上传命令）。仅当远程版本与本地基线一致时才会快进更新已有远程文件；冲突绝不会自动覆盖。禁用后会暂停排队中的上传，但不会取消正在进行的上传。",
+    "自动上传新建、移动或修改的附件。冲突不会自动覆盖；禁用后会暂停排队中的上传。",
   "settings.maxUploadSize.name": "最大上传文件大小（MiB）",
   "settings.maxUploadSize.desc":
-    "允许上传的单个本地文件上限（{min}–{max} MiB）。超过此上限的文件将保留在本地并受保护。",
+    "单个上传文件的大小上限（{min}–{max} MiB），超出部分仅保留在本地。",
   "settings.maxNonRangeFallback.name": "非 Range 回退上限（MiB）",
   "settings.maxNonRangeFallback.desc":
-    "当服务器忽略 Range 并返回 HTTP 200 完整响应体时允许接受的最大文件大小（{min}–{max} MiB）。",
+    "服务器不支持 Range 请求时允许直接下载的最大文件大小（{min}–{max} MiB）。",
   "settings.failureCooldown.name": "失败重试冷却时间（秒）",
   "settings.failureCooldown.desc":
     "占位符下载失败后，下次浏览时允许重试前的最短等待时间（{min}–{max} 秒）。",
@@ -167,7 +167,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "settings.rule.provider.s3": "S3 兼容",
   "settings.rule.customHeaders.name": "自定义请求头",
   "settings.rule.customHeaders.desc":
-    "随每次请求发送的可选额外 HTTP 请求头。值会以明文保存在 data.json 中。",
+    "随请求发送的额外 HTTP 请求头（以明文保存在 data.json 中）。",
   "settings.rule.customHeaders.add": "添加请求头",
   "settings.rule.customHeaders.namePlaceholder": "请求头名称",
   "settings.rule.customHeaders.valuePlaceholder": "请求头值",
@@ -184,7 +184,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "settings.webdav.username.name": "用户名",
   "settings.webdav.password.name": "密码",
   "settings.webdav.password.desc":
-    "存储在 Obsidian SecretStorage 中（不会保存到 data.json）。",
+    "保存在 Obsidian SecretStorage 中。",
 
   // S3 fields
   "settings.s3.endpoint.name": "Endpoint URL",
@@ -194,16 +194,16 @@ export const zhCN: Record<TranslationKey, string> = {
   "settings.s3.bucket.name": "存储桶（Bucket）",
   "settings.s3.prefix.name": "前缀（可选）",
   "settings.s3.prefix.desc":
-    "存储桶内映射到本地文件夹的可选路径前缀（留空表示根目录）。",
+    "存储桶内的可选路径前缀（留空表示根目录）。",
   "settings.s3.accessKeyId.name": "Access Key ID",
   "settings.s3.accessKeyId.desc":
-    "需要列表和读取权限；如果开启了「允许上传」，还需写入和删除权限。",
+    "需要列表与读取权限；开启上传时还需写入与删除权限。",
   "settings.s3.secretAccessKey.name": "Secret Access Key",
   "settings.s3.secretAccessKey.desc":
-    "存储在 Obsidian SecretStorage 中（不会保存到 data.json）。",
+    "保存在 Obsidian SecretStorage 中。",
   "settings.s3.sessionToken.name": "Session Token（可选）",
   "settings.s3.sessionToken.desc":
-    "可选的临时 STS 会话令牌，存储在 Obsidian SecretStorage 中。",
+    "可选的临时 STS 令牌，保存在 Obsidian SecretStorage 中。",
   "settings.s3.pathStyle.name": "路径风格寻址（Path-style）",
   "settings.s3.pathStyle.desc":
     "使用 endpoint/bucket/key 而不是 bucket.endpoint/key。",

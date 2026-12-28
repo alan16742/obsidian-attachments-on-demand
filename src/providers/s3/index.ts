@@ -1,17 +1,21 @@
-import { ConcurrencyLimiter } from "../../core/concurrency-limiter";
 import {
   buildRemoteVersion,
-  buildS3BucketBaseUrl,
-  buildS3ObjectUrl,
   errorMessage,
   getParentRelativeDir,
   isExtensionAllowed,
   isSafeRelativePath,
-  normalizeS3Prefix,
   trimSlashes,
 } from "../../core/rules";
-import { redactRuleSecrets, type SecretResolver } from "../../core/secrets";
+import type { SecretResolver } from "../../core/secrets";
 import type { S3Rule } from "../../core/types";
+import { redactRuleSecrets } from "../descriptors";
+import {
+  buildS3BucketBaseUrl,
+  buildS3ObjectUrl,
+  encodeS3PathSegments,
+  normalizeS3Bucket,
+  normalizeS3Prefix,
+} from "./meta";
 import {
   deleteObjectsIndividually,
   formatProviderError,
@@ -23,6 +27,7 @@ import {
   toPutObjectResult,
   TransferCancelledError,
 } from "../shared/http";
+import { runMultipartUpload } from "../shared/operations";
 import { computeMd5Base64 } from "../shared/md5";
 import type {
   DeleteObjectsOptions,
@@ -52,9 +57,19 @@ import {
 } from "./xml";
 
 export {
+  buildS3BucketBaseUrl,
+  buildS3ObjectUrl,
+  encodeS3PathSegments,
+  normalizeS3Bucket,
+  normalizeS3Prefix,
+};
+
+export {
   computePayloadSha256Hex,
   EMPTY_PAYLOAD_SHA256,
+  resolveS3Credentials,
   signS3Request,
+  type ResolvedS3Credentials,
   type SignS3RequestOptions,
 } from "./signing";
 export {
@@ -381,140 +396,110 @@ export class S3Provider implements RemoteProvider<S3Rule> {
       1,
       Math.floor(multipart.chunkConcurrency ?? 3),
     );
-    const limiter = new ConcurrencyLimiter(() => concurrency);
 
     ctx.log?.(
       `S3 multipart upload started for ${relativePath}: ${body.byteLength} bytes across ${partCount} part(s) (chunk=${effectiveChunkSize}, concurrency=${concurrency})`,
     );
 
-    const abortQuietly = async (): Promise<void> => {
-      try {
+    return runMultipartUpload<{ partNumber: number; etag: string }>({
+      body,
+      chunkSizeBytes: effectiveChunkSize,
+      partCount,
+      chunkConcurrency: concurrency,
+      isCancelled: ctx.isCancelled,
+      log: ctx.log,
+      rule,
+      secrets: ctx.secrets,
+      abortErrorLabel: `S3 AbortMultipartUpload failed for ${relativePath}`,
+      abort: async () => {
         await providerRequest(
           this,
           rule,
-          {
-            ...ctx,
-            // Always try to abort even when the caller cancelled the upload.
-            isCancelled: () => false,
-          },
+          { ...ctx, isCancelled: () => false },
           {
             url: `${url}?uploadId=${encodedUploadId}`,
             method: "DELETE",
             label: `S3 AbortMultipartUpload ${relativePath}`,
           },
         );
-      } catch (abortErr) {
-        ctx.log?.(
-          `S3 AbortMultipartUpload failed for ${relativePath}:`,
-          redactRuleSecrets(errorMessage(abortErr), rule, ctx.secrets),
+      },
+      uploadPart: async (part) => {
+        const partRes = await providerRequest(this, rule, ctx, {
+          url: `${url}?partNumber=${part.partNumber}&uploadId=${encodedUploadId}`,
+          method: "PUT",
+          body: part.body,
+          contentType: "application/octet-stream",
+          label: `S3 UploadPart ${relativePath} #${part.partNumber}/${partCount}`,
+        });
+        if (!isOkStatus(partRes.status)) {
+          throw formatProviderError(
+            `HTTP ${partRes.status} while uploading part ${part.partNumber} of ${relativePath}`,
+            rule,
+            ctx.secrets,
+          );
+        }
+        const etag = getHeaderIgnoreCase(partRes.headers, "etag")?.trim();
+        if (!etag) {
+          throw formatProviderError(
+            `Missing ETag for part ${part.partNumber} of ${relativePath}`,
+            rule,
+            ctx.secrets,
+          );
+        }
+        return { partNumber: part.partNumber, etag };
+      },
+      finalize: async (uploadedParts) => {
+        uploadedParts.sort((a, b) => a.partNumber - b.partNumber);
+        const xmlBytes = new TextEncoder().encode(
+          buildCompleteMultipartUploadXml(uploadedParts),
         );
-      }
-    };
-
-    try {
-      const partTasks: Array<Promise<{ partNumber: number; etag: string }>> = [];
-      for (let i = 0; i < partCount; i++) {
-        const partNumber = i + 1;
-        const start = i * effectiveChunkSize;
-        const end = Math.min(body.byteLength, start + effectiveChunkSize);
-        const partBody = body.slice(start, end);
-
-        partTasks.push(
-          (async () => {
-            await limiter.acquire();
-            try {
-              if (ctx.isCancelled?.()) {
-                throw new TransferCancelledError();
-              }
-              const partRes = await providerRequest(this, rule, ctx, {
-                url: `${url}?partNumber=${partNumber}&uploadId=${encodedUploadId}`,
-                method: "PUT",
-                body: partBody,
-                contentType: "application/octet-stream",
-                label: `S3 UploadPart ${relativePath} #${partNumber}/${partCount}`,
-              });
-              if (!isOkStatus(partRes.status)) {
-                throw formatProviderError(
-                  `HTTP ${partRes.status} while uploading part ${partNumber} of ${relativePath}`,
-                  rule,
-                  ctx.secrets,
-                );
-              }
-              const etag = getHeaderIgnoreCase(partRes.headers, "etag")?.trim();
-              if (!etag) {
-                throw formatProviderError(
-                  `Missing ETag for part ${partNumber} of ${relativePath}`,
-                  rule,
-                  ctx.secrets,
-                );
-              }
-              return { partNumber, etag };
-            } finally {
-              limiter.release();
-            }
-          })(),
+        const completeBody = xmlBytes.buffer.slice(
+          xmlBytes.byteOffset,
+          xmlBytes.byteOffset + xmlBytes.byteLength,
         );
-      }
+        const completeRes = await providerRequest(this, rule, ctx, {
+          url: `${url}?uploadId=${encodedUploadId}`,
+          method: "POST",
+          body: completeBody,
+          contentType: "application/xml",
+          label: `S3 CompleteMultipartUpload ${relativePath}`,
+        });
+        if (!isOkStatus(completeRes.status)) {
+          throw formatProviderError(
+            `HTTP ${completeRes.status} while completing multipart upload for ${relativePath}`,
+            rule,
+            ctx.secrets,
+          );
+        }
 
-      const uploadedParts = await Promise.all(partTasks);
-      uploadedParts.sort((a, b) => a.partNumber - b.partNumber);
+        const parsed = completeRes.text?.trim()
+          ? parseCompleteMultipartUploadResult(completeRes.text)
+          : {};
+        if (parsed.error) {
+          throw formatProviderError(
+            `S3 CompleteMultipartUpload failed for ${relativePath}: ${parsed.error}`,
+            rule,
+            ctx.secrets,
+          );
+        }
 
-      if (ctx.isCancelled?.()) {
-        throw new TransferCancelledError();
-      }
-
-      const xmlBytes = new TextEncoder().encode(
-        buildCompleteMultipartUploadXml(uploadedParts),
-      );
-      const completeBody = xmlBytes.buffer.slice(
-        xmlBytes.byteOffset,
-        xmlBytes.byteOffset + xmlBytes.byteLength,
-      );
-      const completeRes = await providerRequest(this, rule, ctx, {
-        url: `${url}?uploadId=${encodedUploadId}`,
-        method: "POST",
-        body: completeBody,
-        contentType: "application/xml",
-        label: `S3 CompleteMultipartUpload ${relativePath}`,
-      });
-      if (!isOkStatus(completeRes.status)) {
-        throw formatProviderError(
-          `HTTP ${completeRes.status} while completing multipart upload for ${relativePath}`,
-          rule,
-          ctx.secrets,
-        );
-      }
-
-      const parsed = completeRes.text?.trim()
-        ? parseCompleteMultipartUploadResult(completeRes.text)
-        : {};
-      if (parsed.error) {
-        throw formatProviderError(
-          `S3 CompleteMultipartUpload failed for ${relativePath}: ${parsed.error}`,
-          rule,
-          ctx.secrets,
-        );
-      }
-
-      const etag =
-        parsed.etag ??
-        (getHeaderIgnoreCase(completeRes.headers, "etag")?.trim() || undefined);
-      const lastModified =
-        getHeaderIgnoreCase(completeRes.headers, "last-modified")?.trim() ||
-        undefined;
-      return {
-        etag,
-        lastModified,
-        remoteVersion: buildRemoteVersion({
+        const etag =
+          parsed.etag ??
+          (getHeaderIgnoreCase(completeRes.headers, "etag")?.trim() || undefined);
+        const lastModified =
+          getHeaderIgnoreCase(completeRes.headers, "last-modified")?.trim() ||
+          undefined;
+        return {
           etag,
-          size: body.byteLength,
           lastModified,
-        }),
-      };
-    } catch (err) {
-      await abortQuietly();
-      throw err;
-    }
+          remoteVersion: buildRemoteVersion({
+            etag,
+            size: body.byteLength,
+            lastModified,
+          }),
+        };
+      },
+    });
   }
 
   async deleteObject(

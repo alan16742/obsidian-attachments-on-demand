@@ -160,6 +160,7 @@ export const zhCN: Record<TranslationKey, string> = {
     "此规则下有 {count} 个待上传任务。修改文件夹或远程目标可能导致排队任务被阻塞或路由错误。",
   "settings.rule.editPendingWarning.other":
     "此规则下有 {count} 个待上传任务。修改文件夹或远程目标可能导致排队任务被阻塞或路由错误。",
+  "settings.rule.incomplete": "规则配置不完整：请填写带 * 号的必填项。",
   "settings.rule.enabled": "启用",
   "settings.rule.localFolder.name": "本地文件夹",
   "settings.rule.localFolder.desc": "存放 0 字节占位符的库内相对文件夹路径。",
@@ -207,6 +208,20 @@ export const zhCN: Record<TranslationKey, string> = {
   "settings.s3.pathStyle.name": "路径风格寻址（Path-style）",
   "settings.s3.pathStyle.desc":
     "使用 endpoint/bucket/key 而不是 bucket.endpoint/key。",
+
+  // OpenList fields
+  "settings.openlist.baseUrl.name": "OpenList 地址",
+  "settings.openlist.baseUrl.desc":
+    "OpenList 服务的基础 URL（不要包含末尾的 /d 或 /api）。",
+  "settings.openlist.remotePath.name": "远程路径",
+  "settings.openlist.remotePath.desc":
+    "OpenList 内的挂载目录路径（例如 /assets）。",
+  "settings.openlist.token.name": "API Token",
+  "settings.openlist.token.desc":
+    "OpenList 后台的静态 API Token（以原始 Authorization 请求头发送），保存在 Obsidian SecretStorage 中。",
+  "settings.openlist.password.name": "目录密码（可选）",
+  "settings.openlist.password.desc":
+    "可选的 OpenList 目录访问密码，保存在 Obsidian SecretStorage 中。",
 
   // Command / action notices & dialogs
   "action.staleCopy.one":

@@ -1,10 +1,13 @@
 import { requestUrl, type TFile, type Vault } from "obsidian";
-import { getProviderForRule, type RequestUrlFn } from "../providers";
+import {
+  getProviderForRule,
+  redactRuleSecrets,
+  type RequestUrlFn,
+} from "../providers";
 import type { RemoteEntry } from "../providers/types";
 import { errorMessage, iterRuleFiles, normalizeFolder } from "../core/rules";
 import {
   EMPTY_SECRET_RESOLVER,
-  redactRuleSecrets,
   type SecretResolver,
 } from "../core/secrets";
 import type { FolderRule, SyncRuleSummary } from "../core/types";

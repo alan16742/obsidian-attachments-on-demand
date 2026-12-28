@@ -1,12 +1,13 @@
 import type { Vault } from "obsidian";
 import {
+  redactRuleSecrets,
   TransferCancelledError,
   type ObjectTransferContext,
   type RemoteObjectStat,
   type RemoteProvider,
 } from "../providers";
 import { errorMessage, getParentRelativeDir, normalizeFolder } from "../core/rules";
-import { redactRuleSecrets, type SecretResolver } from "../core/secrets";
+import type { SecretResolver } from "../core/secrets";
 import type { FolderRule } from "../core/types";
 import type { PendingUploadRecord } from "./types";
 

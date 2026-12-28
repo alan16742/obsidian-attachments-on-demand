@@ -9,14 +9,16 @@ import {
   type DownloadProgress,
 } from "./downloader";
 import {
-  buildRemoteUrlForRule,
   errorMessage,
   findLongestMatchingRule,
   getLowerExtension,
   isExtensionAllowed,
-  resolveRemoteTarget,
 } from "../core/rules";
-import type { RequestUrlFn } from "../providers";
+import {
+  buildRemoteUrlForRule,
+  resolveRemoteTarget,
+  type RequestUrlFn,
+} from "../providers";
 import {
   createObsidianSecretResolver,
   type SecretResolver,

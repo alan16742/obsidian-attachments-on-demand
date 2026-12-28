@@ -1,13 +1,11 @@
 import { TFile, TFolder, type App, type TAbstractFile, type Vault } from "obsidian";
 import {
-  buildRemoteUrlForRule,
   errorMessage,
   findMatchingRuleForFolder,
   isExtensionAllowed,
   isInsideTempDir,
   iterRuleFiles,
   normalizeFolder,
-  resolveRemoteTarget,
 } from "../core/rules";
 import type { SecretResolver } from "../core/secrets";
 import type {
@@ -15,7 +13,9 @@ import type {
   FolderRule,
 } from "../core/types";
 import {
+  buildRemoteUrlForRule,
   getProviderForRule,
+  resolveRemoteTarget,
   type RequestUrlFn,
 } from "../providers";
 import type { StaleRemoteCopyRecord } from "./types";

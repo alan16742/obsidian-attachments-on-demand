@@ -8,12 +8,12 @@ import type {
   S3Rule,
   WebDavRule,
 } from "../src/core/types";
+import { getProviderForRule } from "../src/providers";
 import {
   buildS3DeleteObjectsXml,
-  computeMd5Base64,
-  getProviderForRule,
   parseDeleteObjectsXml,
-} from "../src/providers";
+} from "../src/providers/s3";
+import { computeMd5Base64 } from "../src/providers/shared/md5";
 import {
   countReferencingNotes,
   executeDeleteStaleRemoteCopies,

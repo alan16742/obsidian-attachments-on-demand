@@ -7,16 +7,19 @@ import {
 } from "obsidian";
 import { ConcurrencyLimiter } from "../core/concurrency-limiter";
 import { t } from "../i18n";
-import { getProviderForRule, type RequestUrlFn } from "../providers";
+import {
+  getProviderForRule,
+  redactRuleSecrets,
+  resolveRemoteTarget,
+  type RequestUrlFn,
+} from "../providers";
 import {
   isExtensionAllowed,
   iterRuleFiles,
   normalizeFolder,
-  resolveRemoteTarget,
 } from "../core/rules";
 import {
   createObsidianSecretResolver,
-  redactRuleSecrets,
   type SecretResolver,
 } from "../core/secrets";
 import type {

@@ -1,8 +1,4 @@
-import type {
-  FolderRule,
-  ResolvedRemoteTarget,
-  S3Rule,
-} from "./types";
+import type { FolderRule } from "./types";
 
 export const RULE_TMP_DIR_NAME = ".aod-tmp";
 
@@ -121,62 +117,6 @@ export function encodePathSegments(relativePath: string): string {
     .join("/");
 }
 
-export function encodeS3PathSegments(path: string): string {
-  return path
-    .split("/")
-    .filter((seg) => seg.length > 0)
-    .map((seg) =>
-      encodeURIComponent(seg).replace(
-        /[!'()*]/g,
-        (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
-      ),
-    )
-    .join("/");
-}
-
-export function normalizeS3Bucket(bucket: string): string {
-  return trimSlashes(bucket.trim());
-}
-
-export function normalizeS3Prefix(prefix: string): string {
-  return normalizeFolder(prefix);
-}
-
-/**
- * Builds the bucket base URL for an S3 rule, supporting both path-style
- * (endpoint/bucket) and virtual-host style (bucket.endpoint).
- * Returns "" if endpoint or bucket is invalid.
- */
-export function buildS3BucketBaseUrl(rule: S3Rule): string {
-  const endpoint = normalizeBaseUrl(rule.endpoint);
-  const bucket = normalizeS3Bucket(rule.bucket);
-  if (!endpoint || !bucket || /[\\/\s?#]/.test(bucket)) {
-    return "";
-  }
-  const parsed = new URL(endpoint);
-  const basePath = parsed.pathname.replace(/\/+$/, "");
-  if (rule.pathStyle) {
-    return `${parsed.origin}${basePath}/${encodeS3PathSegments(bucket)}`;
-  }
-  // Virtual-host style cannot prepend subdomain to IPv6 bracket literals or bucket with ':'
-  if (parsed.hostname.startsWith("[") || bucket.includes(":")) {
-    return "";
-  }
-  return `${parsed.protocol}//${bucket}.${parsed.host}${basePath}`;
-}
-
-export function buildS3ObjectUrl(rule: S3Rule, relativePath: string): string {
-  const bucketBase = buildS3BucketBaseUrl(rule);
-  if (!bucketBase) return "";
-  const prefix = normalizeS3Prefix(rule.prefix);
-  const key = prefix ? `${prefix}/${relativePath}` : relativePath;
-  return `${bucketBase}/${encodeS3PathSegments(key)}`;
-}
-
-export function isS3Rule(rule: FolderRule): rule is S3Rule {
-  return rule.provider === "s3";
-}
-
 export function normalizeEtag(etag: string | undefined): string | undefined {
   if (!etag) return undefined;
   const trimmed = etag
@@ -233,7 +173,7 @@ export function isFileOwnedByRule(
   allRules?: FolderRule[],
 ): boolean {
   if (!allRules || allRules.length === 0) return true;
-  const owner = resolveRemoteTarget(filePath, allRules);
+  const owner = findLongestMatchingRule(filePath, allRules);
   return !owner || owner.rule.id === rule.id;
 }
 
@@ -260,18 +200,6 @@ export function* iterRuleFiles<T extends { path: string }>(
     }
     yield { file, prefix };
   }
-}
-
-export function buildRemoteUrlForRule(
-  rule: FolderRule,
-  relativePath: string,
-): string {
-  if (isS3Rule(rule)) {
-    return buildS3ObjectUrl(rule, relativePath);
-  }
-  const baseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
-  if (!baseUrl) return "";
-  return `${baseUrl}/${encodePathSegments(relativePath)}`;
 }
 
 /**
@@ -318,25 +246,4 @@ export function findMatchingRuleForFolder(
   const normalized = normalizeFolder(folderPath);
   if (!normalized || isInsideTempDir(normalized)) return null;
   return findLongestMatchingRule(`${normalized}/_`, rules)?.rule ?? null;
-}
-
-/**
- * Matches a vault-relative file path against enabled FolderRules using
- * longest localFolder prefix match, and derives its deterministic remote URL.
- */
-export function resolveRemoteTarget(
-  filePath: string,
-  rules: FolderRule[],
-): ResolvedRemoteTarget | null {
-  const matched = findLongestMatchingRule(filePath, rules);
-  if (!matched) return null;
-
-  const remoteUrl = buildRemoteUrlForRule(matched.rule, matched.relativePath);
-  if (!remoteUrl) return null;
-
-  return {
-    rule: matched.rule,
-    relativePath: matched.relativePath,
-    remoteUrl,
-  };
 }

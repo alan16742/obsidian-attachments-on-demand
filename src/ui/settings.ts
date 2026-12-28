@@ -12,11 +12,15 @@ import { confirmDialog } from "./confirm-modal";
 import { t, tn } from "../i18n";
 import type AttachmentsOnDemandPlugin from "../main";
 import {
+  getProviderDescriptor,
+  isRuleSecretMissing,
+  isSupportedProviderId,
+  PROVIDER_DESCRIPTORS,
+} from "../providers/descriptors";
+import {
   formatBytes,
   normalizeExtension,
   normalizeFolder,
-  normalizeS3Bucket,
-  normalizeS3Prefix,
 } from "../core/rules";
 import {
   createDefaultRule,
@@ -24,23 +28,23 @@ import {
   DEFAULT_SETTINGS,
   generateRuleId,
   getRuleConfigWarning,
+  GLOBAL_SETTING_SPECS,
   NUMERIC_SETTINGS,
   sanitizeSettings,
   type BooleanSettingKey,
   type NumericSettingKey,
 } from "../core/settings";
-import type {
-  FolderRule,
-  RemoteProviderId,
-  S3Rule,
-  WebDavRule,
-} from "../core/types";
+import type { FolderRule, RemoteProviderId } from "../core/types";
 
 export { DEFAULT_EXTENSIONS, DEFAULT_SETTINGS, sanitizeSettings };
 
 export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   private readonly plugin: AttachmentsOnDemandPlugin;
   private readonly ruleWarningEls = new Map<string, HTMLElement>();
+  private readonly ruleFieldCheckers = new Map<
+    string,
+    Array<(rule: FolderRule) => void>
+  >();
   private readonly editedMappingRuleIds = new Set<string>();
 
   constructor(app: App, plugin: AttachmentsOnDemandPlugin) {
@@ -52,6 +56,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     this.ruleWarningEls.clear();
+    this.ruleFieldCheckers.clear();
 
     containerEl
       .createDiv({ cls: "aod-warning-box" })
@@ -136,70 +141,35 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       }),
     );
 
-    this.addNumericSetting(
-      containerEl,
-      t("settings.autoUpdateDelay.name"),
-      ({ max }) => t("settings.autoUpdateDelay.desc", { max }),
-      "autoUpdateDelaySeconds",
-      { emptyValue: 0 },
-    );
-
-    new Setting(containerEl)
-      .setName(t("settings.extensions.name"))
-      .setDesc(t("settings.extensions.desc"))
-      .addTextArea((text) => {
-        text
-          .setPlaceholder(DEFAULT_EXTENSIONS.join(", "))
-          .setValue(this.plugin.settings.extensions.join(", "))
-          .onChange(async (value) => {
-            this.plugin.settings.extensions = Array.from(
-              new Set(
-                value
-                  .split(/[,\s]+/)
-                  .map(normalizeExtension)
-                  .filter(Boolean),
-              ),
-            );
-            await this.plugin.saveSettings();
+    this.renderSettingGroup(containerEl, "storage", (key) => {
+      if (key === "autoUpdateDelaySeconds") {
+        new Setting(containerEl)
+          .setName(t("settings.extensions.name"))
+          .setDesc(t("settings.extensions.desc"))
+          .addTextArea((text) => {
+            text
+              .setPlaceholder(DEFAULT_EXTENSIONS.join(", "))
+              .setValue(this.plugin.settings.extensions.join(", "))
+              .onChange(async (value) => {
+                this.plugin.settings.extensions = Array.from(
+                  new Set(
+                    value
+                      .split(/[,\s]+/)
+                      .map(normalizeExtension)
+                      .filter(Boolean),
+                  ),
+                );
+                await this.plugin.saveSettings();
+              });
+            text.inputEl.rows = 3;
+            text.inputEl.style.width = "100%";
           });
-        text.inputEl.rows = 3;
-        text.inputEl.style.width = "100%";
-      });
-
-    this.addNumericSetting(containerEl, t("settings.chunkSize.name"), (b) => t("settings.chunkSize.desc", b), "chunkSizeMB");
-    this.addNumericSetting(containerEl, t("settings.chunkConcurrency.name"), (b) => t("settings.chunkConcurrency.desc", b), "chunkConcurrency");
-    this.addNumericSetting(containerEl, t("settings.maxConcurrentFiles.name"), (b) => t("settings.maxConcurrentFiles.desc", b), "maxConcurrentFiles");
-
-    this.addToggleSetting(
-      containerEl,
-      t("settings.allowUpload.name"),
-      t("settings.allowUpload.desc"),
-      "allowUpload",
-      () => this.display(),
-    );
-
-    if (this.plugin.settings.allowUpload) {
-      this.addNumericSetting(containerEl, t("settings.maxUploadSize.name"), (b) => t("settings.maxUploadSize.desc", b), "maxUploadSizeMB");
-    }
-
-    this.addNumericSetting(containerEl, t("settings.maxNonRangeFallback.name"), (b) => t("settings.maxNonRangeFallback.desc", b), "maxNonRangeFallbackMB");
-    this.addNumericSetting(containerEl, t("settings.failureCooldown.name"), (b) => t("settings.failureCooldown.desc", b), "failureCooldownSeconds");
+      }
+    });
 
     containerEl.createEl("h3", { text: t("settings.section.diagnostics") });
 
-    this.addToggleSetting(
-      containerEl,
-      t("settings.showErrorNotices.name"),
-      t("settings.showErrorNotices.desc"),
-      "showErrorNotices",
-    );
-
-    this.addToggleSetting(
-      containerEl,
-      t("settings.debugLogging.name"),
-      t("settings.debugLogging.desc"),
-      "debugLogging",
-    );
+    this.renderSettingGroup(containerEl, "diagnostics");
 
     new Setting(containerEl)
       .setName(t("settings.retryFailed.name"))
@@ -214,6 +184,37 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           );
         }),
       );
+  }
+
+  private renderSettingGroup(
+    containerEl: HTMLElement,
+    section: "storage" | "diagnostics",
+    afterKey?: (key: NumericSettingKey | BooleanSettingKey) => void,
+  ): void {
+    for (const spec of GLOBAL_SETTING_SPECS) {
+      if (spec.section !== section) continue;
+      if (spec.when && !spec.when(this.plugin.settings)) continue;
+      if (spec.kind === "numeric") {
+        const key = spec.key as NumericSettingKey;
+        this.addNumericSetting(
+          containerEl,
+          spec.name(),
+          (bounds) => spec.desc(bounds),
+          key,
+          spec.emptyValue !== undefined ? { emptyValue: spec.emptyValue } : {},
+        );
+      } else {
+        const key = spec.key as BooleanSettingKey;
+        this.addToggleSetting(
+          containerEl,
+          spec.name(),
+          spec.desc(),
+          key,
+          spec.redisplay ? () => this.display() : undefined,
+        );
+      }
+      afterKey?.(spec.key);
+    }
   }
 
   private addNumericSetting(
@@ -283,6 +284,10 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   }
 
   private syncRuleWarning(rule: FolderRule): void {
+    const checkers = this.ruleFieldCheckers.get(rule.id);
+    if (checkers) {
+      for (const check of checkers) check(rule);
+    }
     const el = this.ruleWarningEls.get(rule.id);
     if (!el) return;
     const parts: string[] = [];
@@ -322,6 +327,41 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     });
   }
 
+  private registerFieldValidator<R extends FolderRule>(
+    ruleId: string,
+    settingEl: HTMLElement,
+    initialRule: R,
+    isInvalid: (rule: R) => boolean,
+  ): void {
+    const update = (rule: FolderRule): void => {
+      const invalid = isInvalid(rule as R);
+      settingEl.toggleClass("aod-field-invalid", invalid);
+      const control = settingEl.querySelector("input, .combobox-button");
+      if (control) {
+        if (invalid) {
+          control.setAttribute("aria-invalid", "true");
+        } else {
+          control.removeAttribute("aria-invalid");
+        }
+      }
+    };
+    let list = this.ruleFieldCheckers.get(ruleId);
+    if (!list) {
+      list = [];
+      this.ruleFieldCheckers.set(ruleId, list);
+    }
+    list.push(update);
+    update(initialRule);
+  }
+
+  private markRequired(setting: Setting): void {
+    setting.nameEl.createSpan({
+      cls: "aod-required-mark",
+      text: " *",
+      attr: { "aria-hidden": "true" },
+    });
+  }
+
   private addRuleTextField<
     R extends FolderRule,
     K extends { [P in keyof R]: R[P] extends string | undefined ? P : never }[keyof R],
@@ -336,10 +376,13 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       transform?: (val: string) => string;
       fullWidth?: boolean;
       mappingField?: boolean;
+      required?: boolean;
+      isInvalid?: (rule: R) => boolean;
       onInput?: (val: string) => void;
     },
   ): void {
     const setting = new Setting(card).setName(opts.name);
+    if (opts.required) this.markRequired(setting);
     if (opts.desc) setting.setDesc(opts.desc);
     setting.addText((text) => {
       text
@@ -357,19 +400,28 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         });
       if (opts.fullWidth) text.inputEl.style.width = "100%";
     });
+    if (opts.isInvalid) {
+      this.registerFieldValidator(rule.id, setting.settingEl, rule, opts.isInvalid);
+    }
   }
 
   private addRuleSecretField<
     R extends FolderRule,
-    K extends { [P in keyof R]: R[P] extends string | undefined ? P : never }[keyof R],
+    K extends { [P in keyof R]: R[P] extends string | undefined ? P : never }[keyof R] &
+      `${string}SecretId`,
   >(
     card: HTMLElement,
     rule: R,
     key: K,
     name: string,
     desc: string,
+    required?: boolean,
+    isInvalid?: (rule: R) => boolean,
   ): void {
-    new Setting(card)
+    const secretSpec = getProviderDescriptor(rule).secretFields.find(
+      (f) => f.key === key,
+    );
+    const setting = new Setting(card)
       .setName(name)
       .setDesc(desc)
       .addComponent((el) =>
@@ -381,6 +433,15 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
             }),
           ),
       );
+    if (required || secretSpec?.required) this.markRequired(setting);
+    this.registerFieldValidator(
+      rule.id,
+      setting.settingEl,
+      rule,
+      (r) =>
+        isRuleSecretMissing(r, key, this.plugin.secrets) ||
+        Boolean(isInvalid?.(r)),
+    );
   }
 
   private addRuleToggleField<
@@ -414,7 +475,8 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     const ruleId = rule.id;
     const card = containerEl.createDiv({ cls: "aod-rule-card" });
     const header = card.createDiv({ cls: "aod-rule-header" });
-    const providerTag = rule.provider === "s3" ? "[S3]" : "[WebDAV]";
+    const descriptor = getProviderDescriptor(rule);
+    const providerTag = descriptor.tag;
     const titleEl = header.createSpan({
       text: `${providerTag} ${rule.localFolder || t("settings.rule.defaultTitle", { index: index + 1 })}`,
     });
@@ -462,9 +524,11 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     this.addRuleTextField(card, rule, "localFolder", {
       name: t("settings.rule.localFolder.name"),
       desc: t("settings.rule.localFolder.desc"),
-      placeholder: "_ignore/assets",
+      placeholder: "assets",
       transform: normalizeFolder,
       mappingField: true,
+      required: true,
+      isInvalid: (r) => !normalizeFolder(r.localFolder),
       onInput: (normalized) => {
         titleEl.setText(
           `${providerTag} ${normalized || t("settings.rule.defaultTitle", { index: index + 1 })}`,
@@ -474,36 +538,65 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
 
     new Setting(card)
       .setName(t("settings.rule.provider.name"))
-      .addDropdown((dropdown) =>
-        dropdown
-          .addOption("webdav", "WebDAV")
-          .addOption("s3", t("settings.rule.provider.s3"))
-          .setValue(rule.provider)
-          .onChange(async (val) => {
-            const nextProvider: RemoteProviderId =
-              val === "s3" ? "s3" : "webdav";
-            const idx = this.plugin.settings.rules.findIndex(
-              (r) => r.id === ruleId,
-            );
-            if (idx >= 0) {
-              const curr = this.plugin.settings.rules[idx];
-              if (curr.provider !== nextProvider) {
-                this.plugin.settings.rules[idx] = createDefaultRule(
-                  nextProvider,
-                  curr.id,
-                  curr,
-                );
-                await this.plugin.saveSettings();
-                this.display();
-              }
+      .addDropdown((dropdown) => {
+        for (const [id, desc] of Object.entries(PROVIDER_DESCRIPTORS) as Array<
+          [RemoteProviderId, (typeof PROVIDER_DESCRIPTORS)[RemoteProviderId]]
+        >) {
+          dropdown.addOption(id, desc.label());
+        }
+        dropdown.setValue(rule.provider).onChange(async (val) => {
+          if (!isSupportedProviderId(val)) return;
+          const idx = this.plugin.settings.rules.findIndex(
+            (r) => r.id === ruleId,
+          );
+          if (idx >= 0) {
+            const curr = this.plugin.settings.rules[idx];
+            if (curr.provider !== val) {
+              this.plugin.settings.rules[idx] = createDefaultRule(
+                val,
+                curr.id,
+                curr,
+              );
+              await this.plugin.saveSettings();
+              this.display();
             }
-          }),
-      );
+          }
+        });
+      });
 
-    if (rule.provider === "s3") {
-      this.renderS3Fields(card, rule);
-    } else {
-      this.renderWebDavFields(card, rule);
+    for (const field of descriptor.fields) {
+      if (field.when && !field.when(rule)) continue;
+      if (field.kind === "text") {
+        this.addRuleTextField(card, rule, field.key, {
+          name: field.name(),
+          desc: field.desc?.(),
+          placeholder: field.placeholder,
+          transform: field.transform,
+          fullWidth: field.fullWidth,
+          mappingField: field.mappingField,
+          required: field.required,
+          isInvalid: field.isInvalid,
+        });
+      } else if (field.kind === "secret") {
+        this.addRuleSecretField(
+          card,
+          rule,
+          field.key,
+          field.name(),
+          field.desc(),
+          field.required,
+          field.isInvalid,
+        );
+      } else {
+        this.addRuleToggleField(
+          card,
+          rule,
+          field.key,
+          field.name(),
+          field.desc?.(),
+          field.redisplay,
+        );
+      }
     }
 
     const headerRows = Object.entries(rule.customHeaders).map(
@@ -594,95 +687,6 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           btn.setDisabled(false);
         }
       }),
-    );
-  }
-
-  private renderWebDavFields(card: HTMLElement, rule: WebDavRule): void {
-    this.addRuleTextField(card, rule, "remoteBaseUrl", {
-      name: t("settings.webdav.remoteBaseUrl.name"),
-      desc: t("settings.webdav.remoteBaseUrl.desc"),
-      placeholder: "https://example.com/dav/assets",
-      transform: (v) => v.trim().replace(/\/+$/, ""),
-      fullWidth: true,
-      mappingField: true,
-    });
-
-    this.addRuleToggleField(
-      card,
-      rule,
-      "useBasicAuth",
-      t("settings.webdav.useBasicAuth.name"),
-      t("settings.webdav.useBasicAuth.desc"),
-      true,
-    );
-
-    if (rule.useBasicAuth) {
-      this.addRuleTextField(card, rule, "username", {
-        name: t("settings.webdav.username.name"),
-        placeholder: "username",
-        transform: (v) => v,
-      });
-      this.addRuleSecretField(
-        card,
-        rule,
-        "passwordSecretId",
-        t("settings.webdav.password.name"),
-        t("settings.webdav.password.desc"),
-      );
-    }
-  }
-
-  private renderS3Fields(card: HTMLElement, rule: S3Rule): void {
-    this.addRuleTextField(card, rule, "endpoint", {
-      name: t("settings.s3.endpoint.name"),
-      placeholder: "https://s3.us-east-1.amazonaws.com",
-      transform: (v) => v.trim().replace(/\/+$/, ""),
-      fullWidth: true,
-      mappingField: true,
-    });
-    this.addRuleTextField(card, rule, "region", {
-      name: t("settings.s3.region.name"),
-      desc: t("settings.s3.region.desc"),
-      placeholder: "us-east-1",
-    });
-    this.addRuleTextField(card, rule, "bucket", {
-      name: t("settings.s3.bucket.name"),
-      placeholder: "my-attachments",
-      transform: normalizeS3Bucket,
-      mappingField: true,
-    });
-    this.addRuleTextField(card, rule, "prefix", {
-      name: t("settings.s3.prefix.name"),
-      desc: t("settings.s3.prefix.desc"),
-      placeholder: "vault/assets",
-      transform: normalizeS3Prefix,
-      mappingField: true,
-    });
-    this.addRuleTextField(card, rule, "accessKeyId", {
-      name: t("settings.s3.accessKeyId.name"),
-      desc: t("settings.s3.accessKeyId.desc"),
-      placeholder: "AKIA...",
-    });
-    this.addRuleSecretField(
-      card,
-      rule,
-      "secretAccessKeySecretId",
-      t("settings.s3.secretAccessKey.name"),
-      t("settings.s3.secretAccessKey.desc"),
-    );
-    this.addRuleSecretField(
-      card,
-      rule,
-      "sessionTokenSecretId",
-      t("settings.s3.sessionToken.name"),
-      t("settings.s3.sessionToken.desc"),
-    );
-    this.addRuleToggleField(
-      card,
-      rule,
-      "pathStyle",
-      t("settings.s3.pathStyle.name"),
-      t("settings.s3.pathStyle.desc"),
     );
   }
 }

@@ -1,10 +1,10 @@
 import { TFile, type App } from "obsidian";
 import {
-  buildRemoteUrlForRule,
   buildRemoteVersion,
   isStrongRemoteVersion,
   normalizeFolder,
 } from "../core/rules";
+import { buildRemoteUrlForRule } from "../providers";
 import type { LruManagedEntry, UploadQueueStore } from "../storage";
 import type { FolderRule } from "../core/types";
 import type { InternalWriteSuppressor } from "../core/write-suppressor";

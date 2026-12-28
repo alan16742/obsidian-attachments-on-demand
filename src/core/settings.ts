@@ -1,11 +1,16 @@
+import { t } from "../i18n";
 import {
-  buildS3BucketBaseUrl,
-  normalizeBaseUrl,
-  normalizeExtension,
-  normalizeFolder,
-  normalizeS3Bucket,
-  normalizeS3Prefix,
-} from "./rules";
+  getProviderDescriptor,
+  hasMissingRuleSecrets,
+  isSupportedProviderId,
+  PROVIDER_DESCRIPTORS,
+} from "../providers/descriptors";
+import {
+  readString,
+  readTrimmed,
+  type BaseRuleFields,
+} from "../providers/shared/descriptor";
+import { normalizeExtension, normalizeFolder } from "./rules";
 import type {
   AttachmentsOnDemandSettings,
   FolderRule,
@@ -53,6 +58,93 @@ export type BooleanSettingKey =
   | "showErrorNotices"
   | "debugLogging";
 
+export interface GlobalSettingSpec<K extends NumericSettingKey | BooleanSettingKey = NumericSettingKey | BooleanSettingKey> {
+  key: K;
+  section: "storage" | "diagnostics";
+  kind: K extends NumericSettingKey ? "numeric" : "boolean";
+  name: () => string;
+  desc: (bounds?: { min: number; max: number }) => string;
+  emptyValue?: number;
+  redisplay?: boolean;
+  when?: (settings: AttachmentsOnDemandSettings) => boolean;
+}
+
+export const GLOBAL_SETTING_SPECS: ReadonlyArray<GlobalSettingSpec> = [
+  {
+    key: "autoUpdateDelaySeconds",
+    section: "storage",
+    kind: "numeric",
+    emptyValue: 0,
+    name: () => t("settings.autoUpdateDelay.name"),
+    desc: (b) => t("settings.autoUpdateDelay.desc", { max: b!.max }),
+  },
+  {
+    key: "chunkSizeMB",
+    section: "storage",
+    kind: "numeric",
+    name: () => t("settings.chunkSize.name"),
+    desc: (b) => t("settings.chunkSize.desc", b!),
+  },
+  {
+    key: "chunkConcurrency",
+    section: "storage",
+    kind: "numeric",
+    name: () => t("settings.chunkConcurrency.name"),
+    desc: (b) => t("settings.chunkConcurrency.desc", b!),
+  },
+  {
+    key: "maxConcurrentFiles",
+    section: "storage",
+    kind: "numeric",
+    name: () => t("settings.maxConcurrentFiles.name"),
+    desc: (b) => t("settings.maxConcurrentFiles.desc", b!),
+  },
+  {
+    key: "allowUpload",
+    section: "storage",
+    kind: "boolean",
+    redisplay: true,
+    name: () => t("settings.allowUpload.name"),
+    desc: () => t("settings.allowUpload.desc"),
+  },
+  {
+    key: "maxUploadSizeMB",
+    section: "storage",
+    kind: "numeric",
+    name: () => t("settings.maxUploadSize.name"),
+    desc: (b) => t("settings.maxUploadSize.desc", b!),
+    when: (s) => s.allowUpload,
+  },
+  {
+    key: "maxNonRangeFallbackMB",
+    section: "storage",
+    kind: "numeric",
+    name: () => t("settings.maxNonRangeFallback.name"),
+    desc: (b) => t("settings.maxNonRangeFallback.desc", b!),
+  },
+  {
+    key: "failureCooldownSeconds",
+    section: "storage",
+    kind: "numeric",
+    name: () => t("settings.failureCooldown.name"),
+    desc: (b) => t("settings.failureCooldown.desc", b!),
+  },
+  {
+    key: "showErrorNotices",
+    section: "diagnostics",
+    kind: "boolean",
+    name: () => t("settings.showErrorNotices.name"),
+    desc: () => t("settings.showErrorNotices.desc"),
+  },
+  {
+    key: "debugLogging",
+    section: "diagnostics",
+    kind: "boolean",
+    name: () => t("settings.debugLogging.name"),
+    desc: () => t("settings.debugLogging.desc"),
+  },
+];
+
 export const DEFAULT_SETTINGS: AttachmentsOnDemandSettings = {
   rules: [],
   extensions: [...DEFAULT_EXTENSIONS],
@@ -74,23 +166,6 @@ function clampSetting(val: unknown, key: NumericSettingKey): number {
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(min, Math.min(max, Math.round(num)));
-}
-
-function readString(raw: Record<string, unknown>, key: string): string {
-  return typeof raw[key] === "string" ? raw[key] : "";
-}
-
-function readTrimmed(
-  raw: Record<string, unknown>,
-  key: string,
-  fallback = "",
-): string {
-  return typeof raw[key] === "string" ? raw[key].trim() : fallback;
-}
-
-function readUrl(raw: Record<string, unknown>, key: string): string {
-  const trimmed = readTrimmed(raw, key);
-  return normalizeBaseUrl(trimmed) || trimmed;
 }
 
 export function generateRuleId(usedIds?: ReadonlySet<string>): string {
@@ -126,41 +201,20 @@ export function createDefaultRule(
     customHeaders?: Record<string, string>;
   } = {},
 ): FolderRule {
-  const common = {
+  const common: BaseRuleFields = {
     id,
-    localFolder: base.localFolder ?? "_ignore/assets",
+    localFolder: base.localFolder ?? "assets",
     enabled: base.enabled ?? true,
     customHeaders: base.customHeaders ? { ...base.customHeaders } : {},
   };
-  if (provider === "s3") {
-    return {
-      ...common,
-      provider: "s3",
-      endpoint: "",
-      region: "us-east-1",
-      bucket: "",
-      prefix: "",
-      accessKeyId: "",
-      secretAccessKeySecretId: "",
-      sessionTokenSecretId: "",
-      pathStyle: true,
-    };
-  }
-  return {
-    ...common,
-    provider: "webdav",
-    remoteBaseUrl: "",
-    useBasicAuth: false,
-    username: "",
-    passwordSecretId: "",
-  };
+  return PROVIDER_DESCRIPTORS[provider].createDefault(common);
 }
 
 function sanitizeRule(
   raw: Record<string, unknown>,
   usedIds: Set<string>,
 ): FolderRule | null {
-  if (raw.provider !== "webdav" && raw.provider !== "s3") {
+  if (!isSupportedProviderId(raw.provider)) {
     return null;
   }
 
@@ -168,36 +222,13 @@ function sanitizeRule(
   const id = rawId && !usedIds.has(rawId) ? rawId : generateRuleId(usedIds);
   usedIds.add(id);
 
-  const common = {
+  const common: BaseRuleFields = {
     id,
     localFolder: normalizeFolder(readString(raw, "localFolder")),
     enabled: raw.enabled !== false,
     customHeaders: sanitizeCustomHeaders(raw.customHeaders),
   };
-
-  if (raw.provider === "s3") {
-    return {
-      ...common,
-      provider: "s3",
-      endpoint: readUrl(raw, "endpoint"),
-      region: readTrimmed(raw, "region", "us-east-1"),
-      bucket: normalizeS3Bucket(readString(raw, "bucket")),
-      prefix: normalizeS3Prefix(readString(raw, "prefix")),
-      accessKeyId: readTrimmed(raw, "accessKeyId"),
-      secretAccessKeySecretId: readTrimmed(raw, "secretAccessKeySecretId"),
-      sessionTokenSecretId: readTrimmed(raw, "sessionTokenSecretId"),
-      pathStyle: typeof raw.pathStyle === "boolean" ? raw.pathStyle : true,
-    };
-  }
-
-  return {
-    ...common,
-    provider: "webdav",
-    remoteBaseUrl: readUrl(raw, "remoteBaseUrl"),
-    useBasicAuth: Boolean(raw.useBasicAuth),
-    username: readString(raw, "username"),
-    passwordSecretId: readTrimmed(raw, "passwordSecretId"),
-  };
+  return PROVIDER_DESCRIPTORS[raw.provider].sanitize(raw, common);
 }
 
 export function sanitizeSettings(
@@ -262,32 +293,9 @@ export function getRuleConfigWarning(
   rule: FolderRule,
   secrets: { getSecret(id: string): string | null },
 ): string | null {
-  const missing: string[] = [];
-  if (!normalizeFolder(rule.localFolder)) missing.push("local folder");
-  if (rule.provider === "s3") {
-    if (!buildS3BucketBaseUrl(rule)) missing.push("valid endpoint & bucket");
-    if (!rule.accessKeyId.trim()) missing.push("Access Key ID");
-    const secretId = rule.secretAccessKeySecretId.trim();
-    if (!secretId || !secrets.getSecret(secretId)) {
-      missing.push("Secret Access Key");
-    }
-    const tokenId = rule.sessionTokenSecretId?.trim() ?? "";
-    if (tokenId && !secrets.getSecret(tokenId)) {
-      missing.push("Session Token secret");
-    }
-  } else {
-    if (!normalizeBaseUrl(rule.remoteBaseUrl)) missing.push("valid remote URL");
-    if (rule.useBasicAuth) {
-      const hasUser = Boolean(rule.username?.trim());
-      const passId = rule.passwordSecretId?.trim() ?? "";
-      if (!hasUser && !passId) {
-        missing.push("Basic Auth credentials");
-      } else if (passId && !secrets.getSecret(passId)) {
-        missing.push("Basic Auth password secret");
-      }
-    }
-  }
-  return missing.length > 0
-    ? `Incomplete rule: missing ${missing.join(", ")}.`
-    : null;
+  const valid =
+    Boolean(normalizeFolder(rule.localFolder)) &&
+    getProviderDescriptor(rule).isValid(rule) &&
+    !hasMissingRuleSecrets(rule, secrets);
+  return valid ? null : t("settings.rule.incomplete");
 }

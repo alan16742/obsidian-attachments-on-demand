@@ -3,8 +3,8 @@ import {
   errorMessage,
   isExtensionAllowed,
   iterRuleFiles,
-  resolveRemoteTarget,
 } from "../core/rules";
+import { resolveRemoteTarget } from "../providers";
 import { isLruManagedMatch, type LruManagedEntry } from "../storage";
 import type { DehydrateSummary, FolderRule } from "../core/types";
 import {

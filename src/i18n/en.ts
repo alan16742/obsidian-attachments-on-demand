@@ -163,6 +163,8 @@ export const en = {
     "{count} pending upload is queued for this rule. Changing the folder or remote target may block or misroute queued uploads.",
   "settings.rule.editPendingWarning.other":
     "{count} pending uploads are queued for this rule. Changing the folder or remote target may block or misroute queued uploads.",
+  "settings.rule.incomplete":
+    "Incomplete rule: please fill in the required (*) fields.",
   "settings.rule.enabled": "Enabled",
   "settings.rule.localFolder.name": "Local folder",
   "settings.rule.localFolder.desc":
@@ -212,6 +214,20 @@ export const en = {
   "settings.s3.pathStyle.name": "Path-style addressing",
   "settings.s3.pathStyle.desc":
     "Use endpoint/bucket/key instead of bucket.endpoint/key.",
+
+  // OpenList fields
+  "settings.openlist.baseUrl.name": "OpenList URL",
+  "settings.openlist.baseUrl.desc":
+    "Base URL of your OpenList server (without trailing /d or /api).",
+  "settings.openlist.remotePath.name": "Remote path",
+  "settings.openlist.remotePath.desc":
+    "Mount folder path inside OpenList (for example, /assets).",
+  "settings.openlist.token.name": "API token",
+  "settings.openlist.token.desc":
+    "Static API token from OpenList settings (sent as raw Authorization header), stored in Obsidian SecretStorage.",
+  "settings.openlist.password.name": "Folder password (optional)",
+  "settings.openlist.password.desc":
+    "Optional OpenList directory access password, stored in Obsidian SecretStorage.",
 
   // Command / action notices & dialogs
   "action.staleCopy.one":

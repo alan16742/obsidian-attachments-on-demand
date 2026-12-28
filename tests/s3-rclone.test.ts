@@ -1,4 +1,4 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -249,8 +249,12 @@ function createMemoryVault(initialFiles: Record<string, Uint8Array> = {}) {
 }
 
 const rcloneBin = process.env.RCLONE_BIN || "rclone";
+const hasRclone =
+  spawnSync(rcloneBin, ["version"], { stdio: "ignore" }).status === 0;
 
-describe("S3 integration tests against live rclone serve s3", () => {
+describe.skipIf(!hasRclone)(
+  "S3 integration tests against live rclone serve s3",
+  () => {
   const accessKeyId = "rclone-test-access-key";
   const secretAccessKey = "rclone-test-secret-key-1234567890";
   const secretId = "rclone-s3-secret";

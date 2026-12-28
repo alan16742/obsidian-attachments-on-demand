@@ -104,6 +104,21 @@
   font-size: var(--font-ui-small);
 }
 
+.aod-required-mark {
+  color: var(--text-error);
+  font-weight: 600;
+}
+
+.aod-field-invalid .setting-item-name {
+  color: var(--text-error);
+}
+
+.aod-field-invalid input,
+.aod-field-invalid .combobox-button {
+  border-color: var(--text-error);
+  border-width: 1.5px;
+}
+
 .aod-danger-box {
   border-left-color: var(--text-error);
 }

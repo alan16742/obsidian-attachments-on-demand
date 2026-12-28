@@ -1,8 +1,39 @@
 import { AwsV4Signer } from "aws4fetch";
-import { resolveS3Credentials, type SecretResolver } from "../../core/secrets";
+import type { SecretResolver } from "../../core/secrets";
 import type { S3Rule } from "../../core/types";
+import {
+  resolveRequiredRuleSecret,
+  resolveRuleSecret,
+} from "../descriptors";
 import { getHeaderIgnoreCase, setHeaderIgnoreCase } from "../shared/http";
 import type { PreparedRequest, PrepareRequestInput } from "../types";
+
+export interface ResolvedS3Credentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+}
+
+export function resolveS3Credentials(
+  rule: S3Rule,
+  secrets: SecretResolver,
+): ResolvedS3Credentials {
+  const accessKeyId = rule.accessKeyId?.trim() ?? "";
+  if (!accessKeyId) {
+    throw new Error(
+      "S3 rule is missing Access Key ID or Secret Access Key secret ID",
+    );
+  }
+  return {
+    accessKeyId,
+    secretAccessKey: resolveRequiredRuleSecret(
+      rule,
+      "secretAccessKeySecretId",
+      secrets,
+    ),
+    sessionToken: resolveRuleSecret(rule, "sessionTokenSecretId", secrets),
+  };
+}
 
 export const EMPTY_PAYLOAD_SHA256 =
   "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";

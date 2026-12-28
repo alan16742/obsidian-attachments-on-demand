@@ -3,17 +3,15 @@ import { validateDownloadPayload } from "../src/download";
 import {
   buildRuleAuthHeaders,
   parseContentRange,
+  redactRuleSecrets,
+  resolveRemoteTarget,
 } from "../src/providers";
+import { resolveS3Credentials } from "../src/providers/s3";
 import {
   encodePathSegments,
   isExtensionAllowed,
-  resolveRemoteTarget,
 } from "../src/core/rules";
-import {
-  createMapSecretResolver,
-  redactRuleSecrets,
-  resolveS3Credentials,
-} from "../src/core/secrets";
+import { createMapSecretResolver } from "../src/core/secrets";
 import type { S3Rule, WebDavRule } from "../src/core/types";
 
 const sampleSecrets = createMapSecretResolver({

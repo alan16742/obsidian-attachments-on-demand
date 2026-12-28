@@ -21,12 +21,15 @@ import {
   isInsideTempDir,
   iterRuleFiles,
   normalizeFolder,
-  resolveRemoteTarget,
 } from "./core/rules";
 import { getRuleConfigWarning } from "./core/settings";
-import { redactRuleSecrets, type SecretResolver } from "./core/secrets";
+import type { SecretResolver } from "./core/secrets";
 import { syncPlaceholdersForRule } from "./download/placeholder-sync";
-import { getProviderForRule } from "./providers";
+import {
+  getProviderForRule,
+  redactRuleSecrets,
+  resolveRemoteTarget,
+} from "./providers";
 import type {
   AttachmentsOnDemandSettings,
   DehydrateSummary,
@@ -248,46 +251,52 @@ export class PluginActions {
   populateContextMenu(menu: Menu, items: TAbstractFile[]): void {
     const settings = this.ctx.getSettings();
     const single = items.length === 1 ? items[0] : null;
-    const addAction = (
-      title: string,
-      icon: string,
-      run: () => Promise<unknown> | void,
-    ) => {
-      menu.addItem((item) =>
-        item
-          .setTitle(title)
-          .setIcon(icon)
-          .setSection("action")
-          .onClick(() => void run()),
-      );
-    };
+    const menuSpecs: Array<{
+      title: string;
+      icon: string;
+      section: "action" | "danger";
+      warning?: boolean;
+      run: () => Promise<unknown> | void;
+    }> = [];
 
     if (single instanceof TFile && !isInsideTempDir(single.path)) {
       const target = isExtensionAllowed(single.path, settings.extensions)
         ? resolveRemoteTarget(single.path, settings.rules)
         : null;
       if (target) {
-        addAction(t("menu.refreshPlaceholders"), "refresh-cw", () =>
-          this.refreshRulePlaceholders(target.rule),
-        );
+        menuSpecs.push({
+          title: t("menu.refreshPlaceholders"),
+          icon: "refresh-cw",
+          section: "action",
+          run: () => this.refreshRulePlaceholders(target.rule),
+        });
         if (
           single.stat.size === 0 &&
           this.ctx.hydrator.isPathFailed(single.path)
         ) {
-          addAction(t("menu.retryDownload"), "download", () =>
-            this.retryFailedDownload(single),
-          );
+          menuSpecs.push({
+            title: t("menu.retryDownload"),
+            icon: "download",
+            section: "action",
+            run: () => this.retryFailedDownload(single),
+          });
         }
-        addAction(t("menu.copyRemoteUrl"), "link", () =>
-          this.copyRemoteUrl(single),
-        );
+        menuSpecs.push({
+          title: t("menu.copyRemoteUrl"),
+          icon: "link",
+          section: "action",
+          run: () => this.copyRemoteUrl(single),
+        });
       }
     } else if (single instanceof TFolder) {
       const rule = findMatchingRuleForFolder(single.path, settings.rules);
       if (rule) {
-        addAction(t("menu.refreshPlaceholders"), "refresh-cw", () =>
-          this.refreshRulePlaceholders(rule),
-        );
+        menuSpecs.push({
+          title: t("menu.refreshPlaceholders"),
+          icon: "refresh-cw",
+          section: "action",
+          run: () => this.refreshRulePlaceholders(rule),
+        });
       }
     }
 
@@ -307,9 +316,12 @@ export class PluginActions {
           : dehydrateTargets.length > 1
             ? t("menu.dehydrateFiles", { count: dehydrateTargets.length })
             : t("menu.dehydrate");
-      addAction(title, "cloud-off", () =>
-        this.dehydrateSelection(dehydrateTargets, label),
-      );
+      menuSpecs.push({
+        title,
+        icon: "cloud-off",
+        section: "action",
+        run: () => this.dehydrateSelection(dehydrateTargets, label),
+      });
     }
 
     const delSelection = resolveRemoteDeleteSelection(
@@ -317,22 +329,31 @@ export class PluginActions {
       this.ctx.app.vault,
       settings,
     );
-    if (!delSelection) return;
+    if (delSelection) {
+      const delTitle = delSelection.singleSubfolder
+        ? t("menu.deleteFolder")
+        : delSelection.targets.length > 1
+          ? t("menu.deleteFiles", { count: delSelection.targets.length })
+          : t("menu.delete");
+      menuSpecs.push({
+        title: delTitle,
+        icon: "trash-2",
+        section: "danger",
+        warning: true,
+        run: () => this.deleteLocalAndRemote(delSelection),
+      });
+    }
 
-    const delTitle = delSelection.singleSubfolder
-      ? t("menu.deleteFolder")
-      : delSelection.targets.length > 1
-        ? t("menu.deleteFiles", { count: delSelection.targets.length })
-        : t("menu.delete");
-
-    menu.addItem((item) =>
-      item
-        .setTitle(delTitle)
-        .setIcon("trash-2")
-        .setWarning(true)
-        .setSection("danger")
-        .onClick(() => void this.deleteLocalAndRemote(delSelection)),
-    );
+    for (const spec of menuSpecs) {
+      menu.addItem((item) => {
+        item
+          .setTitle(spec.title)
+          .setIcon(spec.icon)
+          .setSection(spec.section)
+          .onClick(() => void spec.run());
+        if (spec.warning) item.setWarning(true);
+      });
+    }
   }
 
   private collectSelectedRuleFiles(items: TAbstractFile[]): TFile[] {

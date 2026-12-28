@@ -5,12 +5,10 @@ import { TFile } from "./mocks/obsidian";
 import { downloadAndHydrateFile } from "../src/download";
 import {
   buildS3BucketBaseUrl,
-  buildS3ObjectUrl,
-  encodeS3PathSegments,
-} from "../src/core/rules";
-import {
   buildS3ListUrl,
+  buildS3ObjectUrl,
   EMPTY_PAYLOAD_SHA256,
+  encodeS3PathSegments,
   extractRelativePathFromS3Key,
   parseListObjectsV2Xml,
   s3Provider,

@@ -39,6 +39,28 @@ interface CardButtonSpec {
   asyncRowKey?: string;
 }
 
+interface CardSpec {
+  name: string;
+  openPath?: string;
+  badge: string;
+  badgeTone?: "warning" | "error" | "neutral";
+  path: string;
+  detail?: string;
+  buttons: CardButtonSpec[];
+}
+
+interface PanelSectionSpec<T> {
+  sectionKey: PanelFocusSection;
+  title: string;
+  items: T[];
+  optional?: boolean;
+  emptyText?: string;
+  hintText?: string;
+  headerButtons: CardButtonSpec[];
+  toCard: (item: T, isBusy: boolean) => CardSpec;
+  getPath: (item: T) => string;
+}
+
 const CONFLICT_LABEL_KEYS = {
   both_modified: "panel.conflict.bothModified",
   unknown_remote: "panel.conflict.unknownRemote",
@@ -139,15 +161,6 @@ export class ConflictsView extends ItemView {
     const staleCopies = uploader.getStaleRemoteCopies();
     const allowUpload = this.deps.getAllowUpload();
     const stats = uploader.getStats();
-
-    if (localOnlyFiles.length === 0) {
-      this.collapsedSections.delete("local-only");
-      this.expandedLimits.delete("local-only");
-    }
-    if (staleCopies.length === 0) {
-      this.collapsedSections.delete("stale-copies");
-      this.expandedLimits.delete("stale-copies");
-    }
 
     const topBar = contentEl.createDiv({ cls: "aod-panel-actions" });
     this.addButton(topBar, {
@@ -264,76 +277,67 @@ export class ConflictsView extends ItemView {
       text: summaryParts.join(" · "),
     });
 
-    const conflictSection = this.createSection(
-      contentEl,
-      t("panel.conflictsTitle", { count: conflicts.length }),
-      conflicts.length > 0
-        ? [
-            {
-              text: t("common.downloadAll"),
-              cls: "mod-warning",
-              busy: this.batchBusy,
-              disabled: this.batchBusy,
-              onClick: () =>
-                this.runBatchAction(() => actions.resolveAllConflictsByDownload()),
-            },
-            {
-              text: t("common.uploadAll"),
-              cls: "mod-warning",
-              busy: this.batchBusy,
-              disabled: this.batchBusy || !allowUpload,
-              onClick: () =>
-                this.runBatchAction(() => actions.resolveAllConflictsByUpload()),
-            },
-          ]
-        : [],
-      { sectionKey: "conflicts" },
-    );
-
-    if (conflicts.length === 0) {
-      conflictSection.createDiv({
-        cls: "aod-panel-empty",
-        text: t("panel.conflictsEmpty"),
-      });
-    } else {
-      const list = conflictSection.createDiv({ cls: "aod-panel-list" });
-      for (const item of conflicts) {
-        const isBusy = this.batchBusy || this.busyPaths.has(item.path);
-        const labelKey = CONFLICT_LABEL_KEYS[item.kind];
-        this.renderItemCard(list, {
-          name: baseName(item.path),
-          openPath: item.path,
-          badge: labelKey ? t(labelKey) : item.kind,
-          path: item.path,
-          detail: item.reason,
-          buttons: [
-            {
-              text: t("common.download"),
-              cls: "mod-warning",
-              busy: isBusy,
-              disabled: isBusy,
-              asyncRowKey: item.path,
-              onClick: () => actions.resolveConflictByDownload(item.path),
-            },
-            {
-              text: t("common.upload"),
-              cls: "mod-warning",
-              busy: isBusy,
-              disabled: isBusy || !allowUpload,
-              asyncRowKey: item.path,
-              onClick: () => actions.resolveConflictByUpload(item.path),
-            },
-          ],
-        });
-      }
-    }
-
-    if (localOnlyFiles.length > 0) {
-      const allLocalOnlyPaths = localOnlyFiles.map((e) => e.path);
-      this.renderOptionalSection(contentEl, {
+    const allLocalOnlyPaths = localOnlyFiles.map((e) => e.path);
+    const allOldPaths = staleCopies.map((e) => e.oldPath);
+    const sections: Array<PanelSectionSpec<any>> = [
+      {
+        sectionKey: "conflicts",
+        title: t("panel.conflictsTitle", { count: conflicts.length }),
+        items: conflicts,
+        emptyText: t("panel.conflictsEmpty"),
+        headerButtons: [
+          {
+            text: t("common.downloadAll"),
+            cls: "mod-warning",
+            busy: this.batchBusy,
+            disabled: this.batchBusy,
+            onClick: () =>
+              this.runBatchAction(() => actions.resolveAllConflictsByDownload()),
+          },
+          {
+            text: t("common.uploadAll"),
+            cls: "mod-warning",
+            busy: this.batchBusy,
+            disabled: this.batchBusy || !allowUpload,
+            onClick: () =>
+              this.runBatchAction(() => actions.resolveAllConflictsByUpload()),
+          },
+        ],
+        getPath: (item: (typeof conflicts)[number]) => item.path,
+        toCard: (item: (typeof conflicts)[number], isBusy: boolean) => {
+          const labelKey = CONFLICT_LABEL_KEYS[item.kind];
+          return {
+            name: baseName(item.path),
+            openPath: item.path,
+            badge: labelKey ? t(labelKey) : item.kind,
+            path: item.path,
+            detail: item.reason,
+            buttons: [
+              {
+                text: t("common.download"),
+                cls: "mod-warning",
+                busy: isBusy,
+                disabled: isBusy,
+                asyncRowKey: item.path,
+                onClick: () => actions.resolveConflictByDownload(item.path),
+              },
+              {
+                text: t("common.upload"),
+                cls: "mod-warning",
+                busy: isBusy,
+                disabled: isBusy || !allowUpload,
+                asyncRowKey: item.path,
+                onClick: () => actions.resolveConflictByUpload(item.path),
+              },
+            ],
+          };
+        },
+      },
+      {
         sectionKey: "local-only",
         title: t("panel.localOnlyTitle", { count: localOnlyFiles.length }),
         items: localOnlyFiles,
+        optional: true,
         hintText: !allowUpload ? t("panel.localOnlyHint") : undefined,
         headerButtons: [
           {
@@ -352,40 +356,35 @@ export class ConflictsView extends ItemView {
             onClick: () => actions.dismissLocalOnlyFiles(allLocalOnlyPaths),
           },
         ],
-        renderItem: (list, entry) => {
-          const isBusy = this.batchBusy || this.busyPaths.has(entry.path);
-          this.renderItemCard(list, {
-            name: baseName(entry.path),
-            openPath: entry.path,
-            badge: t("panel.badge.localOnly"),
-            badgeTone: "neutral",
-            path: entry.path,
-            detail: formatBytes(entry.size),
-            buttons: [
-              {
-                text: t("common.upload"),
-                busy: isBusy,
-                disabled: isBusy || !allowUpload,
-                asyncRowKey: entry.path,
-                onClick: () => actions.uploadLocalOnlyFile(entry.path),
-              },
-              {
-                text: t("common.dismiss"),
-                disabled: isBusy,
-                onClick: () => actions.dismissLocalOnlyFiles([entry.path]),
-              },
-            ],
-          });
-        },
-      });
-    }
-
-    if (staleCopies.length > 0) {
-      const allOldPaths = staleCopies.map((e) => e.oldPath);
-      this.renderOptionalSection(contentEl, {
+        getPath: (entry: (typeof localOnlyFiles)[number]) => entry.path,
+        toCard: (entry: (typeof localOnlyFiles)[number], isBusy: boolean) => ({
+          name: baseName(entry.path),
+          openPath: entry.path,
+          badge: t("panel.badge.localOnly"),
+          badgeTone: "neutral",
+          path: entry.path,
+          detail: formatBytes(entry.size),
+          buttons: [
+            {
+              text: t("common.upload"),
+              busy: isBusy,
+              disabled: isBusy || !allowUpload,
+              asyncRowKey: entry.path,
+              onClick: () => actions.uploadLocalOnlyFile(entry.path),
+            },
+            {
+              text: t("common.dismiss"),
+              disabled: isBusy,
+              onClick: () => actions.dismissLocalOnlyFiles([entry.path]),
+            },
+          ],
+        }),
+      },
+      {
         sectionKey: "stale-copies",
         title: t("panel.staleCopiesTitle", { count: staleCopies.length }),
         items: staleCopies,
+        optional: true,
         headerButtons: [
           {
             text: t("common.deleteAll"),
@@ -403,31 +402,33 @@ export class ConflictsView extends ItemView {
             onClick: () => actions.dismissStaleRemoteCopies(allOldPaths),
           },
         ],
-        renderItem: (list, entry) => {
-          const isBusy = this.batchBusy || this.busyPaths.has(entry.oldPath);
-          this.renderItemCard(list, {
-            name: baseName(entry.oldPath),
-            badge: t("panel.badge.moved"),
-            path: entry.oldPath,
-            detail: `→ ${entry.newPath}`,
-            buttons: [
-              {
-                text: t("common.deleteRemote"),
-                cls: "mod-warning",
-                busy: isBusy,
-                disabled: isBusy || !allowUpload,
-                asyncRowKey: entry.oldPath,
-                onClick: () => actions.deleteStaleRemoteCopies([entry.oldPath]),
-              },
-              {
-                text: t("common.keep"),
-                disabled: isBusy,
-                onClick: () => actions.dismissStaleRemoteCopies([entry.oldPath]),
-              },
-            ],
-          });
-        },
-      });
+        getPath: (entry: (typeof staleCopies)[number]) => entry.oldPath,
+        toCard: (entry: (typeof staleCopies)[number], isBusy: boolean) => ({
+          name: baseName(entry.oldPath),
+          badge: t("panel.badge.moved"),
+          path: entry.oldPath,
+          detail: `→ ${entry.newPath}`,
+          buttons: [
+            {
+              text: t("common.deleteRemote"),
+              cls: "mod-warning",
+              busy: isBusy,
+              disabled: isBusy || !allowUpload,
+              asyncRowKey: entry.oldPath,
+              onClick: () => actions.deleteStaleRemoteCopies([entry.oldPath]),
+            },
+            {
+              text: t("common.keep"),
+              disabled: isBusy,
+              onClick: () => actions.dismissStaleRemoteCopies([entry.oldPath]),
+            },
+          ],
+        }),
+      },
+    ];
+
+    for (const spec of sections) {
+      this.renderSection(contentEl, spec);
     }
   }
 
@@ -486,24 +487,30 @@ export class ConflictsView extends ItemView {
     return section;
   }
 
-  private renderOptionalSection<T>(
+  private renderSection<T>(
     parent: HTMLElement,
-    spec: {
-      sectionKey: PanelFocusSection;
-      title: string;
-      items: T[];
-      hintText?: string;
-      headerButtons: CardButtonSpec[];
-      renderItem: (list: HTMLElement, item: T) => void;
-    },
+    spec: PanelSectionSpec<T>,
   ): void {
+    if (spec.optional && spec.items.length === 0) {
+      this.collapsedSections.delete(spec.sectionKey);
+      this.expandedLimits.delete(spec.sectionKey);
+      return;
+    }
+
     const section = this.createSection(
       parent,
       spec.title,
-      spec.headerButtons,
-      { sectionKey: spec.sectionKey, collapsible: true },
+      spec.items.length > 0 ? spec.headerButtons : [],
+      { sectionKey: spec.sectionKey, collapsible: Boolean(spec.optional) },
     );
-    if (this.collapsedSections.has(spec.sectionKey)) return;
+    if (spec.optional && this.collapsedSections.has(spec.sectionKey)) return;
+
+    if (spec.items.length === 0) {
+      if (spec.emptyText) {
+        section.createDiv({ cls: "aod-panel-empty", text: spec.emptyText });
+      }
+      return;
+    }
 
     if (spec.hintText) {
       section.createDiv({
@@ -512,13 +519,15 @@ export class ConflictsView extends ItemView {
       });
     }
 
-    const showAll = this.expandedLimits.has(spec.sectionKey);
+    const showAll = !spec.optional || this.expandedLimits.has(spec.sectionKey);
     const visibleItems = showAll
       ? spec.items
       : spec.items.slice(0, DEFAULT_OPTIONAL_SECTION_LIMIT);
     const list = section.createDiv({ cls: "aod-panel-list" });
     for (const item of visibleItems) {
-      spec.renderItem(list, item);
+      const path = spec.getPath(item);
+      const isBusy = this.batchBusy || this.busyPaths.has(path);
+      this.renderItemCard(list, spec.toCard(item, isBusy));
     }
 
     if (spec.items.length > visibleItems.length) {
@@ -551,18 +560,7 @@ export class ConflictsView extends ItemView {
     this.downloadRows.set(info.path, { fillEl, textEl });
   }
 
-  private renderItemCard(
-    parent: HTMLElement,
-    spec: {
-      name: string;
-      openPath?: string;
-      badge: string;
-      badgeTone?: "warning" | "error" | "neutral";
-      path: string;
-      detail?: string;
-      buttons: CardButtonSpec[];
-    },
-  ): void {
+  private renderItemCard(parent: HTMLElement, spec: CardSpec): void {
     const row = parent.createDiv({ cls: "aod-conflict-item" });
     const header = row.createDiv({ cls: "aod-conflict-header" });
 

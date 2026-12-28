@@ -1,11 +1,11 @@
 import type { DataAdapter } from "obsidian";
 
-export type RemoteProviderId = "webdav" | "s3";
+export type RemoteProviderId = "webdav" | "s3" | "openlist";
 
 export interface BaseRule {
   id: string;
   provider: RemoteProviderId;
-  /** Vault-relative folder path (e.g. "_ignore/assets"). */
+  /** Vault-relative folder path (e.g. "assets"). */
   localFolder: string;
   /** Whether this rule is active for hydration, sync, uploads, dehydration, cache accounting, and remote delete. */
   enabled: boolean;
@@ -15,7 +15,7 @@ export interface BaseRule {
 
 export interface WebDavRule extends BaseRule {
   provider: "webdav";
-  /** Remote base URL mapped to localFolder (e.g. "https://example.com/dav/assets"). */
+  /** Remote base URL mapped to localFolder (e.g. "https://example.com/assets"). */
   remoteBaseUrl: string;
   /** Whether to send HTTP Basic Auth using username and passwordSecretId. */
   useBasicAuth: boolean;
@@ -44,7 +44,19 @@ export interface S3Rule extends BaseRule {
   pathStyle: boolean;
 }
 
-export type FolderRule = WebDavRule | S3Rule;
+export interface OpenListRule extends BaseRule {
+  provider: "openlist";
+  /** OpenList server base URL (e.g. "https://openlist.example.com" or "http://127.0.0.1:5244"). */
+  baseUrl: string;
+  /** Remote folder path inside OpenList (e.g. "/assets" or "/"). */
+  remotePath: string;
+  /** Obsidian SecretStorage ID storing the OpenList API token (sent as raw Authorization header). */
+  tokenSecretId: string;
+  /** Optional Obsidian SecretStorage ID storing the folder access password. */
+  passwordSecretId?: string;
+}
+
+export type FolderRule = WebDavRule | S3Rule | OpenListRule;
 
 export interface AttachmentsOnDemandSettings {
   /** Local folder -> remote storage mapping rules. */

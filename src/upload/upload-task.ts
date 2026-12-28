@@ -1,6 +1,8 @@
 import { TFile, type App } from "obsidian";
 import {
   getProviderForRule,
+  redactRuleSecrets,
+  resolveRemoteTarget,
   TransferCancelledError,
   type ObjectTransferContext,
   type RequestUrlFn,
@@ -9,9 +11,8 @@ import {
   baseName,
   buildRemoteVersion,
   errorMessage,
-  resolveRemoteTarget,
 } from "../core/rules";
-import { redactRuleSecrets, type SecretResolver } from "../core/secrets";
+import type { SecretResolver } from "../core/secrets";
 import type { LruManagedEntry, UploadQueueStore } from "../storage";
 import type { AttachmentsOnDemandSettings } from "../core/types";
 import type { InternalWriteSuppressor } from "../core/write-suppressor";

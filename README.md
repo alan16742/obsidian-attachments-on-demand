@@ -1,6 +1,12 @@
 # Attachments On-Demand
 
-Keep binary attachments in WebDAV or S3-compatible storage instead of syncing full files across devices. Local vault folders hold lightweight **0-byte placeholders** that download on demand when viewed and can be dehydrated back to 0 bytes anytime.
+Keep binary attachments in remote storage instead of syncing full files across devices. Local vault folders hold lightweight **0-byte placeholders** that download on demand when viewed and can be dehydrated back to 0 bytes anytime.
+
+## Supported Storage
+
+- **WebDAV**
+- **S3-compatible** (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, `rclone serve s3`, etc.)
+- **OpenList**
 
 ## Demo
 
@@ -18,7 +24,7 @@ Opening a note with a 0-byte placeholder fetches the file automatically and hand
 
 ## How It Works
 
-Configure one or more **Folder Mapping Rules** linking a vault folder (e.g. `_ignore/assets`) to a WebDAV directory or S3-compatible bucket (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, `rclone serve s3`, etc.):
+Configure one or more **Folder Mapping Rules** linking a vault folder (e.g. `_ignore/assets`) to a supported remote storage target:
 
 - **On-demand download**: Any 0-byte file in an enabled rule folder with an allowed extension is fetched automatically when Obsidian displays it (images, audio, video, PDFs). If a download fails and enters cooldown, right-click the 0-byte file for **AOD: Retry download**.
 - **Placeholder refresh**: **Refresh all placeholders** is strictly one-way cloud → local sync (never writes to remote). It scans the remote folder, creates missing 0-byte placeholders locally, deletes stale 0-byte placeholders permanently (bypassing Trash) once the scan completes cleanly, adopts matching same-size local files with no baseline, and populates **AOD Sync** without uploading or overwriting non-empty files:

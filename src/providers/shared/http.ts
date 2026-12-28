@@ -7,11 +7,10 @@ import { buildRemoteVersion, errorMessage } from "../../core/rules";
 import { ConcurrencyLimiter } from "../../core/concurrency-limiter";
 import {
   EMPTY_SECRET_RESOLVER,
-  redactRuleSecrets,
-  resolveWebDavPassword,
   type SecretResolver,
 } from "../../core/secrets";
 import type { FolderRule, WebDavRule } from "../../core/types";
+import { redactRuleSecrets, resolveRuleSecret } from "../descriptors";
 import type {
   DeleteObjectsOptions,
   ObjectTransferContext,
@@ -103,7 +102,7 @@ export function buildRuleAuthHeaders(
     }
     headers["Authorization"] = encodeBasicAuth(
       username,
-      resolveWebDavPassword(rule, secrets),
+      resolveRuleSecret(rule, "passwordSecretId", secrets) ?? "",
     );
   }
   for (const [rawName, rawValue] of Object.entries(rule.customHeaders)) {

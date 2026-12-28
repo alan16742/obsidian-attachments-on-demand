@@ -11,7 +11,11 @@ import {
   enforceLocalCacheLimit,
   PlaceholderHydrator,
 } from "../src/download";
-import { computePayloadSha256Hex, EMPTY_PAYLOAD_SHA256, signS3Request } from "../src/providers";
+import {
+  computePayloadSha256Hex,
+  EMPTY_PAYLOAD_SHA256,
+  signS3Request,
+} from "../src/providers/s3";
 import { createMapSecretResolver } from "../src/core/secrets";
 import { DEFAULT_SETTINGS } from "../src/ui/settings";
 import {

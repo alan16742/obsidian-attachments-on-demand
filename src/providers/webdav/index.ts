@@ -6,8 +6,9 @@ import {
   normalizeBaseUrl,
   trimSlashes,
 } from "../../core/rules";
-import { redactRuleSecrets, type SecretResolver } from "../../core/secrets";
+import type { SecretResolver } from "../../core/secrets";
 import type { WebDavRule } from "../../core/types";
+import { redactRuleSecrets } from "../descriptors";
 import {
   buildRuleAuthHeaders,
   deleteObjectsIndividually,
@@ -20,6 +21,7 @@ import {
   toPutObjectResult,
   TransferCancelledError,
 } from "../shared/http";
+import { crawlDirectoryTree } from "../shared/operations";
 import type {
   DeleteObjectsOptions,
   DirectoryListContext,
@@ -29,7 +31,6 @@ import type {
   PrepareRequestInput,
   PutObjectResult,
   RemoteDeleteBatchResult,
-  RemoteEntry,
   RemoteListResult,
   RemoteObjectStat,
   RemoteProvider,
@@ -493,106 +494,56 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
       };
     }
 
-    const errors: string[] = [];
-    const visitedDirs = new Set<string>([""]);
-    const dirQueue: string[] = [""];
-    const entriesByPath = new Map<string, RemoteEntry>();
-    let scannedDirs = 0;
+    return crawlDirectoryTree({
+      concurrency: WEBDAV_DIR_CONCURRENCY,
+      isCancelled: ctx.isCancelled,
+      formatError: (relDir, err) =>
+        `PROPFIND ${relDir || "/"} error: ${redactRuleSecrets(errorMessage(err), rule, ctx.secrets)}`,
+      scanDir: async (relDir, enqueueDir, entriesByPath, errors) => {
+        const url = relDir
+          ? `${remoteBaseUrl}/${encodePathSegments(relDir)}/`
+          : `${remoteBaseUrl}/`;
 
-    const scanDir = async (relDir: string): Promise<void> => {
-      if (ctx.isCancelled()) return;
-      const url = relDir
-        ? `${remoteBaseUrl}/${encodePathSegments(relDir)}/`
-        : `${remoteBaseUrl}/`;
+        ctx.log("PROPFIND Depth: 1", url);
+        const res = await providerRequest(this, rule, ctx, {
+          url,
+          method: "PROPFIND",
+          headers: { Depth: "1" },
+          label: `PROPFIND Depth: 1 ${relDir || "/"}`,
+        });
 
-      ctx.log("PROPFIND Depth: 1", url);
-      const res = await providerRequest(this, rule, ctx, {
-        url,
-        method: "PROPFIND",
-        headers: { Depth: "1" },
-        label: `PROPFIND Depth: 1 ${relDir || "/"}`,
-      });
-
-      if (!isOkStatus(res.status)) {
-        errors.push(`PROPFIND ${relDir || "/"} failed with HTTP ${res.status}`);
-        return;
-      }
-
-      let parsed: PropfindEntry[];
-      try {
-        parsed = parsePropfindXml(res.text);
-      } catch (err) {
-        errors.push(
-          `PROPFIND ${relDir || "/"} parse error: ${redactRuleSecrets(errorMessage(err), rule, ctx.secrets)}`,
-        );
-        return;
-      }
-
-      scannedDirs++;
-      for (const entry of parsed) {
-        const rel = extractRelativePathFromHref(entry.href, remoteBaseUrl);
-        if (!rel || rel === relDir) continue;
-        if (entry.isCollection) {
-          if (!visitedDirs.has(rel)) {
-            visitedDirs.add(rel);
-            dirQueue.push(rel);
-          }
-        } else if (isExtensionAllowed(rel, ctx.extensions)) {
-          entriesByPath.set(rel, {
-            relativePath: rel,
-            size: entry.contentLength,
-            etag: entry.etag,
-            lastModified: entry.lastModified,
-          });
+        if (!isOkStatus(res.status)) {
+          errors.push(`PROPFIND ${relDir || "/"} failed with HTTP ${res.status}`);
+          return false;
         }
-      }
-    };
 
-    let inFlight = 0;
-    await new Promise<void>((resolve) => {
-      const pump = (): void => {
-        if (ctx.isCancelled()) {
-          if (inFlight === 0) resolve();
-          return;
+        let parsed: PropfindEntry[];
+        try {
+          parsed = parsePropfindXml(res.text);
+        } catch (err) {
+          errors.push(
+            `PROPFIND ${relDir || "/"} parse error: ${redactRuleSecrets(errorMessage(err), rule, ctx.secrets)}`,
+          );
+          return false;
         }
-        while (inFlight < WEBDAV_DIR_CONCURRENCY && dirQueue.length > 0) {
-          const nextDir = dirQueue.shift()!;
-          inFlight++;
-          void scanDir(nextDir)
-            .catch((err) => {
-              if (err instanceof TransferCancelledError || ctx.isCancelled()) {
-                return;
-              }
-              errors.push(
-                `PROPFIND ${nextDir || "/"} error: ${redactRuleSecrets(errorMessage(err), rule, ctx.secrets)}`,
-              );
-            })
-            .finally(() => {
-              inFlight--;
-              if (dirQueue.length === 0 && inFlight === 0) {
-                resolve();
-              } else {
-                pump();
-              }
+
+        for (const entry of parsed) {
+          const rel = extractRelativePathFromHref(entry.href, remoteBaseUrl);
+          if (!rel || rel === relDir) continue;
+          if (entry.isCollection) {
+            enqueueDir(rel);
+          } else if (isExtensionAllowed(rel, ctx.extensions)) {
+            entriesByPath.set(rel, {
+              relativePath: rel,
+              size: entry.contentLength,
+              etag: entry.etag,
+              lastModified: entry.lastModified,
             });
+          }
         }
-        if (dirQueue.length === 0 && inFlight === 0) {
-          resolve();
-        }
-      };
-      pump();
+        return true;
+      },
     });
-
-    const entries = Array.from(entriesByPath.values()).sort((a, b) =>
-      a.relativePath.localeCompare(b.relativePath),
-    );
-
-    return {
-      entries,
-      scannedDirs,
-      complete: !ctx.isCancelled() && errors.length === 0,
-      errors,
-    };
   }
 }
 

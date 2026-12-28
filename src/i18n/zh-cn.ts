@@ -165,7 +165,6 @@ export const zhCN: Record<TranslationKey, string> = {
   "settings.rule.localFolder.name": "本地文件夹",
   "settings.rule.localFolder.desc": "存放 0 字节占位符的库内相对文件夹路径。",
   "settings.rule.provider.name": "存储提供商",
-  "settings.rule.provider.s3": "S3 兼容",
   "settings.rule.customHeaders.name": "自定义请求头",
   "settings.rule.customHeaders.desc":
     "随请求发送的额外 HTTP 请求头（以明文保存在 data.json 中）。",

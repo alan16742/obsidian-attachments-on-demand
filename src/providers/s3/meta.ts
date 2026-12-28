@@ -67,7 +67,7 @@ export function buildS3ObjectUrl(rule: S3Rule, relativePath: string): string {
 export const s3Meta: ProviderMeta<S3Rule> = {
   id: "s3",
   tag: "[S3]",
-  label: () => t("settings.rule.provider.s3"),
+  label: () => "S3",
   secretFields: [
     {
       key: "secretAccessKeySecretId",

@@ -1,11 +1,13 @@
 # Attachments On-Demand
 
+English | [简体中文](README.zh-CN.md)
+
 Keep binary attachments in remote storage instead of syncing full files across devices. Local vault folders hold lightweight **0-byte placeholders** that download on demand when viewed and can be dehydrated back to 0 bytes anytime.
 
 ## Supported Storage
 
 - **WebDAV**
-- **S3-compatible** (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, `rclone serve s3`, etc.)
+- **S3** (AWS S3, Cloudflare R2, MinIO, Backblaze B2, Wasabi, `rclone serve s3`, etc.)
 - **OpenList**
 
 ## Demo

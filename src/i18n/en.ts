@@ -170,7 +170,6 @@ export const en = {
   "settings.rule.localFolder.desc":
     "Vault-relative folder where 0-byte placeholders live.",
   "settings.rule.provider.name": "Storage provider",
-  "settings.rule.provider.s3": "S3-compatible",
   "settings.rule.customHeaders.name": "Custom headers",
   "settings.rule.customHeaders.desc":
     "Extra HTTP headers sent with requests. Stored in plain text in data.json.",

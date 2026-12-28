@@ -1,4 +1,4 @@
-import { getHeaderIgnoreCase } from "../providers/http";
+import { getHeaderIgnoreCase } from "../providers";
 import { getLowerExtension } from "../core/rules";
 
 const HTML_EXTENSIONS = new Set(["html", "htm", "xhtml"]);

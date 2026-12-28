@@ -1,5 +1,4 @@
-import { AwsV4Signer } from "aws4fetch";
-import { ConcurrencyLimiter } from "../core/concurrency-limiter";
+import { ConcurrencyLimiter } from "../../core/concurrency-limiter";
 import {
   buildRemoteVersion,
   buildS3BucketBaseUrl,
@@ -10,13 +9,9 @@ import {
   isSafeRelativePath,
   normalizeS3Prefix,
   trimSlashes,
-} from "../core/rules";
-import {
-  redactRuleSecrets,
-  resolveS3Credentials,
-  type SecretResolver,
-} from "../core/secrets";
-import type { S3Rule } from "../core/types";
+} from "../../core/rules";
+import { redactRuleSecrets, type SecretResolver } from "../../core/secrets";
+import type { S3Rule } from "../../core/types";
 import {
   deleteObjectsIndividually,
   formatProviderError,
@@ -25,11 +20,10 @@ import {
   providerRequest,
   sendDeleteObject,
   sendPutObject,
-  setHeaderIgnoreCase,
   toPutObjectResult,
   TransferCancelledError,
-} from "./http";
-import { computeMd5Base64 } from "./md5";
+} from "../shared/http";
+import { computeMd5Base64 } from "../shared/md5";
 import type {
   DeleteObjectsOptions,
   DirectoryListContext,
@@ -45,247 +39,37 @@ import type {
   RemoteListResult,
   RemoteObjectStat,
   RemoteProvider,
-} from "./types";
-import { asXmlArray, asXmlText, isXmlRecord, parseXmlRoot } from "./xml";
+} from "../types";
+import { signS3Request } from "./signing";
+import {
+  buildCompleteMultipartUploadXml,
+  buildS3DeleteObjectsXml,
+  parseCompleteMultipartUploadResult,
+  parseDeleteObjectsXml,
+  parseInitiateMultipartUploadId,
+  parseListObjectsV2Xml,
+  type ListObjectsV2Page,
+} from "./xml";
+
+export {
+  computePayloadSha256Hex,
+  EMPTY_PAYLOAD_SHA256,
+  signS3Request,
+  type SignS3RequestOptions,
+} from "./signing";
+export {
+  buildS3DeleteObjectsXml,
+  parseDeleteObjectsXml,
+  parseListObjectsV2Xml,
+  type ListObjectsV2Page,
+  type ParsedS3DeleteResult,
+  type S3ObjectEntry,
+} from "./xml";
 
 const S3_URL_ERROR = "Invalid S3 endpoint or bucket configuration";
 const S3_MAX_MULTIPART_PARTS = 10_000;
-
-function parseInitiateMultipartUploadId(xmlText: string): string {
-  const { rootName, value } = parseXmlRoot(xmlText);
-  if (
-    (rootName !== "initiatemultipartuploadresult" &&
-      rootName !== "initiatemultipartupload") ||
-    !isXmlRecord(value)
-  ) {
-    throw new Error("Invalid S3 InitiateMultipartUpload response");
-  }
-  const uploadId = asXmlText(value.uploadid)?.trim();
-  if (!uploadId) {
-    throw new Error("Missing UploadId in S3 InitiateMultipartUpload response");
-  }
-  return uploadId;
-}
-
-function buildCompleteMultipartUploadXml(
-  parts: Array<{ partNumber: number; etag: string }>,
-): string {
-  const items = parts
-    .map(
-      (part) =>
-        `<Part><PartNumber>${part.partNumber}</PartNumber><ETag>${escapeXmlText(part.etag)}</ETag></Part>`,
-    )
-    .join("");
-  return `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">${items}</CompleteMultipartUpload>`;
-}
-
-function parseCompleteMultipartUploadResult(xmlText: string): {
-  etag?: string;
-  error?: string;
-} {
-  const { rootName, value } = parseXmlRoot(xmlText);
-  if (rootName === "error" && isXmlRecord(value)) {
-    const code = asXmlText(value.code)?.trim() ?? "Error";
-    const msg = asXmlText(value.message)?.trim() ?? "";
-    return { error: msg ? `${code}: ${msg}` : code };
-  }
-  if (
-    (rootName === "completemultipartuploadresult" ||
-      rootName === "completemultipartupload") &&
-    isXmlRecord(value)
-  ) {
-    return { etag: asXmlText(value.etag)?.trim() || undefined };
-  }
-  return {};
-}
-
-export const EMPTY_PAYLOAD_SHA256 =
-  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
-export async function computePayloadSha256Hex(
-  body?: ArrayBuffer | Uint8Array,
-): Promise<string> {
-  if (!body || body.byteLength === 0) {
-    return EMPTY_PAYLOAD_SHA256;
-  }
-  const hashBuf = await globalThis.crypto.subtle.digest(
-    "SHA-256",
-    body as BufferSource,
-  );
-  const hashBytes = new Uint8Array(hashBuf);
-  let hex = "";
-  for (let i = 0; i < hashBytes.length; i++) {
-    hex += hashBytes[i].toString(16).padStart(2, "0");
-  }
-  return hex;
-}
-
-const RESERVED_S3_CUSTOM_HEADERS = new Set([
-  "authorization",
-  "host",
-  "x-amz-date",
-  "x-amz-content-sha256",
-  "x-amz-security-token",
-]);
-
-const CANONICAL_S3_HEADERS: Record<string, string> = {
-  authorization: "Authorization",
-  "content-md5": "Content-MD5",
-  "x-amz-date": "X-Amz-Date",
-  "x-amz-content-sha256": "X-Amz-Content-Sha256",
-  "x-amz-security-token": "X-Amz-Security-Token",
-  range: "Range",
-};
-
 const DEFAULT_MAX_PAGES = 10_000;
 const S3_DELETE_BATCH_LIMIT = 1000;
-
-function escapeXmlText(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
-}
-
-export function buildS3DeleteObjectsXml(keys: string[]): string {
-  const objects = keys
-    .map((key) => `<Object><Key>${escapeXmlText(key)}</Key></Object>`)
-    .join("");
-  return `<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>false</Quiet>${objects}</Delete>`;
-}
-
-export interface ParsedS3DeleteResult {
-  deletedKeys: string[];
-  errors: Array<{ key: string; code: string; message: string }>;
-}
-
-function parseS3XmlRoot(
-  xmlText: string,
-  expectedRoot: string,
-  label: string,
-): Record<string, unknown> | null {
-  if (!xmlText || !xmlText.trim()) {
-    throw new Error(`Empty S3 ${label} XML response`);
-  }
-
-  let parsedRoot;
-  try {
-    parsedRoot = parseXmlRoot(xmlText);
-  } catch {
-    throw new Error(`Invalid S3 ${label} XML response`);
-  }
-
-  if (parsedRoot.rootName === "error") {
-    const code = isXmlRecord(parsedRoot.value)
-      ? asXmlText(parsedRoot.value.code)?.trim() || "Unknown"
-      : "Unknown";
-    throw new Error(`S3 error response: ${code}`);
-  }
-
-  if (parsedRoot.rootName !== expectedRoot) {
-    throw new Error(`Invalid S3 ${label} XML response`);
-  }
-
-  if (typeof parsedRoot.value === "string") {
-    if (parsedRoot.value.trim() === "") return null;
-    throw new Error(`Invalid S3 ${label} XML response`);
-  }
-
-  return parsedRoot.value;
-}
-
-/**
- * Strictly parses an S3 DeleteObjects `<DeleteResult>` XML response.
- * Throws on malformed/non-DeleteResult XML or top-level S3 `<Error>` payloads.
- */
-export function parseDeleteObjectsXml(xmlText: string): ParsedS3DeleteResult {
-  const root = parseS3XmlRoot(xmlText, "deleteresult", "DeleteObjects");
-  if (!root) return { deletedKeys: [], errors: [] };
-
-  const deletedKeys: string[] = [];
-  for (const item of asXmlArray(root.deleted)) {
-    if (!isXmlRecord(item)) continue;
-    const key = asXmlText(item.key);
-    if (key) deletedKeys.push(key);
-  }
-
-  const errors: Array<{ key: string; code: string; message: string }> = [];
-  for (const item of asXmlArray(root.error)) {
-    if (!isXmlRecord(item)) continue;
-    const key = asXmlText(item.key) ?? "";
-    const code = asXmlText(item.code)?.trim() || "Error";
-    const message = asXmlText(item.message)?.trim() || code;
-    errors.push({ key, code, message });
-  }
-
-  return { deletedKeys, errors };
-}
-
-export interface S3ObjectEntry {
-  key: string;
-  size?: number;
-  etag?: string;
-  lastModified?: string;
-}
-
-export interface ListObjectsV2Page {
-  objects: S3ObjectEntry[];
-  isTruncated: boolean;
-  nextContinuationToken?: string;
-}
-
-function decodeS3UrlEncoding(value: string): string {
-  const plusAsSpace = value.replace(/\+/g, " ");
-  try {
-    return decodeURIComponent(plusAsSpace);
-  } catch {
-    return plusAsSpace;
-  }
-}
-
-/**
- * Namespace-aware parser for S3 ListObjectsV2 XML responses powered by native `DOMParser`.
- * Throws on non-ListBucketResult, truncated/malformed XML, or S3 <Error> payloads.
- */
-export function parseListObjectsV2Xml(xmlText: string): ListObjectsV2Page {
-  const root = parseS3XmlRoot(xmlText, "listbucketresult", "ListObjectsV2");
-  if (!root) return { objects: [], isTruncated: false };
-
-  const isUrlEncoded =
-    asXmlText(root.encodingtype)?.trim().toLowerCase() === "url";
-  const decodeValue = (raw: string): string =>
-    isUrlEncoded ? decodeS3UrlEncoding(raw) : raw;
-
-  const isTruncated =
-    asXmlText(root.istruncated)?.trim().toLowerCase() === "true";
-  const rawToken = asXmlText(root.nextcontinuationtoken)?.trim();
-  const nextContinuationToken = rawToken ? decodeValue(rawToken) : undefined;
-
-  const objects: S3ObjectEntry[] = [];
-  for (const item of asXmlArray(root.contents)) {
-    if (!isXmlRecord(item)) continue;
-
-    // Do not trim leading/trailing spaces inside S3 keys; they are valid key characters.
-    const rawKey = asXmlText(item.key);
-    if (!rawKey) continue;
-    const key = decodeValue(rawKey);
-    if (!key) continue;
-
-    const rawSize = asXmlText(item.size)?.trim();
-    const size = rawSize && /^\d+$/.test(rawSize) ? Number(rawSize) : undefined;
-    const etag = asXmlText(item.etag)?.trim() || undefined;
-    const lastModified = asXmlText(item.lastmodified)?.trim() || undefined;
-    objects.push({ key, size, etag, lastModified });
-  }
-
-  return {
-    objects,
-    isTruncated,
-    nextContinuationToken: nextContinuationToken || undefined,
-  };
-}
 
 /**
  * Extracts a safe relative path under rule.prefix from an S3 object key.
@@ -358,90 +142,6 @@ export function buildS3ListUrl(
     url.searchParams.set("continuation-token", options.continuationToken);
   }
   return url.toString();
-}
-
-export interface SignS3RequestOptions {
-  /** Override signing timestamp in AWS ISO8601 basic format (YYYYMMDDTHHMMSSZ), e.g. for deterministic tests. */
-  datetime?: string;
-}
-
-/**
- * Signs an S3 HTTP request using AWS SigV4 (via aws4fetch's AwsV4Signer).
- * Covers method, canonical URI & sorted query, host (incl. non-default port),
- * x-amz-date, x-amz-content-sha256, optional x-amz-security-token, Range, and any x-amz-* headers.
- */
-export async function signS3Request(
-  rule: S3Rule,
-  request: PrepareRequestInput,
-  secrets: SecretResolver,
-  options: SignS3RequestOptions = {},
-): Promise<PreparedRequest> {
-  const { accessKeyId, secretAccessKey, sessionToken } = resolveS3Credentials(
-    rule,
-    secrets,
-  );
-
-  // Merge non-reserved custom headers first, then explicit request headers.
-  const mergedHeaders: Record<string, string> = {};
-  for (const [rawName, rawValue] of Object.entries(rule.customHeaders)) {
-    const name = rawName.trim();
-    if (!name || !rawValue || RESERVED_S3_CUSTOM_HEADERS.has(name.toLowerCase())) {
-      continue;
-    }
-    setHeaderIgnoreCase(mergedHeaders, name, rawValue);
-  }
-  for (const [rawName, rawValue] of Object.entries(request.headers)) {
-    const name = rawName.trim();
-    if (name) setHeaderIgnoreCase(mergedHeaders, name, rawValue);
-  }
-
-  // Build the exact subset of headers signed by SigV4:
-  // x-amz-content-sha256 (empty hash for GET/HEAD, real SHA-256 when body is provided),
-  // Range (if present), and any x-amz-* headers.
-  // Content-Type and transport/proxy headers remain unsigned so requestUrl normalization cannot break SigV4.
-  const headersToSign: Record<string, string> = {
-    "x-amz-content-sha256": await computePayloadSha256Hex(request.body),
-  };
-
-  const rangeHeader = getHeaderIgnoreCase(mergedHeaders, "range");
-  if (rangeHeader) headersToSign["range"] = rangeHeader;
-
-  const contentMd5Header = getHeaderIgnoreCase(mergedHeaders, "content-md5");
-  if (contentMd5Header) headersToSign["content-md5"] = contentMd5Header;
-
-  for (const [k, v] of Object.entries(mergedHeaders)) {
-    const lower = k.toLowerCase();
-    if (
-      lower.startsWith("x-amz-") &&
-      lower !== "x-amz-date" &&
-      lower !== "x-amz-security-token" &&
-      lower !== "x-amz-content-sha256"
-    ) {
-      headersToSign[lower] = v;
-    }
-  }
-
-  const signer = new AwsV4Signer({
-    method: request.method.toUpperCase(),
-    url: request.url,
-    headers: headersToSign,
-    accessKeyId,
-    secretAccessKey,
-    sessionToken,
-    service: "s3",
-    region: rule.region?.trim() || "us-east-1",
-    datetime: options.datetime,
-    allHeaders: true,
-  });
-
-  const signed = await signer.sign();
-
-  const finalHeaders: Record<string, string> = { ...mergedHeaders };
-  signed.headers.forEach((value, key) => {
-    setHeaderIgnoreCase(finalHeaders, CANONICAL_S3_HEADERS[key] ?? key, value);
-  });
-
-  return { url: signed.url.toString(), headers: finalHeaders };
 }
 
 export class S3Provider implements RemoteProvider<S3Rule> {

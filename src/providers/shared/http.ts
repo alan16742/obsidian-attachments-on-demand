@@ -3,15 +3,15 @@ import {
   type RequestUrlParam,
   type RequestUrlResponse,
 } from "obsidian";
-import { buildRemoteVersion, errorMessage } from "../core/rules";
-import { ConcurrencyLimiter } from "../core/concurrency-limiter";
+import { buildRemoteVersion, errorMessage } from "../../core/rules";
+import { ConcurrencyLimiter } from "../../core/concurrency-limiter";
 import {
   EMPTY_SECRET_RESOLVER,
   redactRuleSecrets,
   resolveWebDavPassword,
   type SecretResolver,
-} from "../core/secrets";
-import type { FolderRule, WebDavRule } from "../core/types";
+} from "../../core/secrets";
+import type { FolderRule, WebDavRule } from "../../core/types";
 import type {
   DeleteObjectsOptions,
   ObjectTransferContext,
@@ -19,7 +19,7 @@ import type {
   RemoteDeleteBatchResult,
   RemoteProvider,
   RequestUrlFn,
-} from "./types";
+} from "../types";
 
 export function toPutObjectResult(
   headers: Record<string, string> | undefined,

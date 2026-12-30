@@ -189,24 +189,24 @@ export function countReferencingNotes(
 }
 
 async function removeEmptyFolderTree(
-  vault: Vault,
+  app: App,
   folder: TFolder,
 ): Promise<void> {
   const children = Array.isArray(folder.children) ? [...folder.children] : [];
   for (const child of children) {
     if (child instanceof TFolder) {
-      await removeEmptyFolderTree(vault, child);
+      await removeEmptyFolderTree(app, child);
     }
   }
 
   try {
-    if (typeof vault.adapter?.list === "function") {
-      const listed = await vault.adapter.list(folder.path);
+    if (typeof app.vault.adapter?.list === "function") {
+      const listed = await app.vault.adapter.list(folder.path);
       if (listed.files.length > 0 || listed.folders.length > 0) return;
     } else if (Array.isArray(folder.children) && folder.children.length > 0) {
       return;
     }
-    await vault.delete(folder);
+    await app.fileManager.trashFile(folder);
   } catch {
     // Best-effort empty folder cleanup; never fail deletion if folder cannot be removed.
   }
@@ -274,8 +274,8 @@ async function deleteGroupedByRule<T extends { relativePath: string }>(
 
 /**
  * Deletes remote objects first (using S3 batch DeleteObjects or WebDAV verified
- * collection DELETE when applicable), then deletes only the confirmed-deleted
- * local files (0-byte via `vault.delete`, non-empty via `fileManager.trashFile`).
+ * collection DELETE when applicable), then removes only the confirmed-deleted
+ * local files via `fileManager.trashFile`.
  */
 export async function executeRemoteDelete(
   selection: RemoteDeleteSelection,
@@ -306,11 +306,7 @@ export async function executeRemoteDelete(
       continue;
     }
     try {
-      if (live.stat.size === 0) {
-        await app.vault.delete(live);
-      } else {
-        await app.fileManager.trashFile(live);
-      }
+      await app.fileManager.trashFile(live);
       deleted++;
     } catch (err) {
       localFailed.push({ path: live.path, error: errorMessage(err) });
@@ -319,7 +315,7 @@ export async function executeRemoteDelete(
 
   if (!isCancelled() && remoteFailed.length === 0 && localFailed.length === 0) {
     for (const expanded of selection.expandedFolders) {
-      await removeEmptyFolderTree(app.vault, expanded.folder);
+      await removeEmptyFolderTree(app, expanded.folder);
     }
   }
 
@@ -376,7 +372,7 @@ export async function executeDeleteStaleRemoteCopies(
     const live = app.vault.getAbstractFileByPath(entry.oldPath);
     if (live instanceof TFile && live.stat.size === 0) {
       try {
-        await app.vault.delete(live);
+        await app.fileManager.trashFile(live);
       } catch (err) {
         log(
           "Failed to remove 0-byte placeholder after deleting stale remote copy:",

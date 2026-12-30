@@ -29,8 +29,12 @@ export function classifyBaselineUpload(
   const strongBoth =
     isStrongRemoteVersion(baselineRemoteVersion) &&
     isStrongRemoteVersion(remoteVersion);
-  if (strongBoth && baselineRemoteVersion === remoteVersion) {
-    return { kind: "fast_forward_upload", remoteVersion: remoteVersion! };
+  if (
+    strongBoth &&
+    remoteVersion !== undefined &&
+    baselineRemoteVersion === remoteVersion
+  ) {
+    return { kind: "fast_forward_upload", remoteVersion };
   }
   return {
     kind: "conflict",

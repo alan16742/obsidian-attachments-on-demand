@@ -129,7 +129,7 @@ function getInternalRename(
   if (typeof adapter.getFullPath !== "function") return null;
   if (Platform.isDesktop) {
     const fsPromises = (
-      globalThis as unknown as {
+      window as unknown as {
         require?: (id: string) => {
           promises?: { rename?: (a: string, b: string) => Promise<void> };
         };
@@ -380,13 +380,19 @@ export async function downloadAndHydrateFile(
     let firstError: unknown = null;
     let flushChain: Promise<void> = Promise.resolve();
 
+    const appendBinary = adapter.appendBinary?.bind(adapter);
+    if (!appendBinary) {
+      throw new Error("Adapter does not support appendBinary");
+    }
+
     const flushReady = (): Promise<void> => {
       flushChain = flushChain.then(async () => {
         while (completed.has(nextToWrite)) {
           if (firstError || isCancelled()) return;
-          const chunkBuf = completed.get(nextToWrite)!;
+          const chunkBuf = completed.get(nextToWrite);
           completed.delete(nextToWrite);
-          await adapter.appendBinary!(tmpPath, chunkBuf);
+          if (!chunkBuf) continue;
+          await appendBinary(tmpPath, chunkBuf);
           bytesWritten += chunkBuf.byteLength;
           nextToWrite++;
         }
@@ -403,7 +409,7 @@ export async function downloadAndHydrateFile(
         ) {
           await flushChain;
           if (completed.size >= chunkConcurrency * 2) {
-            await new Promise((r) => setTimeout(r, 20));
+            await new Promise((r) => window.setTimeout(r, 20));
           }
         }
         if (firstError || isCancelled()) break;
@@ -471,7 +477,9 @@ export async function downloadAndHydrateFile(
       throw new HydrationCancelledError();
     }
     if (firstError) {
-      throw firstError;
+      throw firstError instanceof Error
+        ? firstError
+        : new Error(String(firstError));
     }
     if (bytesWritten !== totalSize) {
       throw new Error(

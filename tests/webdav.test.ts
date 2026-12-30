@@ -440,6 +440,12 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       sampleRule,
       ["jpg", "png"],
       {
+        fileManager: {
+          trashFile: async (file) => {
+            await vault.delete(file);
+            return true;
+          },
+        },
         requestFn,
         secrets: sampleSecrets,
         allRules: [sampleRule, childRule],
@@ -525,6 +531,12 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       sampleRule,
       ["jpg", "png"],
       {
+        fileManager: {
+          trashFile: async (file) => {
+            await vault.delete(file);
+            return true;
+          },
+        },
         requestFn,
         secrets: sampleSecrets,
         retryDelayBaseMs: 0,
@@ -734,6 +746,12 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       sampleRule,
       ["jpg", "png"],
       {
+        fileManager: {
+          trashFile: async (file) => {
+            await vault.delete(file);
+            return true;
+          },
+        },
         requestFn,
         secrets: sampleSecrets,
         retryDelayBaseMs: 0,

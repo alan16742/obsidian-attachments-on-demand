@@ -799,6 +799,12 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
       sampleRule,
       ["jpg", "png"],
       {
+        fileManager: {
+          trashFile: async (file) => {
+            await app.vault.delete(file);
+            return true;
+          },
+        },
         requestFn: async () => ({
           status: 207,
           headers: {},

@@ -18,11 +18,11 @@ export class UploadStatusBar {
     const hasUpload = stats.pending > 0 || stats.active > 0;
     if (!hasUpload && activeDownloadCount === 0 && !stats.persistError) {
       this.el.setText("");
-      this.el.style.display = "none";
+      this.el.addClass("aod-hidden");
       return;
     }
 
-    this.el.style.display = "";
+    this.el.removeClass("aod-hidden");
     const parts: string[] = [];
     if (activeDownloadCount > 0) {
       parts.push(`↓ ${activeDownloadCount}`);

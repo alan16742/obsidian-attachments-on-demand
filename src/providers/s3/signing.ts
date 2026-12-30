@@ -44,7 +44,7 @@ export async function computePayloadSha256Hex(
   if (!body || body.byteLength === 0) {
     return EMPTY_PAYLOAD_SHA256;
   }
-  const hashBuf = await globalThis.crypto.subtle.digest(
+  const hashBuf = await window.crypto.subtle.digest(
     "SHA-256",
     body as BufferSource,
   );

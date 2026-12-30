@@ -250,7 +250,7 @@ export async function tryOpenListMultipartUpload(
         }
         polls++;
         await new Promise((r) =>
-          setTimeout(r, OPENLIST_COMPLETE_POLL_INTERVAL_MS),
+          window.setTimeout(r, OPENLIST_COMPLETE_POLL_INTERVAL_MS),
         );
         const statusRes = await providerRequest(provider, rule, ctx, {
           url: buildApiUrl(

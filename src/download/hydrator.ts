@@ -83,7 +83,7 @@ export class PlaceholderHydrator {
   private readonly limiter: ConcurrencyLimiter;
   private destroyed = false;
   private observer: MutationObserver | null = null;
-  private observerStopTimer: ReturnType<typeof setTimeout> | null = null;
+  private observerStopTimer: number | null = null;
   private lastNoticeAt = 0;
 
   constructor(
@@ -739,14 +739,14 @@ export class PlaceholderHydrator {
     this.replaceInDocuments([[oldSrc, newSrc]]);
 
     // Guard against the race where hydration finishes before Obsidian mounts the element into DOM.
-    if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(() => {
+    if (typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(() => {
         if (!this.destroyed) {
           this.replaceInDocuments(this.sentinels.getActiveResolvedPairs());
         }
       });
     }
-    setTimeout(() => {
+    window.setTimeout(() => {
       if (!this.destroyed) {
         this.replaceInDocuments(this.sentinels.getActiveResolvedPairs());
       }
@@ -783,16 +783,16 @@ export class PlaceholderHydrator {
     }
 
     if (this.observerStopTimer) {
-      clearTimeout(this.observerStopTimer);
+      window.clearTimeout(this.observerStopTimer);
     }
-    this.observerStopTimer = setTimeout(() => {
+    this.observerStopTimer = window.setTimeout(() => {
       this.stopObserver();
     }, 5_000);
   }
 
   private stopObserver(): void {
     if (this.observerStopTimer) {
-      clearTimeout(this.observerStopTimer);
+      window.clearTimeout(this.observerStopTimer);
       this.observerStopTimer = null;
     }
     if (this.observer) {

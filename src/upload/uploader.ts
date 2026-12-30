@@ -106,7 +106,7 @@ export class AttachmentUploader {
   private readonly staleRemoteCopies = new Map<string, StaleRemoteCopyRecord>();
   private readonly settleTimers = new Map<
     string,
-    { timer: ReturnType<typeof setTimeout>; checks: number }
+    { timer: number; checks: number }
   >();
   private readonly recentZeroByteCreates = new Map<string, number>();
   private providerCacheScope: object = {};
@@ -691,7 +691,7 @@ export class AttachmentUploader {
   private cancelSettleTimer(path: string): void {
     const entry = this.settleTimers.get(path);
     if (entry) {
-      clearTimeout(entry.timer);
+      window.clearTimeout(entry.timer);
       this.settleTimers.delete(path);
     }
   }
@@ -704,7 +704,7 @@ export class AttachmentUploader {
       return;
     }
 
-    const timer = setTimeout(() => {
+    const timer = window.setTimeout(() => {
       this.settleTimers.delete(path);
       if (this.destroyed) return;
       const rec = this.queueStore.get(path);

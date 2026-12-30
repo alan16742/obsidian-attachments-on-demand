@@ -433,7 +433,7 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
     ).toBe(2);
   });
 
-  it("deletes remote first, preserves local files on remote failure, uses vault.delete for 0B and trashFile for non-empty, and cleans only truly empty folders", async () => {
+  it("deletes remote first, preserves local files on remote failure, uses trashFile for files and empty folders, and cleans only truly empty folders", async () => {
     const placeholder = new TFile("_ignore/s3/trip/p.png", 0);
     const hydrated = new TFile("_ignore/s3/trip/h.jpg", 4096);
     const locked = new TFile("_ignore/s3/trip/locked.png", 2048);
@@ -450,7 +450,6 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
       [tripFolder.path, tripFolder],
     ]);
 
-    const vaultDeleted: string[] = [];
     const trashed: string[] = [];
 
     const app = {
@@ -469,15 +468,12 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
             (f): f is TFile => f instanceof TFile,
           ),
         getAbstractFileByPath: (p: string) => tfiles.get(p) ?? null,
-        async delete(f: TFile | TFolder) {
-          vaultDeleted.push(f.path);
-          tfiles.delete(f.path);
-        },
       },
       fileManager: {
-        async trashFile(f: TFile) {
+        async trashFile(f: TFile | TFolder) {
           trashed.push(f.path);
           tfiles.delete(f.path);
+          return true;
         },
       },
     } as unknown as App;
@@ -508,8 +504,10 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
 
     expect(partialRes.deleted).toBe(2);
     expect(partialRes.remoteFailed).toHaveLength(1);
-    expect(vaultDeleted).toEqual(["_ignore/s3/trip/p.png"]);
-    expect(trashed).toEqual(["_ignore/s3/trip/h.jpg"]);
+    expect(trashed).toEqual([
+      "_ignore/s3/trip/p.png",
+      "_ignore/s3/trip/h.jpg",
+    ]);
     expect(tfiles.has("_ignore/s3/trip/locked.png")).toBe(true);
     expect(tfiles.has("_ignore/s3/trip")).toBe(true);
 
@@ -534,11 +532,9 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
     expect(finalRes.deleted).toBe(1);
     expect(finalRes.remoteFailed).toEqual([]);
     expect(trashed).toEqual([
+      "_ignore/s3/trip/p.png",
       "_ignore/s3/trip/h.jpg",
       "_ignore/s3/trip/locked.png",
-    ]);
-    expect(vaultDeleted).toEqual([
-      "_ignore/s3/trip/p.png",
       "_ignore/s3/trip",
     ]);
     expect(tfiles.has("_ignore/s3/trip")).toBe(false);
@@ -557,9 +553,12 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
     const app = {
       vault: {
         getAbstractFileByPath: (p: string) => tfiles.get(p) ?? null,
-        async delete(f: TFile) {
+      },
+      fileManager: {
+        async trashFile(f: TFile) {
           deletedLocal.push(f.path);
           tfiles.delete(f.path);
+          return true;
         },
       },
     } as unknown as App;

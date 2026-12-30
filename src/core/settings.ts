@@ -170,7 +170,7 @@ function clampSetting(val: unknown, key: NumericSettingKey): number {
 
 export function generateRuleId(usedIds?: ReadonlySet<string>): string {
   for (let i = 0; i < 8; i++) {
-    const candidate = `rule-${globalThis.crypto.randomUUID()}`;
+    const candidate = `rule-${window.crypto.randomUUID()}`;
     if (!usedIds || !usedIds.has(candidate)) {
       return candidate;
     }

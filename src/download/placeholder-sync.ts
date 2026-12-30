@@ -1,4 +1,9 @@
-import { requestUrl, type TFile, type Vault } from "obsidian";
+import {
+  requestUrl,
+  type FileManager,
+  type TFile,
+  type Vault,
+} from "obsidian";
 import {
   getProviderForRule,
   redactRuleSecrets,
@@ -35,6 +40,8 @@ async function ensureVaultFolderTree(
 }
 
 export interface SyncRuleOptions {
+  /** Obsidian FileManager used to remove stale 0-byte placeholders via the user's trash preference. */
+  fileManager?: Pick<FileManager, "trashFile">;
   requestFn?: RequestUrlFn;
   maxKeysPerPage?: number;
   retryDelayBaseMs?: number;
@@ -183,10 +190,16 @@ export async function syncPlaceholdersForRule(
       }
 
       if (file.stat.size === 0) {
+        if (!options.fileManager) {
+          summary.errors.push(
+            `Remove ${file.path} failed: FileManager is unavailable`,
+          );
+          continue;
+        }
         try {
-          await vault.delete(file);
+          await options.fileManager.trashFile(file);
           summary.removedPlaceholders++;
-          log("Deleted stale 0-byte placeholder:", file.path);
+          log("Removed stale 0-byte placeholder:", file.path);
         } catch (err) {
           summary.errors.push(
             `Remove ${file.path} failed: ${errorMessage(err)}`,

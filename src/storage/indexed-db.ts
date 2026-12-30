@@ -89,7 +89,7 @@ export function getObsidianDbName(app: App): string {
 
 function openIndexedDb(dbName: string): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = globalThis.indexedDB.open(dbName, DB_VERSION);
+    const req = window.indexedDB.open(dbName, DB_VERSION);
 
     req.onupgradeneeded = () => {
       const db = req.result;
@@ -232,7 +232,7 @@ export class BufferedKeyValueStore<T> {
   private dirtyClear = false;
   private needsFullResync = false;
   private lastError: string | null = null;
-  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+  private flushTimer: number | null = null;
   private writeChain: Promise<void> = Promise.resolve();
 
   constructor(table: KeyValueTable<T>, options: BufferedStoreOptions<T> = {}) {
@@ -296,7 +296,7 @@ export class BufferedKeyValueStore<T> {
       return;
     }
     if (this.flushTimer !== null) return;
-    this.flushTimer = setTimeout(() => {
+    this.flushTimer = window.setTimeout(() => {
       this.flushTimer = null;
       void this.flush();
     }, this.debounceMs);
@@ -304,7 +304,7 @@ export class BufferedKeyValueStore<T> {
 
   flush(): Promise<boolean> {
     if (this.flushTimer !== null) {
-      clearTimeout(this.flushTimer);
+      window.clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
 
@@ -378,7 +378,7 @@ export async function openObsidianLocalDb(
   app: App,
   options: OpenLocalDbOptions = {},
 ): Promise<LocalDatabase> {
-  if (typeof globalThis.indexedDB === "undefined") {
+  if (typeof window.indexedDB === "undefined") {
     return {
       uploadQueueTable: createMemoryTable<PendingUploadRecord>(),
       lruTable: createMemoryTable<LruManagedEntry>(),

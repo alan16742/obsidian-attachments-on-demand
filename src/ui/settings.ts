@@ -5,6 +5,8 @@ import {
   PluginSettingTab,
   SecretComponent,
   Setting,
+  type SettingDefinitionItem,
+  type SettingGroupItem,
   type TextComponent,
 } from "obsidian";
 import { getCacheUsage } from "../download";
@@ -52,23 +54,137 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
-  display(): void {
-    const { containerEl } = this;
-    containerEl.empty();
-    this.ruleWarningEls.clear();
-    this.ruleFieldCheckers.clear();
-
-    containerEl
-      .createDiv({ cls: "aod-warning-box" })
-      .setText(t("settings.syncWarning"));
-
-    containerEl.createEl("h3", { text: t("settings.section.rules") });
-
-    this.plugin.settings.rules.forEach((rule, index) => {
-      this.renderRuleCard(containerEl, rule, index);
+  getSettingDefinitions(): SettingDefinitionItem[] {
+    const ruleItems = this.plugin.settings.rules.map((rule, index) => {
+      const ruleId = rule.id;
+      const descriptor = getProviderDescriptor(rule);
+      return {
+        id: `rule-${ruleId}`,
+        name: `${descriptor.tag} ${rule.localFolder || t("settings.rule.defaultTitle", { index: index + 1 })}`,
+        render: (setting: Setting) => {
+          setting.settingEl.empty();
+          setting.settingEl.addClass("aod-setting-def-host");
+          const live = this.getLiveRule(ruleId) ?? rule;
+          this.renderRuleCard(setting.settingEl, live, index);
+          return () => {
+            this.ruleWarningEls.delete(ruleId);
+            this.ruleFieldCheckers.delete(ruleId);
+          };
+        },
+      };
     });
 
-    new Setting(containerEl)
+    const storageItems: SettingGroupItem[] = [
+      {
+        id: "maxLocalCacheMB",
+        name: t("settings.maxCache.name"),
+        desc: t("settings.maxCache.desc", {
+          max: NUMERIC_SETTINGS.maxLocalCacheMB.max,
+          bytes: "0 B",
+          count: 0,
+        }),
+        render: (setting: Setting) => {
+          this.configureMaxCacheRow(setting);
+        },
+      },
+    ];
+
+    for (const spec of GLOBAL_SETTING_SPECS) {
+      if (spec.section !== "storage") continue;
+      storageItems.push({
+        id: spec.key,
+        name: spec.name(),
+        desc:
+          spec.kind === "numeric"
+            ? spec.desc(NUMERIC_SETTINGS[spec.key as NumericSettingKey])
+            : spec.desc(),
+        visible: spec.when ? () => Boolean(spec.when?.(this.plugin.settings)) : true,
+        render: (setting: Setting) => {
+          this.configureGlobalSpecRow(setting, spec);
+        },
+      });
+      if (spec.key === "autoUpdateDelaySeconds") {
+        storageItems.push({
+          id: "extensions",
+          name: t("settings.extensions.name"),
+          desc: t("settings.extensions.desc"),
+          render: (setting: Setting) => {
+            this.configureExtensionsRow(setting);
+          },
+        });
+      }
+    }
+
+    const diagnosticsItems: SettingGroupItem[] = GLOBAL_SETTING_SPECS.filter(
+      (spec) => spec.section === "diagnostics",
+    ).map((spec) => ({
+      id: spec.key,
+      name: spec.name(),
+      desc:
+        spec.kind === "numeric"
+          ? spec.desc(NUMERIC_SETTINGS[spec.key as NumericSettingKey])
+          : spec.desc(),
+      visible: spec.when ? () => Boolean(spec.when?.(this.plugin.settings)) : true,
+      render: (setting: Setting) => {
+        this.configureGlobalSpecRow(setting, spec);
+      },
+    }));
+
+    diagnosticsItems.push({
+      id: "retryFailed",
+      name: t("settings.retryFailed.name"),
+      desc: t("settings.retryFailed.desc"),
+      render: (setting: Setting) => {
+        this.configureRetryFailedRow(setting);
+      },
+    });
+
+    return [
+      {
+        id: "syncWarning",
+        name: t("settings.syncWarning"),
+        searchable: false,
+        render: (setting: Setting) => {
+          setting.settingEl.empty();
+          setting.settingEl.addClass("aod-setting-def-host");
+          setting.settingEl
+            .createDiv({ cls: "aod-warning-box" })
+            .setText(t("settings.syncWarning"));
+        },
+      },
+      {
+        type: "group",
+        id: "rules",
+        heading: t("settings.section.rules"),
+        items: [
+          ...ruleItems,
+          {
+            id: "globalActions",
+            name: t("settings.addRule"),
+            searchable: false,
+            render: (setting: Setting) => {
+              this.configureGlobalActionsRow(setting);
+            },
+          },
+        ],
+      },
+      {
+        type: "group",
+        id: "storage",
+        heading: t("settings.section.storage"),
+        items: storageItems,
+      },
+      {
+        type: "group",
+        id: "diagnostics",
+        heading: t("settings.section.diagnostics"),
+        items: diagnosticsItems,
+      },
+    ];
+  }
+
+  private configureGlobalActionsRow(setting: Setting): Setting {
+    return setting
       .setClass("aod-global-actions")
       .addButton((btn) =>
         btn
@@ -82,7 +198,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               createDefaultRule("webdav", generateRuleId(usedIds)),
             );
             await this.plugin.saveSettings();
-            this.display();
+            this.update();
           }),
       )
       .addButton((btn) =>
@@ -95,9 +211,9 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           }
         }),
       );
+  }
 
-    containerEl.createEl("h3", { text: t("settings.section.storage") });
-
+  private configureMaxCacheRow(setting: Setting): Setting {
     const usage = getCacheUsage(
       this.app.vault,
       this.plugin.settings.rules,
@@ -106,8 +222,8 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       this.plugin.hydrator.getManagedEntries(),
     );
 
-    this.addNumericSetting(
-      containerEl,
+    return this.configureNumericSetting(
+      setting,
       t("settings.maxCache.name"),
       ({ max }) =>
         t("settings.maxCache.desc", {
@@ -134,44 +250,40 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
                 })
               : t("settings.maxCache.withinLimitNotice"),
           );
-          this.display();
+          this.update();
         } finally {
           btn.setDisabled(false);
         }
       }),
     );
+  }
 
-    this.renderSettingGroup(containerEl, "storage", (key) => {
-      if (key === "autoUpdateDelaySeconds") {
-        new Setting(containerEl)
-          .setName(t("settings.extensions.name"))
-          .setDesc(t("settings.extensions.desc"))
-          .addTextArea((text) => {
-            text
-              .setPlaceholder(DEFAULT_EXTENSIONS.join(", "))
-              .setValue(this.plugin.settings.extensions.join(", "))
-              .onChange(async (value) => {
-                this.plugin.settings.extensions = Array.from(
-                  new Set(
-                    value
-                      .split(/[,\s]+/)
-                      .map(normalizeExtension)
-                      .filter(Boolean),
-                  ),
-                );
-                await this.plugin.saveSettings();
-              });
-            text.inputEl.rows = 3;
-            text.inputEl.style.width = "100%";
+  private configureExtensionsRow(setting: Setting): Setting {
+    return setting
+      .setName(t("settings.extensions.name"))
+      .setDesc(t("settings.extensions.desc"))
+      .addTextArea((text) => {
+        text
+          .setPlaceholder(DEFAULT_EXTENSIONS.join(", "))
+          .setValue(this.plugin.settings.extensions.join(", "))
+          .onChange(async (value) => {
+            this.plugin.settings.extensions = Array.from(
+              new Set(
+                value
+                  .split(/[,\s]+/)
+                  .map(normalizeExtension)
+                  .filter(Boolean),
+              ),
+            );
+            await this.plugin.saveSettings();
           });
-      }
-    });
+        text.inputEl.rows = 3;
+        text.inputEl.addClass("aod-full-width-input");
+      });
+  }
 
-    containerEl.createEl("h3", { text: t("settings.section.diagnostics") });
-
-    this.renderSettingGroup(containerEl, "diagnostics");
-
-    new Setting(containerEl)
+  private configureRetryFailedRow(setting: Setting): Setting {
+    return setting
       .setName(t("settings.retryFailed.name"))
       .setDesc(t("settings.retryFailed.desc"))
       .addButton((btn) =>
@@ -186,39 +298,32 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       );
   }
 
-  private renderSettingGroup(
-    containerEl: HTMLElement,
-    section: "storage" | "diagnostics",
-    afterKey?: (key: NumericSettingKey | BooleanSettingKey) => void,
-  ): void {
-    for (const spec of GLOBAL_SETTING_SPECS) {
-      if (spec.section !== section) continue;
-      if (spec.when && !spec.when(this.plugin.settings)) continue;
-      if (spec.kind === "numeric") {
-        const key = spec.key as NumericSettingKey;
-        this.addNumericSetting(
-          containerEl,
-          spec.name(),
-          (bounds) => spec.desc(bounds),
-          key,
-          spec.emptyValue !== undefined ? { emptyValue: spec.emptyValue } : {},
-        );
-      } else {
-        const key = spec.key as BooleanSettingKey;
-        this.addToggleSetting(
-          containerEl,
-          spec.name(),
-          spec.desc(),
-          key,
-          spec.redisplay ? () => this.display() : undefined,
-        );
-      }
-      afterKey?.(spec.key);
+  private configureGlobalSpecRow(
+    setting: Setting,
+    spec: (typeof GLOBAL_SETTING_SPECS)[number],
+  ): Setting {
+    if (spec.kind === "numeric") {
+      const key = spec.key as NumericSettingKey;
+      return this.configureNumericSetting(
+        setting,
+        spec.name(),
+        (bounds) => spec.desc(bounds),
+        key,
+        spec.emptyValue !== undefined ? { emptyValue: spec.emptyValue } : {},
+      );
     }
+    const key = spec.key as BooleanSettingKey;
+    return this.configureToggleSetting(
+      setting,
+      spec.name(),
+      spec.desc(),
+      key,
+      spec.redisplay ? () => this.update() : undefined,
+    );
   }
 
-  private addNumericSetting(
-    containerEl: HTMLElement,
+  private configureNumericSetting(
+    setting: Setting,
     name: string,
     desc: string | ((bounds: { min: number; max: number }) => string),
     key: NumericSettingKey,
@@ -226,20 +331,20 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   ): Setting {
     const resolvedDesc =
       typeof desc === "function" ? desc(NUMERIC_SETTINGS[key]) : desc;
-    return new Setting(containerEl)
+    return setting
       .setName(name)
       .setDesc(resolvedDesc)
       .addText((text) => this.bindNumericInput(text, key, options));
   }
 
-  private addToggleSetting(
-    containerEl: HTMLElement,
+  private configureToggleSetting(
+    setting: Setting,
     name: string,
     desc: string,
     key: BooleanSettingKey,
     onAfterSave?: () => void,
   ): Setting {
-    return new Setting(containerEl)
+    return setting
       .setName(name)
       .setDesc(desc)
       .addToggle((toggle) =>
@@ -301,7 +406,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     }
     const text = parts.join(" ");
     el.setText(text);
-    el.style.display = text ? "" : "none";
+    el.toggleClass("aod-hidden", !text);
   }
 
   private async updateRule(
@@ -398,7 +503,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
             (r as unknown as R)[key] = next as R[K];
           });
         });
-      if (opts.fullWidth) text.inputEl.style.width = "100%";
+      if (opts.fullWidth) text.inputEl.addClass("aod-full-width-input");
     });
     if (opts.isInvalid) {
       this.registerFieldValidator(rule.id, setting.settingEl, rule, opts.isInvalid);
@@ -462,7 +567,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         await this.updateTypedRule(rule.id, rule.provider, (r) => {
           (r as unknown as R)[key] = val as R[K];
         });
-        if (redisplay) this.display();
+        if (redisplay) this.update();
       }),
     );
   }
@@ -473,6 +578,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     index: number,
   ): void {
     const ruleId = rule.id;
+    this.ruleFieldCheckers.set(ruleId, []);
     const card = containerEl.createDiv({ cls: "aod-rule-card" });
     const header = card.createDiv({ cls: "aod-rule-header" });
     const descriptor = getProviderDescriptor(rule);
@@ -505,7 +611,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           (r) => r.id !== ruleId,
         );
         await this.plugin.saveSettings();
-        this.display();
+        this.update();
       });
 
     this.addRuleToggleField(
@@ -558,7 +664,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
                 curr,
               );
               await this.plugin.saveSettings();
-              this.display();
+              this.update();
             }
           }
         });

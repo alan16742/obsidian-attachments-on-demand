@@ -14,7 +14,7 @@ export class SentinelRegistry {
   private pathToSentinel = new Map<string, string>();
   private resolvedMap = new Map<string, string>();
   private errorSvgUrl: string | null = null;
-  private revokeTimers = new Set<ReturnType<typeof setTimeout>>();
+  private revokeTimers = new Set<number>();
 
   getOrCreateLoadingSentinel(filePath: string): string {
     const existing = this.pathToSentinel.get(filePath);
@@ -44,7 +44,7 @@ export class SentinelRegistry {
     }
     this.resolvedMap.set(sentinelUrl, newUrl);
 
-    const timer = setTimeout(() => {
+    const timer = window.setTimeout(() => {
       this.revokeTimers.delete(timer);
       this.resolvedMap.delete(sentinelUrl);
       if (sentinelUrl.startsWith("blob:")) {
@@ -66,7 +66,7 @@ export class SentinelRegistry {
 
   destroy(): void {
     for (const timer of this.revokeTimers) {
-      clearTimeout(timer);
+      window.clearTimeout(timer);
     }
     this.revokeTimers.clear();
 

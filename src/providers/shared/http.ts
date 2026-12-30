@@ -209,7 +209,7 @@ export async function requestWithRetry(
     }
     if (retryDelayBaseMs > 0) {
       const delayMs = retryDelayBaseMs * Math.pow(3, attempt - 1);
-      await new Promise((r) => setTimeout(r, delayMs));
+      await new Promise((r) => window.setTimeout(r, delayMs));
     }
   }
 }

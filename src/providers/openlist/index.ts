@@ -343,9 +343,8 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
       }
 
       scannedPages++;
-      const pageItems = Array.isArray(env.data?.content)
-        ? env.data!.content!
-        : [];
+      const rawContent = env.data?.content;
+      const pageItems = Array.isArray(rawContent) ? rawContent : [];
       entries.push(...pageItems);
 
       const total =

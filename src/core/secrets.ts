@@ -17,7 +17,7 @@ export function createObsidianSecretResolver(app: App): SecretResolver {
 export function createMapSecretResolver(
   secrets: Record<string, string> | ReadonlyMap<string, string>,
 ): SecretResolver {
-  const map =
+  const map: ReadonlyMap<string, string> =
     secrets instanceof Map ? secrets : new Map(Object.entries(secrets));
   return {
     getSecret(id: string): string | null {

@@ -84,14 +84,14 @@ function createDebouncedPathBatch(
   onFlush: (paths: string[]) => void,
   delayMs = 500,
 ): DebouncedPathBatch {
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timer: number | null = null;
   const paths = new Set<string>();
   return {
     add(path: string) {
       if (isDisabled()) return;
       paths.add(path);
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
+      if (timer) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
         timer = null;
         const batch = Array.from(paths);
         paths.clear();
@@ -99,7 +99,7 @@ function createDebouncedPathBatch(
       }, delayMs);
     },
     clear() {
-      if (timer) clearTimeout(timer);
+      if (timer) window.clearTimeout(timer);
       timer = null;
       paths.clear();
     },
@@ -413,6 +413,7 @@ export class PluginActions {
       rule,
       settings.extensions,
       {
+        fileManager: app.fileManager,
         isCancelled: isUnloading,
         log: (m, ...a) => hydrator.log(m, ...a),
         allRules: settings.rules,

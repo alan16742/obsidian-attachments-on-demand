@@ -484,6 +484,12 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       baseS3Rule,
       ["jpg", "png", "mp4"],
       {
+        fileManager: {
+          trashFile: async (file) => {
+            await vault.delete(file);
+            return true;
+          },
+        },
         requestFn,
         secrets: baseS3Secrets,
         onLocalOnlyFile: (path) => localOnly.push(path),

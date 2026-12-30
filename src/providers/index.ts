@@ -41,15 +41,15 @@ const PROVIDER_REGISTRY: Record<
   RemoteProviderId,
   RemoteProvider<FolderRule>
 > = {
-  webdav: webDavProvider as unknown as RemoteProvider<FolderRule>,
-  s3: s3Provider as unknown as RemoteProvider<FolderRule>,
-  openlist: openListProvider as unknown as RemoteProvider<FolderRule>,
+  webdav: webDavProvider,
+  s3: s3Provider,
+  openlist: openListProvider,
 };
 
 export function getProviderForRule<R extends FolderRule>(
   rule: R,
 ): RemoteProvider<R> {
-  return PROVIDER_REGISTRY[rule.provider] as unknown as RemoteProvider<R>;
+  return PROVIDER_REGISTRY[rule.provider];
 }
 
 export function buildRemoteUrlForRule(

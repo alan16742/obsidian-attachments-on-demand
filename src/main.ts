@@ -41,7 +41,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
   private unpatchVault: (() => void) | null = null;
   private unloading = false;
   private saveQueue: Promise<void> = Promise.resolve();
-  private startupUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  private startupUpdateTimer: number | null = null;
   private lastPersistNoticeAt = 0;
 
   async onload(): Promise<void> {
@@ -209,7 +209,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
 
   private clearStartupUpdateTimer(): void {
     if (this.startupUpdateTimer) {
-      clearTimeout(this.startupUpdateTimer);
+      window.clearTimeout(this.startupUpdateTimer);
       this.startupUpdateTimer = null;
     }
   }
@@ -364,7 +364,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       this.hydrator.log(
         `Scheduling startup temp cleanup and placeholder update in ${delay}s`,
       );
-      this.startupUpdateTimer = setTimeout(() => {
+      this.startupUpdateTimer = window.setTimeout(() => {
         this.startupUpdateTimer = null;
         if (this.unloading) return;
         void this.hydrator.cleanupStaleTempFiles();

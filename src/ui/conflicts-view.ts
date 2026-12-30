@@ -279,157 +279,153 @@ export class ConflictsView extends ItemView {
 
     const allLocalOnlyPaths = localOnlyFiles.map((e) => e.path);
     const allOldPaths = staleCopies.map((e) => e.oldPath);
-    const sections: Array<PanelSectionSpec<any>> = [
-      {
-        sectionKey: "conflicts",
-        title: t("panel.conflictsTitle", { count: conflicts.length }),
-        items: conflicts,
-        emptyText: t("panel.conflictsEmpty"),
-        headerButtons: [
-          {
-            text: t("common.downloadAll"),
-            cls: "mod-warning",
-            busy: this.batchBusy,
-            disabled: this.batchBusy,
-            onClick: () =>
-              this.runBatchAction(() => actions.resolveAllConflictsByDownload()),
-          },
-          {
-            text: t("common.uploadAll"),
-            cls: "mod-warning",
-            busy: this.batchBusy,
-            disabled: this.batchBusy || !allowUpload,
-            onClick: () =>
-              this.runBatchAction(() => actions.resolveAllConflictsByUpload()),
-          },
-        ],
-        getPath: (item: (typeof conflicts)[number]) => item.path,
-        toCard: (item: (typeof conflicts)[number], isBusy: boolean) => {
-          const labelKey = CONFLICT_LABEL_KEYS[item.kind];
-          return {
-            name: baseName(item.path),
-            openPath: item.path,
-            badge: labelKey ? t(labelKey) : item.kind,
-            path: item.path,
-            detail: item.reason,
-            buttons: [
-              {
-                text: t("common.download"),
-                cls: "mod-warning",
-                busy: isBusy,
-                disabled: isBusy,
-                asyncRowKey: item.path,
-                onClick: () => actions.resolveConflictByDownload(item.path),
-              },
-              {
-                text: t("common.upload"),
-                cls: "mod-warning",
-                busy: isBusy,
-                disabled: isBusy || !allowUpload,
-                asyncRowKey: item.path,
-                onClick: () => actions.resolveConflictByUpload(item.path),
-              },
-            ],
-          };
+    this.renderSection(contentEl, {
+      sectionKey: "conflicts",
+      title: t("panel.conflictsTitle", { count: conflicts.length }),
+      items: conflicts,
+      emptyText: t("panel.conflictsEmpty"),
+      headerButtons: [
+        {
+          text: t("common.downloadAll"),
+          cls: "mod-warning",
+          busy: this.batchBusy,
+          disabled: this.batchBusy,
+          onClick: () =>
+            this.runBatchAction(() => actions.resolveAllConflictsByDownload()),
         },
-      },
-      {
-        sectionKey: "local-only",
-        title: t("panel.localOnlyTitle", { count: localOnlyFiles.length }),
-        items: localOnlyFiles,
-        optional: true,
-        hintText: !allowUpload ? t("panel.localOnlyHint") : undefined,
-        headerButtons: [
-          {
-            text: t("common.uploadAll"),
-            cls: "mod-cta",
-            busy: this.batchBusy,
-            disabled: this.batchBusy || !allowUpload,
-            onClick: () =>
-              this.runBatchAction(() =>
-                actions.uploadLocalOnlyFiles(allLocalOnlyPaths),
-              ),
-          },
-          {
-            text: t("common.dismissAll"),
-            disabled: this.batchBusy,
-            onClick: () => actions.dismissLocalOnlyFiles(allLocalOnlyPaths),
-          },
-        ],
-        getPath: (entry: (typeof localOnlyFiles)[number]) => entry.path,
-        toCard: (entry: (typeof localOnlyFiles)[number], isBusy: boolean) => ({
-          name: baseName(entry.path),
-          openPath: entry.path,
-          badge: t("panel.badge.localOnly"),
-          badgeTone: "neutral",
-          path: entry.path,
-          detail: formatBytes(entry.size),
+        {
+          text: t("common.uploadAll"),
+          cls: "mod-warning",
+          busy: this.batchBusy,
+          disabled: this.batchBusy || !allowUpload,
+          onClick: () =>
+            this.runBatchAction(() => actions.resolveAllConflictsByUpload()),
+        },
+      ],
+      getPath: (item) => item.path,
+      toCard: (item, isBusy) => {
+        const labelKey = CONFLICT_LABEL_KEYS[item.kind];
+        return {
+          name: baseName(item.path),
+          openPath: item.path,
+          badge: labelKey ? t(labelKey) : item.kind,
+          path: item.path,
+          detail: item.reason,
           buttons: [
+            {
+              text: t("common.download"),
+              cls: "mod-warning",
+              busy: isBusy,
+              disabled: isBusy,
+              asyncRowKey: item.path,
+              onClick: () => actions.resolveConflictByDownload(item.path),
+            },
             {
               text: t("common.upload"),
-              busy: isBusy,
-              disabled: isBusy || !allowUpload,
-              asyncRowKey: entry.path,
-              onClick: () => actions.uploadLocalOnlyFile(entry.path),
-            },
-            {
-              text: t("common.dismiss"),
-              disabled: isBusy,
-              onClick: () => actions.dismissLocalOnlyFiles([entry.path]),
-            },
-          ],
-        }),
-      },
-      {
-        sectionKey: "stale-copies",
-        title: t("panel.staleCopiesTitle", { count: staleCopies.length }),
-        items: staleCopies,
-        optional: true,
-        headerButtons: [
-          {
-            text: t("common.deleteAll"),
-            cls: "mod-warning",
-            busy: this.batchBusy,
-            disabled: this.batchBusy || !allowUpload,
-            onClick: () =>
-              this.runBatchAction(() =>
-                actions.deleteStaleRemoteCopies(allOldPaths),
-              ),
-          },
-          {
-            text: t("common.keepAll"),
-            disabled: this.batchBusy,
-            onClick: () => actions.dismissStaleRemoteCopies(allOldPaths),
-          },
-        ],
-        getPath: (entry: (typeof staleCopies)[number]) => entry.oldPath,
-        toCard: (entry: (typeof staleCopies)[number], isBusy: boolean) => ({
-          name: baseName(entry.oldPath),
-          badge: t("panel.badge.moved"),
-          path: entry.oldPath,
-          detail: `→ ${entry.newPath}`,
-          buttons: [
-            {
-              text: t("common.deleteRemote"),
               cls: "mod-warning",
               busy: isBusy,
               disabled: isBusy || !allowUpload,
-              asyncRowKey: entry.oldPath,
-              onClick: () => actions.deleteStaleRemoteCopies([entry.oldPath]),
-            },
-            {
-              text: t("common.keep"),
-              disabled: isBusy,
-              onClick: () => actions.dismissStaleRemoteCopies([entry.oldPath]),
+              asyncRowKey: item.path,
+              onClick: () => actions.resolveConflictByUpload(item.path),
             },
           ],
-        }),
+        };
       },
-    ];
+    });
 
-    for (const spec of sections) {
-      this.renderSection(contentEl, spec);
-    }
+    this.renderSection(contentEl, {
+      sectionKey: "local-only",
+      title: t("panel.localOnlyTitle", { count: localOnlyFiles.length }),
+      items: localOnlyFiles,
+      optional: true,
+      hintText: !allowUpload ? t("panel.localOnlyHint") : undefined,
+      headerButtons: [
+        {
+          text: t("common.uploadAll"),
+          cls: "mod-cta",
+          busy: this.batchBusy,
+          disabled: this.batchBusy || !allowUpload,
+          onClick: () =>
+            this.runBatchAction(() =>
+              actions.uploadLocalOnlyFiles(allLocalOnlyPaths),
+            ),
+        },
+        {
+          text: t("common.dismissAll"),
+          disabled: this.batchBusy,
+          onClick: () => actions.dismissLocalOnlyFiles(allLocalOnlyPaths),
+        },
+      ],
+      getPath: (entry) => entry.path,
+      toCard: (entry, isBusy) => ({
+        name: baseName(entry.path),
+        openPath: entry.path,
+        badge: t("panel.badge.localOnly"),
+        badgeTone: "neutral",
+        path: entry.path,
+        detail: formatBytes(entry.size),
+        buttons: [
+          {
+            text: t("common.upload"),
+            busy: isBusy,
+            disabled: isBusy || !allowUpload,
+            asyncRowKey: entry.path,
+            onClick: () => actions.uploadLocalOnlyFile(entry.path),
+          },
+          {
+            text: t("common.dismiss"),
+            disabled: isBusy,
+            onClick: () => actions.dismissLocalOnlyFiles([entry.path]),
+          },
+        ],
+      }),
+    });
+
+    this.renderSection(contentEl, {
+      sectionKey: "stale-copies",
+      title: t("panel.staleCopiesTitle", { count: staleCopies.length }),
+      items: staleCopies,
+      optional: true,
+      headerButtons: [
+        {
+          text: t("common.deleteAll"),
+          cls: "mod-warning",
+          busy: this.batchBusy,
+          disabled: this.batchBusy || !allowUpload,
+          onClick: () =>
+            this.runBatchAction(() =>
+              actions.deleteStaleRemoteCopies(allOldPaths),
+            ),
+        },
+        {
+          text: t("common.keepAll"),
+          disabled: this.batchBusy,
+          onClick: () => actions.dismissStaleRemoteCopies(allOldPaths),
+        },
+      ],
+      getPath: (entry) => entry.oldPath,
+      toCard: (entry, isBusy) => ({
+        name: baseName(entry.oldPath),
+        badge: t("panel.badge.moved"),
+        path: entry.oldPath,
+        detail: `→ ${entry.newPath}`,
+        buttons: [
+          {
+            text: t("common.deleteRemote"),
+            cls: "mod-warning",
+            busy: isBusy,
+            disabled: isBusy || !allowUpload,
+            asyncRowKey: entry.oldPath,
+            onClick: () => actions.deleteStaleRemoteCopies([entry.oldPath]),
+          },
+          {
+            text: t("common.keep"),
+            disabled: isBusy,
+            onClick: () => actions.dismissStaleRemoteCopies([entry.oldPath]),
+          },
+        ],
+      }),
+    });
   }
 
   private addButton(parent: HTMLElement, spec: CardButtonSpec): void {

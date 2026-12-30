@@ -377,24 +377,25 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   }
 
   private syncRuleWarning(rule: FolderRule): void {
+    const entry = this.ruleWarningEls.get(rule.id);
+    if (entry) {
+      const parts: string[] = [];
+      const warning = getRuleConfigWarning(rule, this.plugin.secrets);
+      if (warning) parts.push(warning);
+      if (this.editedMappingRuleIds.has(rule.id)) {
+        const pending = this.plugin.uploader.countPendingForRule(rule.id);
+        if (pending > 0) {
+          parts.push(tn("settings.rule.editPendingWarning", pending));
+        }
+      }
+      const text = parts.join(" ");
+      entry.box.setText(text);
+      entry.host.toggleClass("aod-hidden", !text);
+    }
     const checkers = this.ruleFieldCheckers.get(rule.id);
     if (checkers) {
       for (const check of checkers) check(rule);
     }
-    const entry = this.ruleWarningEls.get(rule.id);
-    if (!entry) return;
-    const parts: string[] = [];
-    const warning = getRuleConfigWarning(rule, this.plugin.secrets);
-    if (warning) parts.push(warning);
-    if (this.editedMappingRuleIds.has(rule.id)) {
-      const pending = this.plugin.uploader.countPendingForRule(rule.id);
-      if (pending > 0) {
-        parts.push(tn("settings.rule.editPendingWarning", pending));
-      }
-    }
-    const text = parts.join(" ");
-    entry.box.setText(text);
-    entry.host.toggleClass("aod-hidden", !text);
   }
 
   private async updateRule(
@@ -425,8 +426,10 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     settingEl: HTMLElement,
     initialRule: R,
     isInvalid: (rule: R) => boolean,
+    providerScope?: RemoteProviderId,
   ): () => void {
     const update = (rule: FolderRule): void => {
+      if (providerScope && rule.provider !== providerScope) return;
       const invalid = isInvalid(rule as R);
       settingEl.toggleClass("aod-field-invalid", invalid);
       const control = settingEl.querySelector("input, .combobox-button");
@@ -478,6 +481,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       mappingField?: boolean;
       required?: boolean;
       isInvalid?: (rule: R) => boolean;
+      providerScope?: RemoteProviderId;
       onBlur?: (val: string) => void;
     },
   ): (() => void) | void {
@@ -513,6 +517,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         setting.settingEl,
         rule,
         opts.isInvalid,
+        opts.providerScope,
       );
     }
   }
@@ -529,6 +534,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     desc: string,
     required?: boolean,
     isInvalid?: (rule: R) => boolean,
+    providerScope?: RemoteProviderId,
   ): () => void {
     const secretSpec = getProviderDescriptor(rule).secretFields.find(
       (f) => f.key === key,
@@ -553,6 +559,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       (r) =>
         isRuleSecretMissing(r, key, this.plugin.secrets) ||
         Boolean(isInvalid?.(r)),
+      providerScope,
     );
   }
 
@@ -617,7 +624,9 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           this.ruleWarningEls.set(ruleId, { host, box });
           this.syncRuleWarning(this.getLiveRule(ruleId) ?? rule);
           return () => {
-            this.ruleWarningEls.delete(ruleId);
+            if (this.ruleWarningEls.get(ruleId)?.box === box) {
+              this.ruleWarningEls.delete(ruleId);
+            }
           };
         },
       },
@@ -669,13 +678,11 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
                 if (idx >= 0) {
                   const curr = this.plugin.settings.rules[idx];
                   if (curr.provider !== val) {
-                    this.plugin.settings.rules[idx] = createDefaultRule(
-                      val,
-                      curr.id,
-                      curr,
-                    );
+                    const nextRule = createDefaultRule(val, curr.id, curr);
+                    this.plugin.settings.rules[idx] = nextRule;
                     await this.plugin.saveSettings();
                     this.update();
+                    this.syncRuleWarning(nextRule);
                   }
                 }
               });
@@ -687,7 +694,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     for (const field of descriptor.fields) {
       if (field.when && !field.when(rule)) continue;
       items.push({
-        id: `${ruleId}-${field.key}`,
+        id: `${ruleId}-${rule.provider}-${field.key}`,
         name: field.name(),
         desc: field.desc?.(),
         render: (setting: Setting) => {
@@ -703,6 +710,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               mappingField: field.mappingField,
               required: field.required,
               isInvalid: field.isInvalid,
+              providerScope: rule.provider,
             });
           }
           if (field.kind === "secret") {
@@ -714,6 +722,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
               field.desc(),
               field.required,
               field.isInvalid,
+              rule.provider,
             );
           }
           this.configureRuleToggleField(

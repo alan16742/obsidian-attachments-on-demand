@@ -1,10 +1,10 @@
 import {
   App,
-  ExtraButtonComponent,
   Notice,
   PluginSettingTab,
   SecretComponent,
   Setting,
+  type SettingDefinitionGroup,
   type SettingDefinitionItem,
   type SettingGroupItem,
   type TextComponent,
@@ -42,7 +42,10 @@ export { DEFAULT_EXTENSIONS, DEFAULT_SETTINGS, sanitizeSettings };
 
 export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   private readonly plugin: AttachmentsOnDemandPlugin;
-  private readonly ruleWarningEls = new Map<string, HTMLElement>();
+  private readonly ruleWarningEls = new Map<
+    string,
+    { host: HTMLElement; box: HTMLElement }
+  >();
   private readonly ruleFieldCheckers = new Map<
     string,
     Array<(rule: FolderRule) => void>
@@ -55,24 +58,9 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
   }
 
   getSettingDefinitions(): SettingDefinitionItem[] {
-    const ruleItems = this.plugin.settings.rules.map((rule, index) => {
-      const ruleId = rule.id;
-      const descriptor = getProviderDescriptor(rule);
-      return {
-        id: `rule-${ruleId}`,
-        name: `${descriptor.tag} ${rule.localFolder || t("settings.rule.defaultTitle", { index: index + 1 })}`,
-        render: (setting: Setting) => {
-          setting.settingEl.empty();
-          setting.settingEl.addClass("aod-setting-def-host");
-          const live = this.getLiveRule(ruleId) ?? rule;
-          this.renderRuleCard(setting.settingEl, live, index);
-          return () => {
-            this.ruleWarningEls.delete(ruleId);
-            this.ruleFieldCheckers.delete(ruleId);
-          };
-        },
-      };
-    });
+    const ruleGroups = this.plugin.settings.rules.map((rule, index) =>
+      this.buildRuleGroup(rule, index),
+    );
 
     const storageItems: SettingGroupItem[] = [
       {
@@ -146,18 +134,18 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         searchable: false,
         render: (setting: Setting) => {
           setting.settingEl.empty();
-          setting.settingEl.addClass("aod-setting-def-host");
+          setting.settingEl.addClass("aod-setting-def-host", "aod-warning-host");
           setting.settingEl
             .createDiv({ cls: "aod-warning-box" })
             .setText(t("settings.syncWarning"));
         },
       },
+      ...ruleGroups,
       {
         type: "group",
-        id: "rules",
-        heading: t("settings.section.rules"),
+        id: "rules-actions",
+        heading: ruleGroups.length === 0 ? t("settings.section.rules") : undefined,
         items: [
-          ...ruleItems,
           {
             id: "globalActions",
             name: t("settings.addRule"),
@@ -393,8 +381,8 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     if (checkers) {
       for (const check of checkers) check(rule);
     }
-    const el = this.ruleWarningEls.get(rule.id);
-    if (!el) return;
+    const entry = this.ruleWarningEls.get(rule.id);
+    if (!entry) return;
     const parts: string[] = [];
     const warning = getRuleConfigWarning(rule, this.plugin.secrets);
     if (warning) parts.push(warning);
@@ -405,8 +393,8 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       }
     }
     const text = parts.join(" ");
-    el.setText(text);
-    el.toggleClass("aod-hidden", !text);
+    entry.box.setText(text);
+    entry.host.toggleClass("aod-hidden", !text);
   }
 
   private async updateRule(
@@ -437,7 +425,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     settingEl: HTMLElement,
     initialRule: R,
     isInvalid: (rule: R) => boolean,
-  ): void {
+  ): () => void {
     const update = (rule: FolderRule): void => {
       const invalid = isInvalid(rule as R);
       settingEl.toggleClass("aod-field-invalid", invalid);
@@ -457,6 +445,13 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     }
     list.push(update);
     update(initialRule);
+    return () => {
+      const current = this.ruleFieldCheckers.get(ruleId);
+      if (!current) return;
+      const idx = current.indexOf(update);
+      if (idx >= 0) current.splice(idx, 1);
+      if (current.length === 0) this.ruleFieldCheckers.delete(ruleId);
+    };
   }
 
   private markRequired(setting: Setting): void {
@@ -467,11 +462,11 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     });
   }
 
-  private addRuleTextField<
+  private configureRuleTextField<
     R extends FolderRule,
     K extends { [P in keyof R]: R[P] extends string | undefined ? P : never }[keyof R],
   >(
-    card: HTMLElement,
+    setting: Setting,
     rule: R,
     key: K,
     opts: {
@@ -483,10 +478,10 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       mappingField?: boolean;
       required?: boolean;
       isInvalid?: (rule: R) => boolean;
-      onInput?: (val: string) => void;
+      onBlur?: (val: string) => void;
     },
-  ): void {
-    const setting = new Setting(card).setName(opts.name);
+  ): (() => void) | void {
+    setting.setName(opts.name);
     if (opts.required) this.markRequired(setting);
     if (opts.desc) setting.setDesc(opts.desc);
     setting.addText((text) => {
@@ -495,7 +490,6 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         .setValue((rule[key] as string | undefined) ?? "")
         .onChange(async (val) => {
           const next = opts.transform ? opts.transform(val) : val.trim();
-          opts.onInput?.(next);
           if (opts.mappingField) {
             this.editedMappingRuleIds.add(rule.id);
           }
@@ -504,29 +498,42 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           });
         });
       if (opts.fullWidth) text.inputEl.addClass("aod-full-width-input");
+      if (opts.onBlur) {
+        text.inputEl.addEventListener("blur", () => {
+          const next = opts.transform
+            ? opts.transform(text.getValue())
+            : text.getValue().trim();
+          opts.onBlur?.(next);
+        });
+      }
     });
     if (opts.isInvalid) {
-      this.registerFieldValidator(rule.id, setting.settingEl, rule, opts.isInvalid);
+      return this.registerFieldValidator(
+        rule.id,
+        setting.settingEl,
+        rule,
+        opts.isInvalid,
+      );
     }
   }
 
-  private addRuleSecretField<
+  private configureRuleSecretField<
     R extends FolderRule,
     K extends { [P in keyof R]: R[P] extends string | undefined ? P : never }[keyof R] &
       `${string}SecretId`,
   >(
-    card: HTMLElement,
+    setting: Setting,
     rule: R,
     key: K,
     name: string,
     desc: string,
     required?: boolean,
     isInvalid?: (rule: R) => boolean,
-  ): void {
+  ): () => void {
     const secretSpec = getProviderDescriptor(rule).secretFields.find(
       (f) => f.key === key,
     );
-    const setting = new Setting(card)
+    setting
       .setName(name)
       .setDesc(desc)
       .addComponent((el) =>
@@ -539,7 +546,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           ),
       );
     if (required || secretSpec?.required) this.markRequired(setting);
-    this.registerFieldValidator(
+    return this.registerFieldValidator(
       rule.id,
       setting.settingEl,
       rule,
@@ -549,18 +556,18 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     );
   }
 
-  private addRuleToggleField<
+  private configureRuleToggleField<
     R extends FolderRule,
     K extends { [P in keyof R]: R[P] extends boolean ? P : never }[keyof R],
   >(
-    card: HTMLElement,
+    setting: Setting,
     rule: R,
     key: K,
     name: string,
     desc?: string,
     redisplay = false,
   ): void {
-    const setting = new Setting(card).setName(name);
+    setting.setName(name);
     if (desc) setting.setDesc(desc);
     setting.addToggle((toggle) =>
       toggle.setValue(rule[key] as boolean).onChange(async (val) => {
@@ -572,142 +579,159 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
     );
   }
 
-  private renderRuleCard(
-    containerEl: HTMLElement,
+  private buildRuleGroup(
     rule: FolderRule,
     index: number,
-  ): void {
+  ): SettingDefinitionGroup {
     const ruleId = rule.id;
-    this.ruleFieldCheckers.set(ruleId, []);
-    const card = containerEl.createDiv({ cls: "aod-rule-card" });
-    const header = card.createDiv({ cls: "aod-rule-header" });
     const descriptor = getProviderDescriptor(rule);
     const providerTag = descriptor.tag;
-    const titleEl = header.createSpan({
-      text: `${providerTag} ${rule.localFolder || t("settings.rule.defaultTitle", { index: index + 1 })}`,
-    });
-    new ExtraButtonComponent(header)
-      .setIcon("trash-2")
-      .setTooltip(t("settings.rule.remove"))
-      .onClick(async () => {
-        const pending = this.plugin.uploader.countPendingForRule(ruleId);
-        if (pending > 0) {
-          const confirmed = await confirmDialog(this.app, {
-            title: t("settings.rule.remove"),
-            message: t("settings.rule.removeConfirm", {
-              name: rule.localFolder || ruleId,
-            }),
-            notice: {
-              text: tn("settings.rule.removePendingNotice", pending),
-              danger: true,
-            },
-            confirmText: t("settings.rule.remove"),
-            confirmClass: "mod-warning",
-          });
-          if (!confirmed) return;
-        }
-        this.editedMappingRuleIds.delete(ruleId);
-        this.plugin.settings.rules = this.plugin.settings.rules.filter(
-          (r) => r.id !== ruleId,
-        );
-        await this.plugin.saveSettings();
-        this.update();
-      });
+    const initialFolder = rule.localFolder;
+    const heading = `${providerTag} ${initialFolder || t("settings.rule.defaultTitle", { index: index + 1 })}`;
 
-    this.addRuleToggleField(
-      card,
-      rule,
-      "enabled",
-      t("settings.rule.enabled"),
-      undefined,
-      true,
-    );
-
-    const warningEl = card.createDiv({ cls: "aod-warning-box" });
-    this.ruleWarningEls.set(ruleId, warningEl);
-    this.syncRuleWarning(rule);
-
-    this.addRuleTextField(card, rule, "localFolder", {
-      name: t("settings.rule.localFolder.name"),
-      desc: t("settings.rule.localFolder.desc"),
-      placeholder: "assets",
-      transform: normalizeFolder,
-      mappingField: true,
-      required: true,
-      isInvalid: (r) => !normalizeFolder(r.localFolder),
-      onInput: (normalized) => {
-        titleEl.setText(
-          `${providerTag} ${normalized || t("settings.rule.defaultTitle", { index: index + 1 })}`,
-        );
-      },
-    });
-
-    new Setting(card)
-      .setName(t("settings.rule.provider.name"))
-      .addDropdown((dropdown) => {
-        for (const [id, desc] of Object.entries(PROVIDER_DESCRIPTORS) as Array<
-          [RemoteProviderId, (typeof PROVIDER_DESCRIPTORS)[RemoteProviderId]]
-        >) {
-          dropdown.addOption(id, desc.label());
-        }
-        dropdown.setValue(rule.provider).onChange(async (val) => {
-          if (!isSupportedProviderId(val)) return;
-          const idx = this.plugin.settings.rules.findIndex(
-            (r) => r.id === ruleId,
+    const items: SettingGroupItem[] = [
+      {
+        id: `${ruleId}-enabled`,
+        name: t("settings.rule.enabled"),
+        render: (setting: Setting) => {
+          const live = this.getLiveRule(ruleId) ?? rule;
+          this.configureRuleToggleField(
+            setting,
+            live,
+            "enabled",
+            t("settings.rule.enabled"),
+            undefined,
+            true,
           );
-          if (idx >= 0) {
-            const curr = this.plugin.settings.rules[idx];
-            if (curr.provider !== val) {
-              this.plugin.settings.rules[idx] = createDefaultRule(
-                val,
-                curr.id,
-                curr,
-              );
-              await this.plugin.saveSettings();
-              this.update();
-            }
-          }
-        });
-      });
+        },
+      },
+      {
+        id: `${ruleId}-warning`,
+        name: t("settings.rule.enabled"),
+        searchable: false,
+        render: (setting: Setting) => {
+          const host = setting.settingEl;
+          host.empty();
+          host.addClass("aod-setting-def-host", "aod-warning-host");
+          const box = host.createDiv({ cls: "aod-warning-box" });
+          this.ruleWarningEls.set(ruleId, { host, box });
+          this.syncRuleWarning(this.getLiveRule(ruleId) ?? rule);
+          return () => {
+            this.ruleWarningEls.delete(ruleId);
+          };
+        },
+      },
+      {
+        id: `${ruleId}-localFolder`,
+        name: t("settings.rule.localFolder.name"),
+        desc: t("settings.rule.localFolder.desc"),
+        render: (setting: Setting) => {
+          const live = this.getLiveRule(ruleId) ?? rule;
+          return this.configureRuleTextField(setting, live, "localFolder", {
+            name: t("settings.rule.localFolder.name"),
+            desc: t("settings.rule.localFolder.desc"),
+            placeholder: "assets",
+            transform: normalizeFolder,
+            mappingField: true,
+            required: true,
+            isInvalid: (r) => !normalizeFolder(r.localFolder),
+            onBlur: (normalized) => {
+              if (normalized !== initialFolder) {
+                this.update();
+              }
+            },
+          });
+        },
+      },
+      {
+        id: `${ruleId}-provider`,
+        name: t("settings.rule.provider.name"),
+        render: (setting: Setting) => {
+          const live = this.getLiveRule(ruleId) ?? rule;
+          setting
+            .setName(t("settings.rule.provider.name"))
+            .addDropdown((dropdown) => {
+              for (const [id, desc] of Object.entries(
+                PROVIDER_DESCRIPTORS,
+              ) as Array<
+                [
+                  RemoteProviderId,
+                  (typeof PROVIDER_DESCRIPTORS)[RemoteProviderId],
+                ]
+              >) {
+                dropdown.addOption(id, desc.label());
+              }
+              dropdown.setValue(live.provider).onChange(async (val) => {
+                if (!isSupportedProviderId(val)) return;
+                const idx = this.plugin.settings.rules.findIndex(
+                  (r) => r.id === ruleId,
+                );
+                if (idx >= 0) {
+                  const curr = this.plugin.settings.rules[idx];
+                  if (curr.provider !== val) {
+                    this.plugin.settings.rules[idx] = createDefaultRule(
+                      val,
+                      curr.id,
+                      curr,
+                    );
+                    await this.plugin.saveSettings();
+                    this.update();
+                  }
+                }
+              });
+            });
+        },
+      },
+    ];
 
     for (const field of descriptor.fields) {
       if (field.when && !field.when(rule)) continue;
-      if (field.kind === "text") {
-        this.addRuleTextField(card, rule, field.key, {
-          name: field.name(),
-          desc: field.desc?.(),
-          placeholder: field.placeholder,
-          transform: field.transform,
-          fullWidth: field.fullWidth,
-          mappingField: field.mappingField,
-          required: field.required,
-          isInvalid: field.isInvalid,
-        });
-      } else if (field.kind === "secret") {
-        this.addRuleSecretField(
-          card,
-          rule,
-          field.key,
-          field.name(),
-          field.desc(),
-          field.required,
-          field.isInvalid,
-        );
-      } else {
-        this.addRuleToggleField(
-          card,
-          rule,
-          field.key,
-          field.name(),
-          field.desc?.(),
-          field.redisplay,
-        );
-      }
+      items.push({
+        id: `${ruleId}-${field.key}`,
+        name: field.name(),
+        desc: field.desc?.(),
+        render: (setting: Setting) => {
+          const live = this.getLiveRule(ruleId);
+          if (!live || live.provider !== rule.provider) return;
+          if (field.kind === "text") {
+            return this.configureRuleTextField(setting, live, field.key, {
+              name: field.name(),
+              desc: field.desc?.(),
+              placeholder: field.placeholder,
+              transform: field.transform,
+              fullWidth: field.fullWidth,
+              mappingField: field.mappingField,
+              required: field.required,
+              isInvalid: field.isInvalid,
+            });
+          }
+          if (field.kind === "secret") {
+            return this.configureRuleSecretField(
+              setting,
+              live,
+              field.key,
+              field.name(),
+              field.desc(),
+              field.required,
+              field.isInvalid,
+            );
+          }
+          this.configureRuleToggleField(
+            setting,
+            live,
+            field.key,
+            field.name(),
+            field.desc?.(),
+            field.redisplay,
+          );
+        },
+      });
     }
 
     const headerRows = Object.entries(rule.customHeaders).map(
       ([name, value]) => ({ name, value }),
     );
+    let headersListEl: HTMLElement | null = null;
 
     const syncHeaderRows = async (): Promise<void> => {
       const next: Record<string, string> = {};
@@ -715,17 +739,17 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         const key = row.name.trim();
         if (key) next[key] = row.value;
       }
+      headersListEl?.toggleClass("aod-hidden", headerRows.length === 0);
       await this.updateRule(ruleId, (r) => {
         r.customHeaders = next;
       });
     };
 
-    let headersListEl: HTMLElement;
-
     const renderHeaderRow = (
       row: { name: string; value: string },
       focusName = false,
     ): void => {
+      if (!headersListEl) return;
       const rowSetting = new Setting(headersListEl).setClass("aod-header-row");
       rowSetting
         .addText((text) => {
@@ -763,36 +787,111 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         );
     };
 
-    new Setting(card)
-      .setName(t("settings.rule.customHeaders.name"))
-      .setDesc(t("settings.rule.customHeaders.desc"))
-      .addButton((btn) =>
-        btn.setButtonText(t("settings.rule.customHeaders.add")).onClick(() => {
-          const row = { name: "", value: "" };
-          headerRows.push(row);
-          renderHeaderRow(row, true);
-        }),
-      );
-
-    headersListEl = card.createDiv({ cls: "aod-headers-list" });
-    for (const row of headerRows) {
-      renderHeaderRow(row, false);
-    }
-
-    const footer = new Setting(card).setClass("aod-rule-footer");
-    footer.addButton((btn) =>
-      btn.setButtonText(t("settings.rule.testConnection")).onClick(async () => {
-        const live = this.getLiveRule(ruleId);
-        if (!live) return;
-        btn.setDisabled(true);
-        footer.setDesc(t("settings.rule.testingConnection"));
-        try {
-          const res = await this.plugin.actions.testRuleConnection(live);
-          footer.setDesc(`${res.ok ? "✓" : "✗"} ${res.message}`);
-        } finally {
-          btn.setDisabled(false);
-        }
-      }),
+    items.push(
+      {
+        id: `${ruleId}-customHeaders`,
+        name: t("settings.rule.customHeaders.name"),
+        desc: t("settings.rule.customHeaders.desc"),
+        render: (setting: Setting) => {
+          setting
+            .setName(t("settings.rule.customHeaders.name"))
+            .setDesc(t("settings.rule.customHeaders.desc"))
+            .addButton((btn) =>
+              btn
+                .setButtonText(t("settings.rule.customHeaders.add"))
+                .onClick(() => {
+                  const row = { name: "", value: "" };
+                  headerRows.push(row);
+                  headersListEl?.removeClass("aod-hidden");
+                  renderHeaderRow(row, true);
+                }),
+            );
+        },
+      },
+      {
+        id: `${ruleId}-customHeaders-list`,
+        name: t("settings.rule.customHeaders.name"),
+        searchable: false,
+        render: (setting: Setting) => {
+          const listEl = setting.settingEl;
+          listEl.empty();
+          listEl.addClass("aod-setting-def-host", "aod-headers-list");
+          listEl.toggleClass("aod-hidden", headerRows.length === 0);
+          headersListEl = listEl;
+          for (const row of headerRows) {
+            renderHeaderRow(row, false);
+          }
+          return () => {
+            if (headersListEl === listEl) headersListEl = null;
+          };
+        },
+      },
+      {
+        id: `${ruleId}-testConnection`,
+        name: t("settings.rule.testConnection"),
+        searchable: false,
+        render: (setting: Setting) => {
+          setting.setClass("aod-rule-footer");
+          setting.addButton((btn) =>
+            btn
+              .setButtonText(t("settings.rule.testConnection"))
+              .onClick(async () => {
+                const live = this.getLiveRule(ruleId);
+                if (!live) return;
+                btn.setDisabled(true);
+                setting.setDesc(t("settings.rule.testingConnection"));
+                try {
+                  const res =
+                    await this.plugin.actions.testRuleConnection(live);
+                  setting.setDesc(`${res.ok ? "✓" : "✗"} ${res.message}`);
+                } finally {
+                  btn.setDisabled(false);
+                }
+              }),
+          );
+        },
+      },
     );
+
+    return {
+      type: "group",
+      id: `rule-${ruleId}`,
+      heading,
+      cls: "aod-rule-group",
+      extraButtons: [
+        (btn) => {
+          btn.extraSettingsEl.addClass("aod-rule-delete-btn");
+          btn
+            .setIcon("trash-2")
+            .setTooltip(t("settings.rule.remove"))
+            .onClick(async () => {
+              const live = this.getLiveRule(ruleId) ?? rule;
+              const pending = this.plugin.uploader.countPendingForRule(ruleId);
+              if (pending > 0) {
+                const confirmed = await confirmDialog(this.app, {
+                  title: t("settings.rule.remove"),
+                  message: t("settings.rule.removeConfirm", {
+                    name: live.localFolder || ruleId,
+                  }),
+                  notice: {
+                    text: tn("settings.rule.removePendingNotice", pending),
+                    danger: true,
+                  },
+                  confirmText: t("settings.rule.remove"),
+                  confirmClass: "mod-warning",
+                });
+                if (!confirmed) return;
+              }
+              this.editedMappingRuleIds.delete(ruleId);
+              this.plugin.settings.rules = this.plugin.settings.rules.filter(
+                (r) => r.id !== ruleId,
+              );
+              await this.plugin.saveSettings();
+              this.update();
+            });
+        },
+      ],
+      items,
+    };
   }
 }

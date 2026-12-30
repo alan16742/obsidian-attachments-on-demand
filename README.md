@@ -22,7 +22,7 @@ Opening a note with a 0-byte placeholder fetches the file automatically and hand
 
 - **Exclude rule folders from sync**: Add all rule folders to your sync tool's ignore list (Obsidian Sync, Git, iCloud, etc.) so downloaded or newly created attachments are not synced twice.
 - **No automatic remote delete or rename**: Normal local deletions and renames never modify remote storage, and moving a file never creates a 0-byte placeholder at the old path. Moving 0-byte placeholders does not move their remote objects (rename them on remote storage or download before moving). When **Allow uploads** is enabled and you move a previously synced non-empty file, the old remote copy is listed in **AOD Sync** for explicit cleanup (after the moved file finishes uploading). Remote objects are otherwise only deleted via **AOD: Delete local & remote** in the file/folder context menu (requires **Allow uploads**; S3 credentials need `s3:DeleteObject`).
-- **Not on the official Obsidian plugin marketplace**: This plugin monkey-patches Obsidian's `app.vault.getResourcePath` (via `monkey-around`) to intercept 0-byte placeholders on demand, so it will not be published on the official Community Plugins marketplace. Install it manually (see [Development](#development)).
+- **Internal API dependency**: This plugin monkey-patches Obsidian's `app.vault.getResourcePath` (via `monkey-around`) to intercept 0-byte placeholders on demand. Obsidian updates may change this internal behavior, so test after major Obsidian upgrades.
 
 ## How It Works
 

@@ -2,6 +2,8 @@
   "name": "attachments-on-demand",
   "version": "0.8.2",
   "description": "Load placeholder attachments on demand from remote storage, optionally upload new files, and reclaim local space.",
+  "author": "alan16742",
+  "license": "MIT",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",

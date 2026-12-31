@@ -19,7 +19,10 @@ import {
   isSupportedProviderId,
   PROVIDER_DESCRIPTORS,
 } from "../providers/descriptors";
-import type { RuleFieldSpec } from "../providers/shared/descriptor";
+import {
+  readString,
+  type RuleFieldSpec,
+} from "../providers/shared/descriptor";
 import {
   formatBytes,
   normalizeExtension,
@@ -444,9 +447,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       setting.addText((text) => {
         text
           .setPlaceholder(field.placeholder)
-          .setValue(
-            typeof rec[field.key] === "string" ? (rec[field.key] as string) : "",
-          )
+          .setValue(readString(rec, field.key))
           .onChange(async (val) => {
             const next = field.transform ? field.transform(val) : val.trim();
             if (field.mappingField) this.editedMappingRuleIds.add(rule.id);
@@ -506,9 +507,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       .setDesc(field.desc())
       .addComponent((el) =>
         new SecretComponent(this.app, el)
-          .setValue(
-            typeof rec[secretKey] === "string" ? (rec[secretKey] as string) : "",
-          )
+          .setValue(readString(rec, secretKey))
           .onChange((val) =>
             this.updateRule(
               rule.id,
@@ -878,7 +877,7 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           .addButton((btn) =>
             btn
               .setButtonText(t("settings.rule.remove"))
-              .setWarning()
+              .setDestructive()
               .onClick(async () => {
                 const current = this.getLiveRule(ruleId) ?? rule;
                 const pending = this.plugin.uploader.countPendingForRule(ruleId);

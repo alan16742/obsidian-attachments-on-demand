@@ -373,7 +373,6 @@ export class PluginActions {
       rule,
       settings.extensions,
       {
-        fileManager: app.fileManager,
         isCancelled: isUnloading,
         log: (m, ...a) => hydrator.log(m, ...a),
         allRules: settings.rules,
@@ -458,7 +457,7 @@ export class PluginActions {
 
   async dehydrateSelection(
     files: Iterable<TFile>,
-    confirmLabel: string,
+    confirmLabel?: string,
   ): Promise<DehydrateSummary> {
     const { app, hydrator, suppressor, isUnloading } = this.ctx;
     const settings = this.ctx.getSettings();
@@ -482,7 +481,9 @@ export class PluginActions {
     }
 
     const confirmed = await confirmDialog(app, {
-      title: t("action.dehydrate.title", { label: confirmLabel }),
+      title: confirmLabel
+        ? t("action.dehydrate.title", { label: confirmLabel })
+        : t("action.dehydrate.titleAll"),
       message: tn("action.dehydrate.message", preview.managedFiles, {
         bytes: formatBytes(preview.managedBytes),
       }),
@@ -526,10 +527,7 @@ export class PluginActions {
 
   async dehydrateAll(): Promise<void> {
     if (!this.getEnabledRules({ requireFolder: true })) return;
-    await this.dehydrateSelection(
-      this.ctx.app.vault.getFiles(),
-      t("action.dehydrate.allFolders"),
-    );
+    await this.dehydrateSelection(this.ctx.app.vault.getFiles());
   }
 
   async testRuleConnection(
@@ -563,13 +561,17 @@ export class PluginActions {
 
   private async downloadWithNotice(
     file: TFile,
-    suffix = "",
+    fromRemote = false,
     onOk?: () => void,
   ): Promise<void> {
     const res = await this.ctx.hydrator.overwriteLocalFromRemote(file);
     if (res.ok) {
       onOk?.();
-      new Notice(t("action.downloaded", { name: file.name, suffix }));
+      new Notice(
+        t(fromRemote ? "action.downloadedFromRemote" : "action.downloaded", {
+          name: file.name,
+        }),
+      );
     } else {
       new Notice(
         t("action.downloadFailed", {
@@ -583,12 +585,16 @@ export class PluginActions {
   private async runSingleUploadAction(
     path: string,
     run: () => Promise<string>,
-    suffix = "",
+    toRemote = false,
   ): Promise<void> {
     if (!this.requireUploadsEnabled()) return;
     const status = await run();
     if (status === "uploaded") {
-      new Notice(t("action.uploaded", { name: baseName(path), suffix }));
+      new Notice(
+        t(toRemote ? "action.uploadedToRemote" : "action.uploaded", {
+          name: baseName(path),
+        }),
+      );
     } else if (status === "failed") {
       new Notice(t("action.uploadFailed", { name: baseName(path) }));
     }
@@ -743,7 +749,7 @@ export class PluginActions {
       this.ctx.uploader.clearConflict(path);
       return;
     }
-    await this.downloadWithNotice(abs, t("action.downloadedFromRemoteSuffix"), () =>
+    await this.downloadWithNotice(abs, true, () =>
       this.ctx.uploader.clearConflict(path),
     );
   }
@@ -752,7 +758,7 @@ export class PluginActions {
     await this.runSingleUploadAction(
       path,
       () => this.ctx.uploader.resolveConflictByUpload(path),
-      t("action.uploadedToRemoteSuffix"),
+      true,
     );
   }
 

@@ -1,5 +1,9 @@
 import { TFile, TFolder, type App, type TAbstractFile, type Vault } from "obsidian";
-import { errorMessage, findStrictSubfolderRule } from "../core/rules";
+import {
+  deletePlaceholderOrEmptyFolder,
+  errorMessage,
+  findStrictSubfolderRule,
+} from "../core/rules";
 import type { SecretResolver } from "../core/secrets";
 import type {
   AttachmentsOnDemandSettings,
@@ -106,13 +110,7 @@ async function removeEmptyFolderTree(
   }
 
   try {
-    if (typeof app.vault.adapter?.list === "function") {
-      const listed = await app.vault.adapter.list(folder.path);
-      if (listed.files.length > 0 || listed.folders.length > 0) return;
-    } else if (Array.isArray(folder.children) && folder.children.length > 0) {
-      return;
-    }
-    await app.fileManager.trashFile(folder);
+    await deletePlaceholderOrEmptyFolder(app.vault, folder);
   } catch {
     // Best-effort empty folder cleanup; never fail deletion if folder cannot be removed.
   }
@@ -180,8 +178,10 @@ async function deleteGroupedByRule<T extends { relativePath: string }>(
 
 /**
  * Deletes remote objects first (using S3 batch DeleteObjects or WebDAV verified
- * collection DELETE when applicable), then removes only the confirmed-deleted
- * local files via `fileManager.trashFile`.
+ * collection DELETE when applicable), then removes confirmed-deleted local
+ * files: 0-byte placeholders are removed permanently (never sent to Trash),
+ * while non-empty files follow the user's Obsidian deletion setting via
+ * `fileManager.trashFile`.
  */
 export async function executeRemoteDelete(
   selection: RemoteDeleteSelection,
@@ -212,7 +212,15 @@ export async function executeRemoteDelete(
       continue;
     }
     try {
-      await app.fileManager.trashFile(live);
+      const removedPlaceholder =
+        live.stat.size === 0 &&
+        (await deletePlaceholderOrEmptyFolder(app.vault, live));
+      if (!removedPlaceholder) {
+        const trashed = await app.fileManager.trashFile(live);
+        if (trashed === false) {
+          throw new Error("File was not removed by Obsidian");
+        }
+      }
       deleted++;
     } catch (err) {
       localFailed.push({ path: live.path, error: errorMessage(err) });
@@ -278,7 +286,7 @@ export async function executeDeleteStaleRemoteCopies(
     const live = app.vault.getAbstractFileByPath(entry.oldPath);
     if (live instanceof TFile && live.stat.size === 0) {
       try {
-        await app.fileManager.trashFile(live);
+        await deletePlaceholderOrEmptyFolder(app.vault, live);
       } catch (err) {
         log(
           "Failed to remove 0-byte placeholder after deleting stale remote copy:",

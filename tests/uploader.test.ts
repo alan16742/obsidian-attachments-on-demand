@@ -883,12 +883,6 @@ describe("Protection & persistent LRU integration", () => {
       webDavRule,
       DEFAULT_SETTINGS.extensions,
       {
-        fileManager: {
-          trashFile: async (file) => {
-            await env.vault.delete(file);
-            return true;
-          },
-        },
         requestFn: async () => {
           // Simulate user pasting a brand-new image WHILE remote PROPFIND is in flight!
           env.setFile("_ignore/assets/just-pasted.png", makeBytes(500, 9));

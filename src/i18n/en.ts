@@ -25,16 +25,16 @@ export const en = {
     "Attachments On-Demand: failed to save upload queue ({error}). Click to open AOD Sync panel.",
   "statusBar.paused": "↑ {pending} (paused)",
   "statusBar.pausedTitle":
-    "Attachments On-Demand: uploads paused. Click to open AOD Sync panel.",
+    "Attachments on-demand: uploads paused. Click to open AOD sync panel.",
   "statusBar.failed": "↑ {pending} ({failed} failed)",
   "statusBar.defaultTitle":
-    "Attachments On-Demand: click to open AOD Sync panel.",
+    "Attachments on-demand: click to open AOD sync panel.",
   "statusBar.uploadingTitle":
-    "Attachments On-Demand: uploading attachments. Click to open AOD Sync panel.",
+    "Attachments on-demand: uploading attachments. Click to open AOD sync panel.",
   "statusBar.queuedTitle":
-    "Attachments On-Demand: uploads queued. Click to open AOD Sync panel.",
+    "Attachments on-demand: uploads queued. Click to open AOD sync panel.",
   "statusBar.downloadingTitle":
-    "Attachments On-Demand: downloading attachments. Click to open AOD Sync panel.",
+    "Attachments on-demand: downloading attachments. Click to open AOD sync panel.",
 
   // Main / Hydrator / Uploader notices
   "notice.persistError":
@@ -63,7 +63,7 @@ export const en = {
   "menu.delete": "AOD: Delete local & remote",
 
   // AOD Sync side panel
-  "panel.title": "AOD Sync",
+  "panel.title": "AOD sync",
   "panel.persistError": "Upload queue save failed: {error}",
   "panel.transfers": "Transfers",
   "panel.downloading": "Downloading...",
@@ -79,7 +79,7 @@ export const en = {
   "panel.summary.uploading": "{count} uploading",
   "panel.summary.failed": "{count} failed",
   "panel.summary.blocked": "{count} blocked",
-  "panel.summary.paused": "paused",
+  "panel.summary.paused": "Paused",
   "panel.conflictsTitle": "Conflicts ({count})",
   "panel.conflictsEmpty": "No conflicts detected.",
   "panel.conflict.bothModified": "Both modified",
@@ -87,17 +87,17 @@ export const en = {
   "panel.conflict.weakRemoteVersion": "Weak remote version",
   "panel.localOnlyTitle": "Local-only files ({count})",
   "panel.localOnlyHint":
-    'Uploads are disabled. Enable "Allow uploads" in settings to upload.',
+    'Uploads are disabled. Enable "allow uploads" in settings to upload.',
   "panel.staleCopiesTitle": "Old remote copies ({count})",
   "panel.showAll": "Show all ({count})",
 
   // Settings tab
   "settings.syncWarning":
     "Important: Exclude all configured rule folders from your sync tools so downloaded or newly created attachments are not synced twice.",
-  "settings.section.rules": "Folder Mapping Rules (top to bottom)",
+  "settings.section.rules": "Folder mapping rules (top to bottom)",
   "settings.addRule": "Add rule",
   "settings.refreshAllPlaceholders": "Refresh all placeholders",
-  "settings.section.storage": "Storage & Transfers",
+  "settings.section.storage": "Storage & transfers",
   "settings.maxCache.name": "Max local cache size (MiB)",
   "settings.maxCache.desc":
     "Soft cap for cached attachments (0 = unlimited, max {max} MiB). Excess files are dehydrated to 0-byte placeholders. Using {bytes} across {count} file(s).",
@@ -191,9 +191,9 @@ export const en = {
   "settings.webdav.remoteBaseUrl.name": "Remote base URL",
   "settings.webdav.remoteBaseUrl.desc":
     "WebDAV base URL mapped to the local folder.",
-  "settings.webdav.useBasicAuth.name": "Basic Auth",
+  "settings.webdav.useBasicAuth.name": "Basic auth",
   "settings.webdav.useBasicAuth.desc":
-    "Send HTTP Basic Auth credentials (can be combined with custom headers).",
+    "Send HTTP basic auth credentials (can be combined with custom headers).",
   "settings.webdav.username.name": "Username",
   "settings.webdav.password.name": "Password",
   "settings.webdav.password.desc":
@@ -208,13 +208,13 @@ export const en = {
   "settings.s3.prefix.name": "Prefix (optional)",
   "settings.s3.prefix.desc":
     "Optional key prefix inside the bucket (empty for root).",
-  "settings.s3.accessKeyId.name": "Access Key ID",
+  "settings.s3.accessKeyId.name": "Access key ID",
   "settings.s3.accessKeyId.desc":
     "Requires list/read permissions (plus write/delete if uploads are enabled).",
-  "settings.s3.secretAccessKey.name": "Secret Access Key",
+  "settings.s3.secretAccessKey.name": "Secret access key",
   "settings.s3.secretAccessKey.desc":
     "Stored in Obsidian SecretStorage.",
-  "settings.s3.sessionToken.name": "Session Token (optional)",
+  "settings.s3.sessionToken.name": "Session token (optional)",
   "settings.s3.sessionToken.desc":
     "Optional STS token stored in Obsidian SecretStorage.",
   "settings.s3.pathStyle.name": "Path-style addressing",
@@ -224,13 +224,13 @@ export const en = {
   // OpenList fields
   "settings.openlist.baseUrl.name": "OpenList URL",
   "settings.openlist.baseUrl.desc":
-    "Base URL of your OpenList server (without trailing /d or /api).",
+    "Base URL of your OpenList server (root URL only, e.g. https://example.com).",
   "settings.openlist.remotePath.name": "Remote path",
   "settings.openlist.remotePath.desc":
     "Mount folder path inside OpenList (for example, /assets).",
   "settings.openlist.token.name": "API token",
   "settings.openlist.token.desc":
-    "Static API token from OpenList settings (sent as raw Authorization header), stored in Obsidian SecretStorage.",
+    "Static API token from OpenList settings (sent as raw authorization header), stored in Obsidian SecretStorage.",
   "settings.openlist.password.name": "Folder password (optional)",
   "settings.openlist.password.desc":
     "Optional OpenList directory access password, stored in Obsidian SecretStorage.",
@@ -245,15 +245,15 @@ export const en = {
   "action.placeholderRenamed.other":
     "Attachments On-Demand: {count} 0-byte placeholders moved. Remote files were not moved — rename them on remote storage or download before moving.",
   "action.uploadsDisabledForDelete":
-    'Attachments On-Demand: remote deletion requires "Allow uploads" to be enabled in settings.',
+    'Attachments on-demand: remote deletion requires "allow uploads" to be enabled in settings.',
   "action.uploadsDisabled":
-    'Attachments On-Demand: uploads are disabled. Enable "Allow uploads" in settings first.',
+    'Attachments on-demand: uploads are disabled. Enable "allow uploads" in settings first.',
   "action.uploadsDisabledWithPending.one":
     "Attachments On-Demand: uploads are disabled ({count} pending upload paused).",
   "action.uploadsDisabledWithPending.other":
     "Attachments On-Demand: uploads are disabled ({count} pending uploads paused).",
   "action.noEnabledRules":
-    "Attachments On-Demand: no enabled folder mapping rules.",
+    "Attachments on-demand: no enabled folder mapping rules.",
   "action.collisionRenamed":
     'Attachments On-Demand: "{oldName}" already exists on remote. Renamed local copy to "{newName}" and restored 0-byte placeholder. Click to open.',
   "action.ruleDisabled":
@@ -261,8 +261,8 @@ export const en = {
   "action.refreshingRule":
     'Attachments On-Demand: refreshing placeholders for "{label}"...',
   "action.refreshInProgress":
-    "Attachments On-Demand: placeholder update already in progress.",
-  "action.clickToOpenPanel": " Click to open AOD Sync.",
+    "Attachments on-demand: placeholder update already in progress.",
+  "action.clickToOpenPanel": " Click to open AOD sync.",
   "action.syncSummary": 'Attachments On-Demand ("{label}"): {parts}.',
   "action.syncPart.created": "{count} created",
   "action.syncPart.skippedExisting": "{count} already present",
@@ -283,9 +283,9 @@ export const en = {
   "action.dehydrate.noneUnmanaged.other":
     "Attachments On-Demand: no managed cached files to dehydrate ({count} unmanaged local files kept untouched).",
   "action.dehydrate.none":
-    "Attachments On-Demand: no hydrated files to dehydrate.",
+    "Attachments on-demand: no hydrated files to dehydrate.",
   "action.dehydrate.title": "Dehydrate {label}",
-  "action.dehydrate.allFolders": "all folders",
+  "action.dehydrate.titleAll": "Dehydrate all folders",
   "action.dehydrate.selectedFiles": "{count} selected files",
   "action.dehydrate.message.one":
     "{count} managed cached file ({bytes}) will be truncated to 0-byte placeholders and can be re-downloaded on demand.",
@@ -306,16 +306,18 @@ export const en = {
   "action.testConnection.ok.other":
     "Connected ({count} top-level objects visible).",
   "action.downloaded":
-    'Attachments On-Demand: downloaded "{name}"{suffix}.',
-  "action.downloadedFromRemoteSuffix": " from remote",
-  "action.uploadedToRemoteSuffix": " to remote",
+    'Attachments On-Demand: downloaded "{name}".',
+  "action.downloadedFromRemote":
+    'Attachments On-Demand: downloaded "{name}" from remote.',
   "action.downloadFailed":
     'Attachments On-Demand: failed to download "{name}" ({error}).',
-  "action.unknownError": "unknown error",
-  "action.uploaded": 'Attachments On-Demand: uploaded "{name}"{suffix}.',
+  "action.unknownError": "Unknown error",
+  "action.uploaded": 'Attachments On-Demand: uploaded "{name}".',
+  "action.uploadedToRemote":
+    'Attachments On-Demand: uploaded "{name}" to remote.',
   "action.uploadFailed": 'Attachments On-Demand: failed to upload "{name}".',
   "action.noMatchingRule":
-    "Attachments On-Demand: no enabled rule matches this file.",
+    "Attachments on-demand: no enabled rule matches this file.",
   "action.clipboardUnavailable": "Clipboard API unavailable",
   "action.copiedUrl":
     'Attachments On-Demand: copied remote URL for "{name}".',
@@ -326,9 +328,9 @@ export const en = {
   "action.upload.noNewWithSkipped":
     "Attachments On-Demand: no new files to upload ({skipped}).",
   "action.upload.noLocalFiles":
-    "Attachments On-Demand: no local files to upload.",
+    "Attachments on-demand: no local files to upload.",
   "action.upload.noLocalOnlyFiles":
-    "Attachments On-Demand: no local-only files to upload.",
+    "Attachments on-demand: no local-only files to upload.",
   "action.upload.blocked": "{count} blocked",
   "action.upload.scanError.one": "{count} scan error",
   "action.upload.scanError.other": "{count} scan errors",
@@ -343,7 +345,7 @@ export const en = {
   "action.conflicts.uploadAllMessage.other":
     "Upload local copies and overwrite {count} remote files? Remote versions of these files will be replaced.",
   "action.queue.alreadyEmpty":
-    "Attachments On-Demand: pending upload queue is already empty.",
+    "Attachments on-demand: pending upload queue is already empty.",
   "action.queue.clearTitle": "Clear pending upload queue",
   "action.queue.clearMessage.one":
     "Clear {count} pending upload record? Local files will NOT be deleted. Queued uploads will be removed from the queue; uploads already in progress may still finish.",

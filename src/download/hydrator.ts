@@ -667,8 +667,16 @@ export class PlaceholderHydrator {
 
   private getAllDocuments(): Document[] {
     const docs = new Set<Document>();
-    if (typeof document !== "undefined") {
-      docs.add(document);
+    if (typeof activeDocument !== "undefined") {
+      docs.add(activeDocument);
+    }
+    const workspaceDoc = (
+      this.app.workspace as unknown as {
+        containerEl?: { ownerDocument?: Document };
+      }
+    )?.containerEl?.ownerDocument;
+    if (workspaceDoc) {
+      docs.add(workspaceDoc);
     }
     try {
       this.app.workspace.iterateAllLeaves((leaf) => {

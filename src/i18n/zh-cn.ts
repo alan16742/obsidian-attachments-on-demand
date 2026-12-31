@@ -278,7 +278,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "action.dehydrate.none":
     "Attachments On-Demand：没有可脱水的已下载文件。",
   "action.dehydrate.title": "脱水 {label}",
-  "action.dehydrate.allFolders": "所有文件夹",
+  "action.dehydrate.titleAll": "脱水所有文件夹",
   "action.dehydrate.selectedFiles": "{count} 个已选文件",
   "action.dehydrate.message.one":
     "将把 {count} 个受管缓存文件（{bytes}）截断为 0 字节占位符，之后可按需重新下载。",
@@ -295,13 +295,15 @@ export const zhCN: Record<TranslationKey, string> = {
   "action.testConnection.moreThanOnePage": "连接成功（目录超过一页内容）。",
   "action.testConnection.ok.one": "连接成功（可见 {count} 个顶层对象）。",
   "action.testConnection.ok.other": "连接成功（可见 {count} 个顶层对象）。",
-  "action.downloaded": "Attachments On-Demand：已下载「{name}」{suffix}。",
-  "action.downloadedFromRemoteSuffix": "（来自远程）",
-  "action.uploadedToRemoteSuffix": "（至远程）",
+  "action.downloaded": "Attachments On-Demand：已下载「{name}」。",
+  "action.downloadedFromRemote":
+    "Attachments On-Demand：已下载「{name}」（来自远程）。",
   "action.downloadFailed":
     "Attachments On-Demand：下载「{name}」失败（{error}）。",
   "action.unknownError": "未知错误",
-  "action.uploaded": "Attachments On-Demand：已上传「{name}」{suffix}。",
+  "action.uploaded": "Attachments On-Demand：已上传「{name}」。",
+  "action.uploadedToRemote":
+    "Attachments On-Demand：已上传「{name}」（至远程）。",
   "action.uploadFailed": "Attachments On-Demand：上传「{name}」失败。",
   "action.noMatchingRule":
     "Attachments On-Demand：没有已启用的规则匹配此文件。",

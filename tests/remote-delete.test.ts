@@ -2,7 +2,11 @@ import { createHash } from "crypto";
 import { describe, expect, it } from "vitest";
 import type { App, RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile, TFolder } from "./mocks/obsidian";
-import { findStrictSubfolderRule } from "../src/core/rules";
+import {
+  deletePlaceholderOrEmptyFolder,
+  findStrictSubfolderRule,
+} from "../src/core/rules";
+import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
 import { createMapSecretResolver } from "../src/core/secrets";
 import { DEFAULT_SETTINGS } from "../src/core/settings";
 import type {
@@ -482,7 +486,7 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
     ).toBe(2);
   });
 
-  it("deletes remote first, preserves local files on remote failure, uses trashFile for files and empty folders, and cleans only truly empty folders", async () => {
+  it("deletes remote first, preserves local files on remote failure, removes placeholders and empty folders permanently, and trashes non-empty files", async () => {
     const placeholder = new TFile("_ignore/s3/trip/p.png", 0);
     const hydrated = new TFile("_ignore/s3/trip/h.jpg", 4096);
     const locked = new TFile("_ignore/s3/trip/locked.png", 2048);
@@ -500,9 +504,14 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
     ]);
 
     const trashed: string[] = [];
+    const deletedPermanently: string[] = [];
 
     const app = {
       vault: {
+        async delete(f: TFile | TFolder) {
+          deletedPermanently.push(f.path);
+          tfiles.delete(f.path);
+        },
         adapter: {
           async list(dir: string) {
             const prefix = `${dir}/`;
@@ -553,10 +562,8 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
 
     expect(partialRes.deleted).toBe(2);
     expect(partialRes.remoteFailed).toHaveLength(1);
-    expect(trashed).toEqual([
-      "_ignore/s3/trip/p.png",
-      "_ignore/s3/trip/h.jpg",
-    ]);
+    expect(deletedPermanently).toEqual(["_ignore/s3/trip/p.png"]);
+    expect(trashed).toEqual(["_ignore/s3/trip/h.jpg"]);
     expect(tfiles.has("_ignore/s3/trip/locked.png")).toBe(true);
     expect(tfiles.has("_ignore/s3/trip")).toBe(true);
 
@@ -580,11 +587,13 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
 
     expect(finalRes.deleted).toBe(1);
     expect(finalRes.remoteFailed).toEqual([]);
-    expect(trashed).toEqual([
+    expect(deletedPermanently).toEqual([
       "_ignore/s3/trip/p.png",
+      "_ignore/s3/trip",
+    ]);
+    expect(trashed).toEqual([
       "_ignore/s3/trip/h.jpg",
       "_ignore/s3/trip/locked.png",
-      "_ignore/s3/trip",
     ]);
     expect(tfiles.has("_ignore/s3/trip")).toBe(false);
   });
@@ -597,15 +606,20 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
       [nonEmptyLocal.path, nonEmptyLocal],
     ]);
     const deletedLocal: string[] = [];
+    const trashedLocal: string[] = [];
     const deletedUrls: string[] = [];
 
     const app = {
       vault: {
         getAbstractFileByPath: (p: string) => tfiles.get(p) ?? null,
+        async delete(f: TFile) {
+          deletedLocal.push(f.path);
+          tfiles.delete(f.path);
+        },
       },
       fileManager: {
         async trashFile(f: TFile) {
-          deletedLocal.push(f.path);
+          trashedLocal.push(f.path);
           tfiles.delete(f.path);
           return true;
         },
@@ -669,6 +683,112 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
     expect(res.remoteFailed).toHaveLength(1);
     expect(res.remoteFailed[0].path).toBe("_ignore/assets/changed-url.png");
     expect(deletedLocal).toEqual(["_ignore/assets/old-zero.png"]);
+    expect(trashedLocal).toEqual([]);
     expect(tfiles.has("_ignore/assets/old-nonempty.png")).toBe(true);
+  });
+
+  it("guards permanent deletion with live disk stat checks and handles trashFile returning false", async () => {
+    // Cached TFile claims 0 bytes, but disk adapter.stat reports 512 bytes (external write race).
+    const staleZero = new TFile("_ignore/assets/raced.png", 0);
+    const nonEmpty = new TFile("_ignore/assets/sub/keep.png", 1024);
+    const refusedTrash = new TFile("_ignore/assets/refused.png", 2048);
+    const nonEmptyFolder = new TFolder("_ignore/assets/sub", [nonEmpty]);
+    const tfiles = new Map<string, TFile | TFolder>([
+      [staleZero.path, staleZero],
+      [nonEmpty.path, nonEmpty],
+      [refusedTrash.path, refusedTrash],
+      [nonEmptyFolder.path, nonEmptyFolder],
+    ]);
+    const diskSizes = new Map<string, number>([
+      [staleZero.path, 512],
+      [nonEmpty.path, 1024],
+      [refusedTrash.path, 2048],
+    ]);
+    const deletedPermanently: string[] = [];
+    const trashed: string[] = [];
+
+    const vault = {
+      adapter: {
+        async stat(p: string) {
+          const size = diskSizes.get(p);
+          return size === undefined ? null : { type: "file" as const, ctime: 1, mtime: 1, size };
+        },
+        async exists(p: string) {
+          return tfiles.has(p);
+        },
+        async list(dir: string) {
+          const prefix = `${dir}/`;
+          return {
+            files: Array.from(tfiles.keys()).filter((p) => p.startsWith(prefix)),
+            folders: [],
+          };
+        },
+      },
+      async delete(f: TFile | TFolder) {
+        deletedPermanently.push(f.path);
+        tfiles.delete(f.path);
+      },
+      getFiles: () =>
+        Array.from(tfiles.values()).filter((f): f is TFile => f instanceof TFile),
+      getAbstractFileByPath: (p: string) => tfiles.get(p) ?? null,
+    } as unknown as Vault;
+
+    // 1. Direct guard checks refuse non-empty file, stale-0 file with disk bytes, and non-empty folder.
+    expect(await deletePlaceholderOrEmptyFolder(vault, staleZero)).toBe(false);
+    expect(await deletePlaceholderOrEmptyFolder(vault, nonEmpty)).toBe(false);
+    expect(await deletePlaceholderOrEmptyFolder(vault, nonEmptyFolder)).toBe(false);
+    expect(deletedPermanently).toEqual([]);
+
+    // 2. syncPlaceholdersForRule treats stale-0 file with disk bytes as local-only (never deletes it).
+    const syncRes = await syncPlaceholdersForRule(vault, webDavRule, ["png"], {
+      secrets: sampleSecrets,
+      requestFn: async (): Promise<RequestUrlResponse> => ({
+        status: 207,
+        headers: {},
+        text: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/assets/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response></d:multistatus>`,
+        arrayBuffer: new ArrayBuffer(0),
+        json: null,
+      }),
+    });
+    expect(syncRes.removedPlaceholders).toBe(0);
+    expect(syncRes.localOnlyFiles).toBe(3);
+    expect(tfiles.has(staleZero.path)).toBe(true);
+
+    // 3. executeRemoteDelete falls back to trashFile for staleZero, and records localFailed if trashFile returns false.
+    const app = {
+      vault,
+      fileManager: {
+        async trashFile(f: TFile) {
+          if (f.path === refusedTrash.path) return false;
+          trashed.push(f.path);
+          tfiles.delete(f.path);
+          return true;
+        },
+      },
+    } as unknown as App;
+
+    const settings = makeSettings();
+    const sel = resolveRemoteDeleteSelection([staleZero, refusedTrash], vault, settings)!;
+    const delRes = await executeRemoteDelete(sel, {
+      app,
+      settings,
+      secrets: sampleSecrets,
+      isCancelled: () => false,
+      log: () => {},
+      retryDelayBaseMs: 0,
+      requestFn: async (): Promise<RequestUrlResponse> => ({
+        status: 204,
+        headers: {},
+        text: "",
+        arrayBuffer: new ArrayBuffer(0),
+        json: null,
+      }),
+    });
+
+    expect(deletedPermanently).toEqual([]);
+    expect(trashed).toEqual([staleZero.path]);
+    expect(delRes.deleted).toBe(1);
+    expect(delRes.localFailed).toHaveLength(1);
+    expect(delRes.localFailed[0].path).toBe(refusedTrash.path);
   });
 });

@@ -1,12 +1,8 @@
-import {
-  requestUrl,
-  type FileManager,
-  type TFile,
-  type Vault,
-} from "obsidian";
+import { requestUrl, type TFile, type Vault } from "obsidian";
 import { listOwnedRuleEntries, type RequestUrlFn } from "../providers";
 import type { RemoteEntry } from "../providers/types";
 import {
+  deletePlaceholderOrEmptyFolder,
   errorMessage,
   iterRuleFiles,
   normalizeFolder,
@@ -41,8 +37,6 @@ async function ensureVaultFolderTree(
 }
 
 export interface SyncRuleOptions {
-  /** Obsidian FileManager used to remove stale 0-byte placeholders via the user's trash preference. */
-  fileManager?: Pick<FileManager, "trashFile">;
   requestFn?: RequestUrlFn;
   maxKeysPerPage?: number;
   retryDelayBaseMs?: number;
@@ -173,27 +167,23 @@ export async function syncPlaceholdersForRule(
       }
 
       if (file.stat.size === 0) {
-        if (!options.fileManager) {
-          summary.errors.push(
-            `Remove ${file.path} failed: FileManager is unavailable`,
-          );
-          continue;
-        }
         try {
-          await options.fileManager.trashFile(file);
-          summary.removedPlaceholders++;
-          log("Removed stale 0-byte placeholder:", file.path);
+          if (await deletePlaceholderOrEmptyFolder(vault, file)) {
+            summary.removedPlaceholders++;
+            log("Removed stale 0-byte placeholder:", file.path);
+            continue;
+          }
         } catch (err) {
           summary.errors.push(
             `Remove ${file.path} failed: ${errorMessage(err)}`,
           );
+          continue;
         }
-      } else {
-        options.onLocalOnlyFile?.(file.path);
-        localOnlyFiles.push(file);
-        summary.localOnlyFiles++;
-        log("Kept local-only non-empty file during sync:", file.path);
       }
+      options.onLocalOnlyFile?.(file.path);
+      localOnlyFiles.push(file);
+      summary.localOnlyFiles++;
+      log("Kept local-only non-empty file during sync:", file.path);
     }
     if (!isCancelled()) {
       options.onCompleteLocalOnlyFiles?.(localOnlyFiles);

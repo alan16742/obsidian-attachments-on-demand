@@ -14,6 +14,7 @@ import {
   type RequestUrlFn,
 } from "../providers";
 import {
+  errorMessage,
   resolveRuleFile,
   RULE_TMP_DIR_NAME,
 } from "../core/rules";
@@ -506,7 +507,7 @@ export async function downloadAndHydrateFile(
     if (firstError) {
       throw firstError instanceof Error
         ? firstError
-        : new Error(String(firstError));
+        : new Error(errorMessage(firstError));
     }
     if (bytesWritten !== totalSize) {
       throw new Error(

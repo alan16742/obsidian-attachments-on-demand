@@ -399,12 +399,6 @@ describe.skipIf(!hasRclone)(
       s3Rule,
       ["jpg", "png", "m4a", "mp4"],
       {
-        fileManager: {
-          trashFile: async (file) => {
-            await vault.delete(file);
-            return true;
-          },
-        },
         requestFn: fetchAsRequestUrl,
         secrets: s3Secrets,
         maxKeysPerPage: 2, // force real multi-page ContinuationToken pagination!

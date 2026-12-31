@@ -2,12 +2,12 @@ import { requestUrl, type TFile, type Vault } from "obsidian";
 import { listOwnedRuleEntries, type RequestUrlFn } from "../providers";
 import type { RemoteEntry } from "../providers/types";
 import {
-  deletePlaceholderOrEmptyFolder,
   errorMessage,
   iterRuleFiles,
   normalizeFolder,
   parseRuleFolder,
 } from "../core/rules";
+import { removeVaultItem } from "../core/vault";
 import {
   EMPTY_SECRET_RESOLVER,
   type SecretResolver,
@@ -168,7 +168,7 @@ export async function syncPlaceholdersForRule(
 
       if (file.stat.size === 0) {
         try {
-          if (await deletePlaceholderOrEmptyFolder(vault, file)) {
+          if (await removeVaultItem(vault, file)) {
             summary.removedPlaceholders++;
             log("Removed stale 0-byte placeholder:", file.path);
             continue;

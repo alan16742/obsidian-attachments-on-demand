@@ -2,10 +2,8 @@ import { createHash } from "crypto";
 import { describe, expect, it } from "vitest";
 import type { App, RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile, TFolder } from "./mocks/obsidian";
-import {
-  deletePlaceholderOrEmptyFolder,
-  findStrictSubfolderRule,
-} from "../src/core/rules";
+import { findStrictSubfolderRule } from "../src/core/rules";
+import { removeVaultItem } from "../src/core/vault";
 import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
 import { createMapSecretResolver } from "../src/core/secrets";
 import { DEFAULT_SETTINGS } from "../src/core/settings";
@@ -734,9 +732,9 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
     } as unknown as Vault;
 
     // 1. Direct guard checks refuse non-empty file, stale-0 file with disk bytes, and non-empty folder.
-    expect(await deletePlaceholderOrEmptyFolder(vault, staleZero)).toBe(false);
-    expect(await deletePlaceholderOrEmptyFolder(vault, nonEmpty)).toBe(false);
-    expect(await deletePlaceholderOrEmptyFolder(vault, nonEmptyFolder)).toBe(false);
+    expect(await removeVaultItem(vault, staleZero)).toBe(false);
+    expect(await removeVaultItem(vault, nonEmpty)).toBe(false);
+    expect(await removeVaultItem(vault, nonEmptyFolder)).toBe(false);
     expect(deletedPermanently).toEqual([]);
 
     // 2. syncPlaceholdersForRule treats stale-0 file with disk bytes as local-only (never deletes it).

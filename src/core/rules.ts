@@ -1,4 +1,3 @@
-import { TFile, TFolder, type TAbstractFile, type Vault } from "obsidian";
 import type { FolderRule } from "./types";
 
 export const RULE_TMP_DIR_NAME = ".aod-tmp";
@@ -15,37 +14,6 @@ export function isInsideTempDir(path: string): boolean {
 
 export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-/**
- * Permanently deletes a verified 0-byte placeholder file or empty folder
- * without sending it to Trash.
- */
-export async function deletePlaceholderOrEmptyFolder(
-  vault: Vault,
-  item: TAbstractFile,
-): Promise<boolean> {
-  if (item instanceof TFile) {
-    if (item.stat.size !== 0) return false;
-    if (typeof vault.adapter?.stat === "function") {
-      const diskStat = await vault.adapter.stat(item.path);
-      if (diskStat && diskStat.size !== 0) return false;
-    }
-  } else if (item instanceof TFolder) {
-    if (typeof vault.adapter?.list === "function") {
-      const listed = await vault.adapter.list(item.path);
-      if (listed.files.length > 0 || listed.folders.length > 0) {
-        return false;
-      }
-    } else if (Array.isArray(item.children) && item.children.length > 0) {
-      return false;
-    }
-  } else {
-    return false;
-  }
-
-  await vault.delete(item);
-  return true;
 }
 
 export function isSameFileStat(

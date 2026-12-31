@@ -1,9 +1,6 @@
 import { TFile, TFolder, type App, type TAbstractFile, type Vault } from "obsidian";
-import {
-  deletePlaceholderOrEmptyFolder,
-  errorMessage,
-  findStrictSubfolderRule,
-} from "../core/rules";
+import { errorMessage, findStrictSubfolderRule } from "../core/rules";
+import { removeVaultItem } from "../core/vault";
 import type { SecretResolver } from "../core/secrets";
 import type {
   AttachmentsOnDemandSettings,
@@ -110,7 +107,7 @@ async function removeEmptyFolderTree(
   }
 
   try {
-    await deletePlaceholderOrEmptyFolder(app.vault, folder);
+    await removeVaultItem(app.vault, folder);
   } catch {
     // Best-effort empty folder cleanup; never fail deletion if folder cannot be removed.
   }
@@ -212,15 +209,7 @@ export async function executeRemoteDelete(
       continue;
     }
     try {
-      const removedPlaceholder =
-        live.stat.size === 0 &&
-        (await deletePlaceholderOrEmptyFolder(app.vault, live));
-      if (!removedPlaceholder) {
-        const trashed = await app.fileManager.trashFile(live);
-        if (trashed === false) {
-          throw new Error("File was not removed by Obsidian");
-        }
-      }
+      await removeVaultItem(app.vault, live, app.fileManager);
       deleted++;
     } catch (err) {
       localFailed.push({ path: live.path, error: errorMessage(err) });
@@ -286,7 +275,7 @@ export async function executeDeleteStaleRemoteCopies(
     const live = app.vault.getAbstractFileByPath(entry.oldPath);
     if (live instanceof TFile && live.stat.size === 0) {
       try {
-        await deletePlaceholderOrEmptyFolder(app.vault, live);
+        await removeVaultItem(app.vault, live);
       } catch (err) {
         log(
           "Failed to remove 0-byte placeholder after deleting stale remote copy:",

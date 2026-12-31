@@ -1,22 +1,22 @@
 import { buildRemoteVersion } from "../../core/rules";
-import type { SecretResolver } from "../../core/secrets";
 import type { OpenListRule } from "../../core/types";
 import {
   formatProviderError,
-  providerRequest,
   TransferCancelledError,
+  type ProviderRequestOptions,
 } from "../shared/http";
 import { runMultipartUpload } from "../shared/operations";
 import type {
   MultipartUploadConfig,
   ObjectTransferContext,
+  PutObjectOptions,
   PutObjectResult,
-  RemoteProvider,
 } from "../types";
 
 const OPENLIST_MULTIPART_MIN_CHUNK_BYTES = 1024 * 1024;
 const OPENLIST_COMPLETE_POLL_INTERVAL_MS = 500;
 const OPENLIST_COMPLETE_MAX_POLLS = 20;
+const UNSUPPORTED_HTTP_STATUSES = new Set([404, 405, 501]);
 
 export interface OpenListEnvelope<T = unknown> {
   code: number;
@@ -32,15 +32,24 @@ interface OpenListMultipartSession {
   error?: string;
 }
 
+export type OpenListRequestApiFn = <T = unknown>(
+  apiPath: string,
+  ctx: ObjectTransferContext,
+  req: Omit<ProviderRequestOptions, "url"> & {
+    requireOk?: boolean;
+    rawOnStatuses?: ReadonlySet<number>;
+  },
+) => Promise<{ status: number; env: OpenListEnvelope<T> | null }>;
+
 function isOpenListMultipartUnsupported(
   httpStatus: number,
   code?: number,
   message?: string,
 ): boolean {
-  if (httpStatus === 404 || httpStatus === 405 || httpStatus === 501) {
-    return true;
-  }
-  if (code === 404 || code === 405 || code === 501) {
+  if (
+    UNSUPPORTED_HTTP_STATUSES.has(httpStatus) ||
+    (code !== undefined && UNSUPPORTED_HTTP_STATUSES.has(code))
+  ) {
     return true;
   }
   const lower = (message ?? "").toLowerCase();
@@ -53,73 +62,50 @@ function isOpenListMultipartUnsupported(
   );
 }
 
-export interface OpenListMultipartDeps {
-  provider: RemoteProvider<OpenListRule>;
-  buildApiUrl: (rule: OpenListRule, apiPath: string) => string;
-  encodeFilePathHeader: (fullPath: string) => string;
-  parseEnvelope: <T>(
-    status: number,
-    text: string,
-    rule: OpenListRule,
-    secrets: SecretResolver | undefined,
-    label: string,
-  ) => OpenListEnvelope<T>;
-}
-
 /**
  * Attempts OpenList native multipart upload (`/api/fs/multipart/*`).
  * Returns null only when the server explicitly does not support or disables multipart upload
  * so the caller can fall back cleanly to `PUT /api/fs/put`.
  */
 export async function tryOpenListMultipartUpload(
-  deps: OpenListMultipartDeps,
+  requestApi: OpenListRequestApiFn,
   rule: OpenListRule,
   fullPath: string,
   relativePath: string,
   body: ArrayBuffer,
   multipart: MultipartUploadConfig,
-  ctx: ObjectTransferContext,
+  ctx: PutObjectOptions,
 ): Promise<PutObjectResult | null> {
-  const { provider, buildApiUrl, encodeFilePathHeader, parseEnvelope } = deps;
   const requestedChunkSize = Math.max(
     OPENLIST_MULTIPART_MIN_CHUNK_BYTES,
     Math.floor(multipart.chunkSizeBytes),
   );
-  const initUrl = buildApiUrl(rule, "/api/fs/multipart/init");
-  const initRes = await providerRequest(provider, rule, ctx, {
-    url: initUrl,
-    method: "POST",
-    headers: {
-      "File-Path": encodeFilePathHeader(fullPath),
-      "X-File-Size": String(body.byteLength),
-      "X-Chunk-Size": String(requestedChunkSize),
-      Overwrite: "true",
-    },
-    label: `OpenList multipart/init ${relativePath}`,
-  });
+  const { status: initStatus, env: initEnv } =
+    await requestApi<OpenListMultipartSession | null>(
+      "/api/fs/multipart/init",
+      ctx,
+      {
+        method: "POST",
+        headers: {
+          "File-Path": encodeURIComponent(fullPath),
+          "X-File-Size": String(body.byteLength),
+          "X-Chunk-Size": String(requestedChunkSize),
+          Overwrite: "true",
+        },
+        label: `OpenList multipart/init ${relativePath}`,
+        rawOnStatuses: UNSUPPORTED_HTTP_STATUSES,
+      },
+    );
 
-  if (isOpenListMultipartUnsupported(initRes.status)) {
+  if (!initEnv) {
     ctx.log?.(
-      `OpenList multipart upload returned HTTP ${initRes.status}; falling back to PUT /api/fs/put`,
+      `OpenList multipart upload returned HTTP ${initStatus}; falling back to PUT /api/fs/put`,
     );
     return null;
   }
 
-  const initEnv = parseEnvelope<OpenListMultipartSession | null>(
-    initRes.status,
-    initRes.text,
-    rule,
-    ctx.secrets,
-    `OpenList multipart/init ${relativePath}`,
-  );
   if (initEnv.code !== 200) {
-    if (
-      isOpenListMultipartUnsupported(
-        initRes.status,
-        initEnv.code,
-        initEnv.message,
-      )
-    ) {
+    if (isOpenListMultipartUnsupported(initStatus, initEnv.code, initEnv.message)) {
       ctx.log?.(
         `OpenList multipart upload unavailable (${initEnv.code}: ${initEnv.message}); falling back to PUT /api/fs/put`,
       );
@@ -150,20 +136,15 @@ export async function tryOpenListMultipartUpload(
       ? Math.floor(initEnv.data.chunk_size)
       : requestedChunkSize;
   const totalChunks =
-    typeof initEnv.data?.total_chunks === "number" &&
-    initEnv.data.total_chunks > 0
+    typeof initEnv.data?.total_chunks === "number" && initEnv.data.total_chunks > 0
       ? Math.floor(initEnv.data.total_chunks)
       : Math.ceil(body.byteLength / effectiveChunkSize);
-  const concurrency = Math.max(
-    1,
-    Math.floor(multipart.chunkConcurrency ?? 3),
-  );
+  const concurrency = Math.max(1, Math.floor(multipart.chunkConcurrency ?? 3));
 
   ctx.log?.(
     `OpenList multipart upload started for ${relativePath}: ${body.byteLength} bytes across ${totalChunks} chunk(s) (chunk=${effectiveChunkSize}, concurrency=${concurrency})`,
   );
 
-  const chunkUrl = buildApiUrl(rule, "/api/fs/multipart/chunk");
   return runMultipartUpload<void>({
     body,
     chunkSizeBytes: effectiveChunkSize,
@@ -171,25 +152,24 @@ export async function tryOpenListMultipartUpload(
     chunkConcurrency: concurrency,
     isCancelled: ctx.isCancelled,
     log: ctx.log,
+    onProgress: ctx.onProgress,
     rule,
     secrets: ctx.secrets,
     abortErrorLabel: `OpenList multipart/abort failed for ${relativePath}`,
     abort: async () => {
-      await providerRequest(
-        provider,
-        rule,
+      await requestApi(
+        "/api/fs/multipart/abort",
         { ...ctx, isCancelled: () => false },
         {
-          url: buildApiUrl(rule, "/api/fs/multipart/abort"),
           method: "POST",
           headers: { "X-Upload-Id": uploadId },
           label: `OpenList multipart/abort ${relativePath}`,
+          rawOnStatuses: UNSUPPORTED_HTTP_STATUSES,
         },
       );
     },
     uploadPart: async (part) => {
-      const chunkRes = await providerRequest(provider, rule, ctx, {
-        url: chunkUrl,
+      await requestApi("/api/fs/multipart/chunk", ctx, {
         method: "PUT",
         headers: {
           "X-Upload-Id": uploadId,
@@ -197,46 +177,24 @@ export async function tryOpenListMultipartUpload(
         },
         body: part.body,
         contentType: "application/octet-stream",
-        label: `OpenList multipart/chunk ${relativePath} #${part.partNumber}/${totalChunks}`,
+        label: `OpenList multipart/chunk ${relativePath} #${part.index}`,
+        requireOk: true,
       });
-      const chunkEnv = parseEnvelope<OpenListMultipartSession | null>(
-        chunkRes.status,
-        chunkRes.text,
-        rule,
-        ctx.secrets,
-        `OpenList multipart/chunk ${relativePath} #${part.index}`,
-      );
-      if (chunkEnv.code !== 200) {
-        throw formatProviderError(
-          `OpenList multipart/chunk ${relativePath} #${part.index} failed (${chunkEnv.code}): ${chunkEnv.message || "unknown error"}`,
-          rule,
-          ctx.secrets,
-        );
-      }
     },
     finalize: async () => {
-      const completeRes = await providerRequest(provider, rule, ctx, {
-        url: buildApiUrl(rule, "/api/fs/multipart/complete"),
-        method: "POST",
-        headers: { "X-Upload-Id": uploadId },
-        label: `OpenList multipart/complete ${relativePath}`,
-      });
-      const completeEnv = parseEnvelope<OpenListMultipartSession | null>(
-        completeRes.status,
-        completeRes.text,
-        rule,
-        ctx.secrets,
-        `OpenList multipart/complete ${relativePath}`,
-      );
-      if (completeEnv.code !== 200) {
-        throw formatProviderError(
-          `OpenList multipart/complete ${relativePath} failed (${completeEnv.code}): ${completeEnv.message || "unknown error"}`,
-          rule,
-          ctx.secrets,
+      const { env: completeEnv } =
+        await requestApi<OpenListMultipartSession | null>(
+          "/api/fs/multipart/complete",
+          ctx,
+          {
+            method: "POST",
+            headers: { "X-Upload-Id": uploadId },
+            label: `OpenList multipart/complete ${relativePath}`,
+            requireOk: true,
+          },
         );
-      }
 
-      let state = completeEnv.data?.state;
+      let state = completeEnv?.data?.state;
       let polls = 0;
       while (
         state &&
@@ -245,30 +203,22 @@ export async function tryOpenListMultipartUpload(
         state !== "aborted" &&
         polls < OPENLIST_COMPLETE_MAX_POLLS
       ) {
-        if (ctx.isCancelled?.()) {
-          throw new TransferCancelledError();
-        }
+        if (ctx.isCancelled?.()) throw new TransferCancelledError();
         polls++;
         await new Promise((r) =>
           window.setTimeout(r, OPENLIST_COMPLETE_POLL_INTERVAL_MS),
         );
-        const statusRes = await providerRequest(provider, rule, ctx, {
-          url: buildApiUrl(
-            rule,
+        const { env: statusEnv } =
+          await requestApi<OpenListMultipartSession | null>(
             `/api/fs/multipart/status?upload_id=${encodeURIComponent(uploadId)}`,
-          ),
-          method: "GET",
-          label: `OpenList multipart/status ${relativePath}`,
-        });
-        const statusEnv = parseEnvelope<OpenListMultipartSession | null>(
-          statusRes.status,
-          statusRes.text,
-          rule,
-          ctx.secrets,
-          `OpenList multipart/status ${relativePath}`,
-        );
-        if (statusEnv.code === 404) {
-          // OpenList removes completed sessions immediately after finishing.
+            ctx,
+            {
+              method: "GET",
+              label: `OpenList multipart/status ${relativePath}`,
+              rawOnStatuses: new Set([404]),
+            },
+          );
+        if (!statusEnv || statusEnv.code === 404) {
           state = "completed";
           break;
         }
@@ -290,9 +240,7 @@ export async function tryOpenListMultipartUpload(
         );
       }
 
-      return {
-        remoteVersion: buildRemoteVersion({ size: body.byteLength }),
-      };
+      return { remoteVersion: buildRemoteVersion({ size: body.byteLength }) };
     },
   });
 }

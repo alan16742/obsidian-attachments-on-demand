@@ -1,9 +1,7 @@
 export {
   dehydrateFiles,
-  dehydrateRuleFolder,
   enforceLocalCacheLimit,
   getCacheUsage,
-  previewDehydrateCandidates,
   previewDehydrateFiles,
   type DehydratePreview,
 } from "./cache";

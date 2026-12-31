@@ -58,6 +58,11 @@ export interface UploadTaskContext {
 export interface UploadTaskHooks {
   onActivePathAdded: (extraPath: string) => void;
   requestRequeue: (nextPath: string) => void;
+  onUploadProgress?: (
+    path: string,
+    uploadedBytes: number,
+    totalBytes: number,
+  ) => void;
 }
 
 function blockForSizeLimit(
@@ -397,17 +402,25 @@ export async function executeUploadTask(
     );
     const uploadSettings = ctx.getSettings();
     const chunkSizeBytes = uploadSettings.chunkSizeMB * 1024 * 1024;
+    const useMultipart = bytes.byteLength > chunkSizeBytes;
+    hooks.onUploadProgress?.(currentPath, 0, bytes.byteLength);
     const putResult = await provider.putObject(
       rule,
       targetRelativePath,
       bytes,
-      bytes.byteLength > chunkSizeBytes
+      useMultipart
         ? {
             ...transferCtx,
             multipart: {
               chunkSizeBytes,
               chunkConcurrency: uploadSettings.chunkConcurrency,
             },
+            onProgress: (p) =>
+              hooks.onUploadProgress?.(
+                currentPath,
+                p.uploadedBytes,
+                p.totalBytes,
+              ),
           }
         : transferCtx,
     );

@@ -3,16 +3,16 @@ import type { RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile } from "./mocks/obsidian";
 import type { FolderRule } from "../src/core/types";
 import {
-  dehydrateRuleFolder,
+  dehydrateFiles,
   enforceLocalCacheLimit,
   getCacheUsage,
-  previewDehydrateCandidates,
+  previewDehydrateFiles,
 } from "../src/download";
+import { webDavProvider } from "../src/providers/webdav";
 import {
   extractRelativePathFromHref,
   parsePropfindXml,
-  webDavProvider,
-} from "../src/providers/webdav";
+} from "../src/providers/webdav/xml";
 import { createMapSecretResolver } from "../src/core/secrets";
 import type { LruManagedEntry } from "../src/storage";
 import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
@@ -217,7 +217,12 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(files.has("_ignore/assets/misc/script.sh")).toBe(false);
 
     // Now test dehydrateRuleFolder -> truncates existing 5000B file back to 0 bytes
-    const deh = await dehydrateRuleFolder(vault, sampleRule, ["jpg", "png"]);
+    const deh = await dehydrateFiles(
+      vault,
+      vault.getFiles(),
+      [sampleRule],
+      ["jpg", "png"],
+    );
     expect(deh).toEqual({ dehydratedFiles: 1, reclaimedBytes: 5000 });
     expect(files.get("_ignore/assets/pics/existing.jpg")?.byteLength).toBe(0);
   });
@@ -713,10 +718,16 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       },
     } as unknown as Vault;
 
-    const summary = await dehydrateRuleFolder(vault, sampleRule, ["jpg"], {
-      isProtected: (p) => p === pendingFile.path,
-      log: (msg) => logged.push(msg),
-    });
+    const summary = await dehydrateFiles(
+      vault,
+      vault.getFiles(),
+      [sampleRule],
+      ["jpg"],
+      {
+        isProtected: (p) => p === pendingFile.path,
+        log: (msg) => logged.push(msg),
+      },
+    );
 
     expect(summary).toEqual({ dehydratedFiles: 1, reclaimedBytes: 5000 });
     expect(pendingFile.stat.size).toBe(3000);
@@ -762,7 +773,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       },
     } as unknown as Vault;
 
-    const preview = previewDehydrateCandidates(vault, [sampleRule], ["jpg"], {
+    const preview = previewDehydrateFiles(vault.getFiles(), [sampleRule], ["jpg"], {
       isProtected: (p) => p === pendingFile.path,
       managedEntries,
     });
@@ -774,10 +785,16 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     });
 
     // Dehydrate with managedEntries only truncates managed cache and always keeps unmanaged/modified/pending files untouched.
-    const managedOnly = await dehydrateRuleFolder(vault, sampleRule, ["jpg"], {
-      isProtected: (p) => p === pendingFile.path,
-      managedEntries,
-    });
+    const managedOnly = await dehydrateFiles(
+      vault,
+      vault.getFiles(),
+      [sampleRule],
+      ["jpg"],
+      {
+        isProtected: (p) => p === pendingFile.path,
+        managedEntries,
+      },
+    );
     expect(managedOnly).toEqual({ dehydratedFiles: 1, reclaimedBytes: 4000 });
     expect(managedFile.stat.size).toBe(0);
     expect(modifiedManaged.stat.size).toBe(4500);

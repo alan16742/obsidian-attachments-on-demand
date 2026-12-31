@@ -23,27 +23,9 @@ import type {
 } from "./types";
 
 export const DEFAULT_EXTENSIONS = [
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "webp",
-  "svg",
-  "bmp",
-  "avif",
-  "ico",
-  "mp3",
-  "m4a",
-  "flac",
-  "wav",
-  "ogg",
-  "opus",
-  "aac",
-  "mp4",
-  "webm",
-  "mov",
-  "mkv",
-  "pdf",
+  "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico",
+  "mp3", "m4a", "flac", "wav", "ogg", "opus", "aac",
+  "mp4", "webm", "mov", "mkv", "pdf",
 ];
 
 export const NUMERIC_SETTINGS = {
@@ -63,46 +45,87 @@ export type BooleanSettingKey =
   | "showErrorNotices"
   | "debugLogging";
 
-export interface GlobalSettingSpec<K extends NumericSettingKey | BooleanSettingKey = NumericSettingKey | BooleanSettingKey> {
-  key: K;
-  section: "storage" | "diagnostics";
-  kind: K extends NumericSettingKey ? "numeric" : "boolean";
-  name: () => string;
-  desc: (bounds?: { min: number; max: number }) => string;
-  emptyValue?: number;
-  redisplay?: boolean;
-  when?: (settings: AttachmentsOnDemandSettings) => boolean;
-}
+export type GlobalSettingSpec =
+  | {
+      key: NumericSettingKey;
+      section: "storage" | "diagnostics";
+      kind: "numeric";
+      name: () => string;
+      desc: (bounds: { min: number; max: number }) => string;
+      emptyValue?: number;
+      when?: (settings: AttachmentsOnDemandSettings) => boolean;
+    }
+  | {
+      key: BooleanSettingKey;
+      section: "storage" | "diagnostics";
+      kind: "boolean";
+      name: () => string;
+      desc: () => string;
+      redisplay?: boolean;
+      when?: (settings: AttachmentsOnDemandSettings) => boolean;
+    }
+  | {
+      key: "extensions";
+      section: "storage" | "diagnostics";
+      kind: "extensions";
+      name: () => string;
+      desc: () => string;
+      when?: (settings: AttachmentsOnDemandSettings) => boolean;
+    }
+  | {
+      key: "retryFailed";
+      section: "storage" | "diagnostics";
+      kind: "retryFailed";
+      name: () => string;
+      desc: () => string;
+      when?: (settings: AttachmentsOnDemandSettings) => boolean;
+    };
 
 export const GLOBAL_SETTING_SPECS: ReadonlyArray<GlobalSettingSpec> = [
+  {
+    key: "maxLocalCacheMB",
+    section: "storage",
+    kind: "numeric",
+    emptyValue: 0,
+    name: () => t("settings.maxCache.name"),
+    desc: (b) =>
+      t("settings.maxCache.desc", { max: b.max, bytes: "0 B", count: 0 }),
+  },
   {
     key: "autoUpdateDelaySeconds",
     section: "storage",
     kind: "numeric",
     emptyValue: 0,
     name: () => t("settings.autoUpdateDelay.name"),
-    desc: (b) => t("settings.autoUpdateDelay.desc", { max: b!.max }),
+    desc: (b) => t("settings.autoUpdateDelay.desc", { max: b.max }),
+  },
+  {
+    key: "extensions",
+    section: "storage",
+    kind: "extensions",
+    name: () => t("settings.extensions.name"),
+    desc: () => t("settings.extensions.desc"),
   },
   {
     key: "chunkSizeMB",
     section: "storage",
     kind: "numeric",
     name: () => t("settings.chunkSize.name"),
-    desc: (b) => t("settings.chunkSize.desc", b!),
+    desc: (b) => t("settings.chunkSize.desc", b),
   },
   {
     key: "chunkConcurrency",
     section: "storage",
     kind: "numeric",
     name: () => t("settings.chunkConcurrency.name"),
-    desc: (b) => t("settings.chunkConcurrency.desc", b!),
+    desc: (b) => t("settings.chunkConcurrency.desc", b),
   },
   {
     key: "maxConcurrentFiles",
     section: "storage",
     kind: "numeric",
     name: () => t("settings.maxConcurrentFiles.name"),
-    desc: (b) => t("settings.maxConcurrentFiles.desc", b!),
+    desc: (b) => t("settings.maxConcurrentFiles.desc", b),
   },
   {
     key: "allowUpload",
@@ -117,7 +140,7 @@ export const GLOBAL_SETTING_SPECS: ReadonlyArray<GlobalSettingSpec> = [
     section: "storage",
     kind: "numeric",
     name: () => t("settings.maxUploadSize.name"),
-    desc: (b) => t("settings.maxUploadSize.desc", b!),
+    desc: (b) => t("settings.maxUploadSize.desc", b),
     when: (s) => s.allowUpload,
   },
   {
@@ -125,14 +148,14 @@ export const GLOBAL_SETTING_SPECS: ReadonlyArray<GlobalSettingSpec> = [
     section: "storage",
     kind: "numeric",
     name: () => t("settings.maxNonRangeFallback.name"),
-    desc: (b) => t("settings.maxNonRangeFallback.desc", b!),
+    desc: (b) => t("settings.maxNonRangeFallback.desc", b),
   },
   {
     key: "failureCooldownSeconds",
     section: "storage",
     kind: "numeric",
     name: () => t("settings.failureCooldown.name"),
-    desc: (b) => t("settings.failureCooldown.desc", b!),
+    desc: (b) => t("settings.failureCooldown.desc", b),
   },
   {
     key: "showErrorNotices",
@@ -147,6 +170,13 @@ export const GLOBAL_SETTING_SPECS: ReadonlyArray<GlobalSettingSpec> = [
     kind: "boolean",
     name: () => t("settings.debugLogging.name"),
     desc: () => t("settings.debugLogging.desc"),
+  },
+  {
+    key: "retryFailed",
+    section: "diagnostics",
+    kind: "retryFailed",
+    name: () => t("settings.retryFailed.name"),
+    desc: () => t("settings.retryFailed.desc"),
   },
 ];
 
@@ -270,25 +300,13 @@ export function sanitizeSettings(
     extensions,
     chunkSizeMB: clampSetting(merged.chunkSizeMB, "chunkSizeMB"),
     chunkConcurrency: clampSetting(merged.chunkConcurrency, "chunkConcurrency"),
-    maxConcurrentFiles: clampSetting(
-      merged.maxConcurrentFiles,
-      "maxConcurrentFiles",
-    ),
-    maxNonRangeFallbackMB: clampSetting(
-      merged.maxNonRangeFallbackMB,
-      "maxNonRangeFallbackMB",
-    ),
+    maxConcurrentFiles: clampSetting(merged.maxConcurrentFiles, "maxConcurrentFiles"),
+    maxNonRangeFallbackMB: clampSetting(merged.maxNonRangeFallbackMB, "maxNonRangeFallbackMB"),
     maxLocalCacheMB: clampSetting(merged.maxLocalCacheMB, "maxLocalCacheMB"),
     maxUploadSizeMB: clampSetting(merged.maxUploadSizeMB, "maxUploadSizeMB"),
     allowUpload: Boolean(merged.allowUpload),
-    autoUpdateDelaySeconds: clampSetting(
-      merged.autoUpdateDelaySeconds,
-      "autoUpdateDelaySeconds",
-    ),
-    failureCooldownSeconds: clampSetting(
-      merged.failureCooldownSeconds,
-      "failureCooldownSeconds",
-    ),
+    autoUpdateDelaySeconds: clampSetting(merged.autoUpdateDelaySeconds, "autoUpdateDelaySeconds"),
+    failureCooldownSeconds: clampSetting(merged.failureCooldownSeconds, "failureCooldownSeconds"),
     showErrorNotices: Boolean(merged.showErrorNotices),
     debugLogging: Boolean(merged.debugLogging),
   };

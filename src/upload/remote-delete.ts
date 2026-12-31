@@ -1,12 +1,5 @@
 import { TFile, TFolder, type App, type TAbstractFile, type Vault } from "obsidian";
-import {
-  errorMessage,
-  findStrictSubfolderRule,
-  isExtensionAllowed,
-  isInsideTempDir,
-  iterRuleFiles,
-  normalizeFolder,
-} from "../core/rules";
+import { errorMessage, findStrictSubfolderRule } from "../core/rules";
 import type { SecretResolver } from "../core/secrets";
 import type {
   AttachmentsOnDemandSettings,
@@ -14,25 +7,19 @@ import type {
 } from "../core/types";
 import {
   buildRemoteUrlForRule,
+  collectRuleTargetsFromSelection,
   getProviderForRule,
   resolveRemoteTarget,
   type RequestUrlFn,
+  type SelectedRuleFileTarget,
+  type SelectedRuleFolderTarget,
 } from "../providers";
 import type { StaleRemoteCopyRecord } from "./types";
 
 export const MAX_REMOTE_DELETE_FILES = 100;
 
-export interface RemoteDeleteTarget {
-  file: TFile;
-  rule: FolderRule;
-  relativePath: string;
-}
-
-export interface RemoteDeleteFolderTarget {
-  folder: TFolder;
-  rule: FolderRule;
-  relativePath: string;
-}
+export type RemoteDeleteTarget = SelectedRuleFileTarget;
+export type RemoteDeleteFolderTarget = SelectedRuleFolderTarget;
 
 export interface RemoteDeleteSelection {
   targets: RemoteDeleteTarget[];
@@ -58,8 +45,6 @@ export interface RemoteDeleteExecutionSummary {
   localFailed: Array<{ path: string; error: string }>;
 }
 
-export { findStrictSubfolderRule };
-
 /**
  * Resolves right-clicked file(s) and/or strict rule subfolder(s) into a deduplicated
  * list of remote-backed attachment targets. Returns null if uploads are disabled or
@@ -72,62 +57,12 @@ export function resolveRemoteDeleteSelection(
 ): RemoteDeleteSelection | null {
   if (!settings.allowUpload || items.length === 0) return null;
 
-  const byPath = new Map<string, RemoteDeleteTarget>();
-  const expandedFolders: RemoteDeleteFolderTarget[] = [];
-  let allVaultFiles: TFile[] | null = null;
-
-  for (const item of items) {
-    if (item instanceof TFile) {
-      if (
-        isInsideTempDir(item.path) ||
-        !isExtensionAllowed(item.path, settings.extensions)
-      ) {
-        continue;
-      }
-      const resolved = resolveRemoteTarget(item.path, settings.rules);
-      if (resolved && !byPath.has(item.path)) {
-        byPath.set(item.path, {
-          file: item,
-          rule: resolved.rule,
-          relativePath: resolved.relativePath,
-        });
-      }
-    } else if (item instanceof TFolder) {
-      const match = findStrictSubfolderRule(item.path, settings.rules);
-      if (!match) continue;
-      const folderPrefix = `${normalizeFolder(item.path)}/`;
-      allVaultFiles ??= vault.getFiles();
-
-      let addedFromFolder = 0;
-      for (const { file, relativePath } of iterRuleFiles(
-        allVaultFiles,
-        match.rule,
-        settings.extensions,
-        settings.rules,
-      )) {
-        if (isInsideTempDir(file.path) || !file.path.startsWith(folderPrefix)) {
-          continue;
-        }
-        addedFromFolder++;
-        if (!byPath.has(file.path)) {
-          byPath.set(file.path, {
-            file,
-            rule: match.rule,
-            relativePath,
-          });
-        }
-      }
-      if (addedFromFolder > 0) {
-        expandedFolders.push({
-          folder: item,
-          rule: match.rule,
-          relativePath: match.relativePath,
-        });
-      }
-    }
-  }
-
-  const targets = Array.from(byPath.values());
+  const { targets, expandedFolders } = collectRuleTargetsFromSelection(
+    items,
+    vault,
+    settings,
+    (folderPath) => findStrictSubfolderRule(folderPath, settings.rules),
+  );
   if (targets.length === 0) return null;
 
   return {

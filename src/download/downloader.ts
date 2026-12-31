@@ -50,6 +50,7 @@ export interface DownloadContext {
 
 export interface DownloadResult {
   bytesWritten: number;
+  mtime?: number;
   streamed: boolean;
   remoteVersion?: string;
 }
@@ -233,8 +234,25 @@ export async function downloadAndHydrateFile(
     settings.maxNonRangeFallbackMB * 1024 * 1024,
   );
 
-  const runSuppressed = <T>(fn: () => Promise<T>): Promise<T> =>
-    withOptionalSuppression(ctx.suppressor, file.path, fn);
+  const commitBinaryWrite = (
+    expectedSize: number,
+    writeFn: () => Promise<void>,
+  ): Promise<number | undefined> =>
+    withOptionalSuppression(
+      ctx.suppressor,
+      file.path,
+      async () => {
+        await writeFn();
+        try {
+          const st = await adapter.stat?.(file.path);
+          if (st && st.size === expectedSize) return st.mtime;
+        } catch {
+          // Adapter stat optional in unit test mocks.
+        }
+        return undefined;
+      },
+      (mtime) => ({ size: expectedSize, mtime }),
+    );
 
   const fetchRangeChunk = (rangeHeader: string, label: string) =>
     requestWithRetry({
@@ -292,9 +310,12 @@ export async function downloadAndHydrateFile(
         `Server ignored Range header and file (${(buf.byteLength / 1024 / 1024).toFixed(1)} MiB) exceeds Non-Range fallback limit (${settings.maxNonRangeFallbackMB} MiB)`,
       );
     }
-    await runSuppressed(() => vault.modifyBinary(file, buf));
+    const mtime = await commitBinaryWrite(buf.byteLength, () =>
+      vault.modifyBinary(file, buf),
+    );
     return {
       bytesWritten: buf.byteLength,
+      mtime,
       streamed: false,
       remoteVersion: toPutObjectResult(firstRes.headers, buf.byteLength)
         .remoteVersion,
@@ -336,10 +357,13 @@ export async function downloadAndHydrateFile(
 
   // Fast path: entire file arrived in the very first Range request.
   if (rangeInfo.end + 1 === rangeInfo.total) {
-    await runSuppressed(() => vault.modifyBinary(file, firstBuf));
+    const mtime = await commitBinaryWrite(firstBuf.byteLength, () =>
+      vault.modifyBinary(file, firstBuf),
+    );
     log("Hydrated single-chunk:", file.path, firstBuf.byteLength, "bytes");
     return {
       bytesWritten: firstBuf.byteLength,
+      mtime,
       streamed: false,
       remoteVersion: toPutObjectResult(firstRes.headers, firstBuf.byteLength)
         .remoteVersion,
@@ -490,13 +514,14 @@ export async function downloadAndHydrateFile(
       );
     }
 
-    await runSuppressed(() =>
+    const mtime = await commitBinaryWrite(totalSize, () =>
       commitPartFile(adapter, tmpPath, file.path, totalSize, log),
     );
     committed = true;
 
     return {
       bytesWritten: totalSize,
+      mtime,
       streamed: true,
       remoteVersion: toPutObjectResult(firstRes.headers, totalSize)
         .remoteVersion,

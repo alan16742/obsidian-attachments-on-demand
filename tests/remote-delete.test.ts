@@ -2,7 +2,9 @@ import { createHash } from "crypto";
 import { describe, expect, it } from "vitest";
 import type { App, RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile, TFolder } from "./mocks/obsidian";
+import { findStrictSubfolderRule } from "../src/core/rules";
 import { createMapSecretResolver } from "../src/core/secrets";
+import { DEFAULT_SETTINGS } from "../src/core/settings";
 import type {
   AttachmentsOnDemandSettings,
   S3Rule,
@@ -12,18 +14,16 @@ import { getProviderForRule } from "../src/providers";
 import {
   buildS3DeleteObjectsXml,
   parseDeleteObjectsXml,
-} from "../src/providers/s3";
+} from "../src/providers/s3/xml";
 import { computeMd5Base64 } from "../src/providers/shared/md5";
 import {
   countReferencingNotes,
   executeDeleteStaleRemoteCopies,
   executeRemoteDelete,
-  findStrictSubfolderRule,
   MAX_REMOTE_DELETE_FILES,
   resolveRemoteDeleteSelection,
   type StaleRemoteCopyRecord,
 } from "../src/upload";
-import { DEFAULT_SETTINGS } from "../src/ui/settings";
 
 const sampleSecrets = createMapSecretResolver({
   "s3-secret": "SECRET_ACCESS_KEY_VALUE",

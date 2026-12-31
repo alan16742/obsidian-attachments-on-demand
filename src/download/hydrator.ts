@@ -1,17 +1,20 @@
 import { Notice, TFile, TFolder, type App, type TAbstractFile } from "obsidian";
-import { ConcurrencyLimiter } from "../core/concurrency-limiter";
+import {
+  ConcurrencyLimiter,
+  TransferProgressTracker,
+} from "../core/concurrency-limiter";
 import { t } from "../i18n";
 import {
   cleanupTempDir,
   downloadAndHydrateFile,
   HydrationCancelledError,
-  type DownloadProgress,
 } from "./downloader";
 import {
   errorMessage,
   getLowerExtension,
   isExtensionAllowed,
   isMatchedSubfolderRoot,
+  isSameFileStat,
   normalizeFolder,
   parseRuleFolder,
   resolveRuleFile,
@@ -35,6 +38,7 @@ import {
   type ManagedFileFingerprint,
 } from "../storage";
 import type {
+  ActiveTransferInfo,
   AttachmentsOnDemandSettings,
   DehydrateSummary,
   ResolvedRemoteTarget,
@@ -44,19 +48,14 @@ import { enforceLocalCacheLimit } from "./cache";
 
 const RECENT_HYDRATION_GRACE_MS = 10_000;
 
-export interface ActiveDownloadInfo {
-  path: string;
-  name: string;
-  downloadedBytes: number;
-  totalBytes: number;
-}
+export type ActiveDownloadInfo = ActiveTransferInfo;
 
 export interface PlaceholderHydratorOptions {
   lruStore?: LruAccessStore;
   suppressor?: InternalWriteSuppressor;
   isPendingUpload?: (path: string) => boolean;
   onDownloadsChange?: (
-    downloads: ActiveDownloadInfo[],
+    downloads: ActiveTransferInfo[],
     listChanged: boolean,
   ) => void;
 }
@@ -73,19 +72,14 @@ export class PlaceholderHydrator {
   private readonly lruStore: LruAccessStore;
   private readonly suppressor?: InternalWriteSuppressor;
   private readonly isPendingUpload?: (path: string) => boolean;
-  private readonly onDownloadsChange?: (
-    downloads: ActiveDownloadInfo[],
-    listChanged: boolean,
-  ) => void;
-  private readonly activeDownloads = new Map<string, ActiveDownloadInfo>();
-  private readonly lastProgressEmitAt = new Map<string, number>();
+  private readonly downloads: TransferProgressTracker;
   private readonly recentlyHydratedAt = new Map<string, number>();
   private readonly activeTempPaths = new Set<string>();
   private evictionQueue: Promise<void> = Promise.resolve();
 
   private readonly limiter: ConcurrencyLimiter;
   private destroyed = false;
-  private observer: MutationObserver | null = null;
+  private readonly observedDocs = new Map<Document, MutationObserver>();
   private observerStopTimer: number | null = null;
   private lastNoticeAt = 0;
 
@@ -105,7 +99,7 @@ export class PlaceholderHydrator {
       new LruAccessStore(createMemoryTable<LruManagedEntry>());
     this.suppressor = options.suppressor;
     this.isPendingUpload = options.isPendingUpload;
-    this.onDownloadsChange = options.onDownloadsChange;
+    this.downloads = new TransferProgressTracker(options.onDownloadsChange);
     this.limiter = new ConcurrencyLimiter(
       () => this.settings.maxConcurrentFiles,
     );
@@ -164,9 +158,7 @@ export class PlaceholderHydrator {
     if (target) {
       return entry.remoteUrl === target.remoteUrl;
     }
-    const isFingerprintClean =
-      entry.size === stat.size &&
-      Math.round(entry.mtime) === Math.round(stat.mtime);
+    const isFingerprintClean = isSameFileStat(entry, stat);
     for (const rule of this.settings.rules) {
       const relativePath = resolveRuleFile(filePath, rule)?.relativePath;
       if (!relativePath) continue;
@@ -187,7 +179,7 @@ export class PlaceholderHydrator {
       this.lruStore.delete(file.path);
       return;
     }
-    if (entry.size === file.stat.size && Math.round(entry.mtime) === Math.round(file.stat.mtime)) {
+    if (isSameFileStat(entry, file.stat)) {
       this.lruStore.touch(file.path, Date.now());
     }
   }
@@ -286,46 +278,8 @@ export class PlaceholderHydrator {
     }
   }
 
-  getActiveDownloads(): ActiveDownloadInfo[] {
-    return Array.from(this.activeDownloads.values()).sort((a, b) =>
-      a.path.localeCompare(b.path),
-    );
-  }
-
-  private emitDownloads(listChanged: boolean): void {
-    this.onDownloadsChange?.(this.getActiveDownloads(), listChanged);
-  }
-
-  private startActiveDownload(file: TFile): void {
-    const isNew = !this.activeDownloads.has(file.path);
-    this.activeDownloads.set(file.path, {
-      path: file.path,
-      name: file.name,
-      downloadedBytes: 0,
-      totalBytes: 0,
-    });
-    this.lastProgressEmitAt.set(file.path, Date.now());
-    this.emitDownloads(isNew);
-  }
-
-  private updateActiveDownload(path: string, p: DownloadProgress): void {
-    const existing = this.activeDownloads.get(path);
-    if (!existing || this.destroyed) return;
-    existing.downloadedBytes = p.downloadedBytes;
-    existing.totalBytes = p.totalBytes;
-    const now = Date.now();
-    const last = this.lastProgressEmitAt.get(path) ?? 0;
-    if (p.downloadedBytes >= p.totalBytes || now - last >= 150) {
-      this.lastProgressEmitAt.set(path, now);
-      this.emitDownloads(false);
-    }
-  }
-
-  private finishActiveDownload(path: string): void {
-    this.lastProgressEmitAt.delete(path);
-    if (this.activeDownloads.delete(path)) {
-      this.emitDownloads(true);
-    }
+  getActiveDownloads(): ActiveTransferInfo[] {
+    return this.downloads.list();
   }
 
   getStats(): { pending: number; failed: number } {
@@ -394,14 +348,14 @@ export class PlaceholderHydrator {
 
   onFileModified(file: TAbstractFile): void {
     if (this.destroyed || !(file instanceof TFile)) return;
-    if (this.suppressor?.isSuppressed(file.path)) return;
+    if (this.suppressor?.isSuppressed(file.path, file.stat)) return;
     const entry = this.lruStore.get(file.path);
     if (!entry) return;
     const target = isExtensionAllowed(file.path, this.settings.extensions)
       ? resolveRemoteTarget(file.path, this.settings.rules)
       : null;
     if (!target || entry.remoteUrl !== target.remoteUrl || file.stat.size <= 0) {
-      this.onFileDehydrated(file.path);
+      this.unmarkManaged(file.path);
       return;
     }
     if (!isLruManagedMatch(entry, file.stat, target.remoteUrl)) {
@@ -419,13 +373,9 @@ export class PlaceholderHydrator {
     return this.lruStore.delete(path);
   }
 
-  onFileDehydrated(path: string): void {
-    this.unmarkManaged(path);
-  }
-
   onFileDeleted(path: string): void {
     this.failed.delete(path);
-    this.onFileDehydrated(path);
+    this.unmarkManaged(path);
   }
 
   onFileRenamed(oldPath: string, newPath: string): void {
@@ -495,7 +445,7 @@ export class PlaceholderHydrator {
           {
             isExcludedFromUsage: this.isPendingUpload,
             suppressor: this.suppressor,
-            onDehydrated: (p) => this.onFileDehydrated(p),
+            onDehydrated: (p) => this.unmarkManaged(p),
           },
         );
         if (result.dehydratedFiles > 0) {
@@ -517,21 +467,26 @@ export class PlaceholderHydrator {
     file: TFile,
     target: ResolvedRemoteTarget,
     bytesWritten: number,
+    diskMtime?: number,
     remoteVersion?: string,
   ): Promise<TFile> {
     const latestAbs = this.app.vault.getAbstractFileByPath(file.path);
     const latestFile = latestAbs instanceof TFile ? latestAbs : file;
 
     let managedSize = latestFile.stat.size;
-    let managedMtime = latestFile.stat.mtime;
-    try {
-      const diskStat = await this.app.vault.adapter.stat(latestFile.path);
-      if (diskStat && diskStat.size === bytesWritten) {
-        managedSize = diskStat.size;
-        managedMtime = diskStat.mtime;
+    let managedMtime = diskMtime ?? latestFile.stat.mtime;
+    if (diskMtime !== undefined) {
+      managedSize = bytesWritten;
+    } else {
+      try {
+        const diskStat = await this.app.vault.adapter.stat(latestFile.path);
+        if (diskStat && diskStat.size === bytesWritten) {
+          managedSize = diskStat.size;
+          managedMtime = diskStat.mtime;
+        }
+      } catch {
+        // Fall back to latestFile.stat if adapter.stat is unavailable.
       }
-    } catch {
-      // Fall back to latestFile.stat if adapter.stat is unavailable.
     }
 
     const now = Date.now();
@@ -562,7 +517,7 @@ export class PlaceholderHydrator {
     streamed: boolean;
     remoteVersion?: string;
   }> {
-    this.startActiveDownload(file);
+    this.downloads.start(file.path);
     try {
       const result = await downloadAndHydrateFile(
         file,
@@ -573,23 +528,28 @@ export class PlaceholderHydrator {
           settings: this.settings,
           isCancelled: () => this.destroyed,
           log: (m, ...a) => this.log(m, ...a),
-          onProgress: (p) => this.updateActiveDownload(file.path, p),
+          onProgress: (p) => {
+            if (!this.destroyed) {
+              this.downloads.update(file.path, p.downloadedBytes, p.totalBytes);
+            }
+          },
           requestFn: this.requestFn,
           secrets: this.secrets,
           activeTempPaths: this.activeTempPaths,
           suppressor: this.suppressor,
         },
       );
-      this.finishActiveDownload(file.path);
+      this.downloads.finish(file.path);
       const latestFile = await this.commitDownload(
         file,
         target,
         result.bytesWritten,
+        result.mtime,
         result.remoteVersion,
       );
       return { latestFile, ...result };
     } finally {
-      this.finishActiveDownload(file.path);
+      this.downloads.finish(file.path);
     }
   }
 
@@ -788,17 +748,17 @@ export class PlaceholderHydrator {
   }
 
   private ensureShortLivedObserver(): void {
-    if (
-      this.destroyed ||
-      typeof MutationObserver === "undefined" ||
-      typeof document === "undefined" ||
-      !document.body
-    ) {
-      return;
-    }
+    if (this.destroyed) return;
 
-    if (!this.observer) {
-      this.observer = new MutationObserver(() => {
+    for (const doc of this.getAllDocuments()) {
+      if (!doc.body || this.observedDocs.has(doc)) continue;
+      const ObserverCtor =
+        doc.defaultView?.MutationObserver ??
+        (typeof MutationObserver !== "undefined"
+          ? MutationObserver
+          : undefined);
+      if (!ObserverCtor) continue;
+      const obs = new ObserverCtor(() => {
         const pairs = this.sentinels.getActiveResolvedPairs();
         if (pairs.length === 0) {
           this.stopObserver();
@@ -806,13 +766,15 @@ export class PlaceholderHydrator {
         }
         this.replaceInDocuments(pairs);
       });
-      this.observer.observe(document.body, {
+      obs.observe(doc.body, {
         childList: true,
         subtree: true,
         attributes: true,
         attributeFilter: ["src"],
       });
+      this.observedDocs.set(doc, obs);
     }
+    if (this.observedDocs.size === 0) return;
 
     if (this.observerStopTimer) {
       window.clearTimeout(this.observerStopTimer);
@@ -827,10 +789,10 @@ export class PlaceholderHydrator {
       window.clearTimeout(this.observerStopTimer);
       this.observerStopTimer = null;
     }
-    if (this.observer) {
-      this.observer.disconnect();
-      this.observer = null;
+    for (const obs of this.observedDocs.values()) {
+      obs.disconnect();
     }
+    this.observedDocs.clear();
   }
 
   private refreshPdfViewsIfNeeded(file: TFile): void {

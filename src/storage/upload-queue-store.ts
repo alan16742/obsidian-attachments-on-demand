@@ -94,6 +94,11 @@ export class UploadQueueStore {
     return this.store.items.size;
   }
 
+  /** Zero-copy readonly iteration over queued records without cloning or sorting. */
+  values(): IterableIterator<Readonly<PendingUploadRecord>> {
+    return this.store.items.values();
+  }
+
   list(): PendingUploadRecord[] {
     return Array.from(this.store.items.values())
       .map((r) => ({ ...r }))

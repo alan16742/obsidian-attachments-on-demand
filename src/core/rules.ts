@@ -16,6 +16,13 @@ export function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+export function isSameFileStat(
+  a: { size: number; mtime: number },
+  b: { size: number; mtime: number },
+): boolean {
+  return a.size === b.size && Math.round(a.mtime) === Math.round(b.mtime);
+}
+
 export function baseName(path: string): string {
   return path.split("/").pop() ?? path;
 }
@@ -232,18 +239,28 @@ export function getLowerExtension(filePath: string): string {
   return baseName.slice(lastDot + 1).toLowerCase();
 }
 
+const extensionSetCache = new WeakMap<
+  readonly string[],
+  { len: number; set: Set<string> }
+>();
+
 export function isExtensionAllowed(
   filePath: string,
-  extensions: string[],
+  extensions: readonly string[],
 ): boolean {
   const ext = getLowerExtension(filePath);
   if (!ext) return false;
-  for (const allowed of extensions) {
-    if (normalizeExtension(allowed) === ext) {
-      return true;
+  let cached = extensionSetCache.get(extensions);
+  if (!cached || cached.len !== extensions.length) {
+    const set = new Set<string>();
+    for (const allowed of extensions) {
+      const norm = normalizeExtension(allowed);
+      if (norm) set.add(norm);
     }
+    cached = { len: extensions.length, set };
+    extensionSetCache.set(extensions, cached);
   }
-  return false;
+  return cached.set.has(ext);
 }
 
 export function encodePathSegments(relativePath: string): string {

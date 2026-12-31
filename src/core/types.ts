@@ -109,6 +109,13 @@ export interface DehydrateSummary {
   reclaimedBytes: number;
 }
 
+export interface ActiveTransferInfo {
+  path: string;
+  name: string;
+  transferredBytes: number;
+  totalBytes: number;
+}
+
 export interface ExtendedDataAdapter extends DataAdapter {
   getFullPath?: (normalizedPath: string) => string;
   reconcileInternalFile?: (normalizedPath: string) => Promise<void>;

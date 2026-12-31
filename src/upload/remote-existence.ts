@@ -1,4 +1,4 @@
-import type { Vault } from "obsidian";
+import { TFile, TFolder, type Vault } from "obsidian";
 import {
   redactRuleSecrets,
   TransferCancelledError,
@@ -10,6 +10,7 @@ import {
   errorMessage,
   getParentRelativeDir,
   parseRuleFolder,
+  trimSlashes,
   type ParsedRuleFolder,
 } from "../core/rules";
 import type { SecretResolver } from "../core/secrets";
@@ -49,7 +50,7 @@ function buildDirVaultPrefix(
 
 export interface RemoteExistenceResolverDeps {
   vault: Vault;
-  listPendingRecords: () => PendingUploadRecord[];
+  listPendingRecords: () => Iterable<Readonly<PendingUploadRecord>>;
   secrets: SecretResolver;
   isDestroyed: () => boolean;
   log: (msg: string, ...args: unknown[]) => void;
@@ -147,11 +148,26 @@ export class RemoteExistenceResolver {
       batchCount++;
     }
 
+    // Short-circuit before touching the vault file list when pending siblings cannot reach the minimum batch threshold.
+    if (batchCount < BATCH_LIST_MIN_FILES) {
+      return provider.statObject(rule, targetRelativePath, transferCtx);
+    }
+
     let localTotalInDir = 0;
-    for (const f of this.deps.vault.getFiles()) {
-      if (!f.path.startsWith(dirVaultPrefix)) continue;
-      if (f.path.slice(dirVaultPrefix.length).includes("/")) continue;
-      localTotalInDir++;
+    const dirVaultPath = trimSlashes(dirVaultPrefix);
+    const folderAbs = dirVaultPath
+      ? this.deps.vault.getAbstractFileByPath?.(dirVaultPath)
+      : this.deps.vault.getRoot?.();
+    if (folderAbs instanceof TFolder && Array.isArray(folderAbs.children)) {
+      for (const child of folderAbs.children) {
+        if (child instanceof TFile) localTotalInDir++;
+      }
+    } else {
+      for (const f of this.deps.vault.getFiles()) {
+        if (!f.path.startsWith(dirVaultPrefix)) continue;
+        if (f.path.slice(dirVaultPrefix.length).includes("/")) continue;
+        localTotalInDir++;
+      }
     }
     const existingLocalInDir = Math.max(0, localTotalInDir - batchCount);
     const threshold = computeBatchListThreshold(existingLocalInDir);

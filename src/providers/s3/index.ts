@@ -12,12 +12,12 @@ import { redactRuleSecrets } from "../descriptors";
 import {
   buildS3BucketBaseUrl,
   buildS3ObjectUrl,
-  encodeS3PathSegments,
-  normalizeS3Bucket,
   normalizeS3Prefix,
 } from "./meta";
 import {
+  dedupeRelativePaths,
   deleteObjectsIndividually,
+  failAllDeletes,
   formatProviderError,
   getHeaderIgnoreCase,
   isOkStatus,
@@ -54,31 +54,6 @@ import {
   parseInitiateMultipartUploadId,
   parseListObjectsV2Xml,
   type ListObjectsV2Page,
-} from "./xml";
-
-export {
-  buildS3BucketBaseUrl,
-  buildS3ObjectUrl,
-  encodeS3PathSegments,
-  normalizeS3Bucket,
-  normalizeS3Prefix,
-};
-
-export {
-  computePayloadSha256Hex,
-  EMPTY_PAYLOAD_SHA256,
-  resolveS3Credentials,
-  signS3Request,
-  type ResolvedS3Credentials,
-  type SignS3RequestOptions,
-} from "./signing";
-export {
-  buildS3DeleteObjectsXml,
-  parseDeleteObjectsXml,
-  parseListObjectsV2Xml,
-  type ListObjectsV2Page,
-  type ParsedS3DeleteResult,
-  type S3ObjectEntry,
 } from "./xml";
 
 const S3_URL_ERROR = "Invalid S3 endpoint or bucket configuration";
@@ -124,6 +99,12 @@ export interface BuildS3ListUrlOptions {
   delimiter?: string;
 }
 
+function toS3QueryBaseUrl(rule: S3Rule, bucketBase: string): string {
+  return rule.pathStyle || bucketBase.endsWith("/")
+    ? bucketBase
+    : `${bucketBase}/`;
+}
+
 export function buildS3ListUrl(
   rule: S3Rule,
   options: BuildS3ListUrlOptions = {},
@@ -131,12 +112,7 @@ export function buildS3ListUrl(
   const bucketBase = buildS3BucketBaseUrl(rule);
   if (!bucketBase) return "";
 
-  const baseForQuery = rule.pathStyle
-    ? bucketBase
-    : bucketBase.endsWith("/")
-      ? bucketBase
-      : `${bucketBase}/`;
-  const url = new URL(baseForQuery);
+  const url = new URL(toS3QueryBaseUrl(rule, bucketBase));
   url.searchParams.set("list-type", "2");
 
   if (options.rawPrefix !== undefined) {
@@ -362,7 +338,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     relativePath: string,
     body: ArrayBuffer,
     multipart: MultipartUploadConfig,
-    ctx: ObjectTransferContext,
+    ctx: PutObjectOptions,
   ): Promise<PutObjectResult> {
     const chunkSizeBytes = multipart.chunkSizeBytes;
     const initRes = await providerRequest(this, rule, ctx, {
@@ -408,6 +384,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
       chunkConcurrency: concurrency,
       isCancelled: ctx.isCancelled,
       log: ctx.log,
+      onProgress: ctx.onProgress,
       rule,
       secrets: ctx.secrets,
       abortErrorLabel: `S3 AbortMultipartUpload failed for ${relativePath}`,
@@ -450,17 +427,10 @@ export class S3Provider implements RemoteProvider<S3Rule> {
       },
       finalize: async (uploadedParts) => {
         uploadedParts.sort((a, b) => a.partNumber - b.partNumber);
-        const xmlBytes = new TextEncoder().encode(
-          buildCompleteMultipartUploadXml(uploadedParts),
-        );
-        const completeBody = xmlBytes.buffer.slice(
-          xmlBytes.byteOffset,
-          xmlBytes.byteOffset + xmlBytes.byteLength,
-        );
         const completeRes = await providerRequest(this, rule, ctx, {
           url: `${url}?uploadId=${encodedUploadId}`,
           method: "POST",
-          body: completeBody,
+          body: buildCompleteMultipartUploadXml(uploadedParts),
           contentType: "application/xml",
           label: `S3 CompleteMultipartUpload ${relativePath}`,
         });
@@ -522,7 +492,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     relativePaths: string[],
     ctx: DeleteObjectsOptions = {},
   ): Promise<RemoteDeleteBatchResult> {
-    const uniquePaths = Array.from(new Set(relativePaths.filter(Boolean)));
+    const uniquePaths = dedupeRelativePaths(relativePaths);
     if (uniquePaths.length === 0) return { deleted: [], failed: [] };
     if (uniquePaths.length === 1) {
       return deleteObjectsIndividually(this, rule, uniquePaths, ctx);
@@ -530,19 +500,10 @@ export class S3Provider implements RemoteProvider<S3Rule> {
 
     const bucketBase = buildS3BucketBaseUrl(rule);
     if (!bucketBase) {
-      const err = S3_URL_ERROR;
-      return {
-        deleted: [],
-        failed: uniquePaths.map((relativePath) => ({ relativePath, error: err })),
-      };
+      return failAllDeletes(uniquePaths, S3_URL_ERROR);
     }
 
-    const baseForQuery = rule.pathStyle
-      ? bucketBase
-      : bucketBase.endsWith("/")
-        ? bucketBase
-        : `${bucketBase}/`;
-    const deleteUrl = `${baseForQuery}?delete`;
+    const deleteUrl = `${toS3QueryBaseUrl(rule, bucketBase)}?delete`;
 
     const deleted: string[] = [];
     const failed: Array<{ relativePath: string; error: string }> = [];
@@ -564,12 +525,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
       }
       if (keys.length === 0) continue;
 
-      const xml = buildS3DeleteObjectsXml(keys);
-      const bytes = new TextEncoder().encode(xml);
-      const body = bytes.buffer.slice(
-        bytes.byteOffset,
-        bytes.byteOffset + bytes.byteLength,
-      );
+      const bytes = new TextEncoder().encode(buildS3DeleteObjectsXml(keys));
       const contentMd5 = computeMd5Base64(bytes);
 
       try {
@@ -577,7 +533,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
           url: deleteUrl,
           method: "POST",
           headers: { "Content-MD5": contentMd5 },
-          body,
+          body: bytes,
           contentType: "application/xml",
           label: `S3 DeleteObjects (${keys.length} keys)`,
         });

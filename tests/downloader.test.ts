@@ -4,7 +4,7 @@ import { TFile } from "./mocks/obsidian";
 import { cleanupTempDir, downloadAndHydrateFile } from "../src/download";
 import { getTempDirForFile } from "../src/download/downloader";
 import { createMapSecretResolver } from "../src/core/secrets";
-import { DEFAULT_SETTINGS } from "../src/ui/settings";
+import { DEFAULT_SETTINGS } from "../src/core/settings";
 import type { AttachmentsOnDemandSettings, FolderRule } from "../src/core/types";
 
 const testSecrets = createMapSecretResolver({

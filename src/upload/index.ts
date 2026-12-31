@@ -8,7 +8,6 @@ export {
   countReferencingNotes,
   executeDeleteStaleRemoteCopies,
   executeRemoteDelete,
-  findStrictSubfolderRule,
   MAX_REMOTE_DELETE_FILES,
   resolveRemoteDeleteSelection,
   type RemoteDeleteSelection,
@@ -26,4 +25,4 @@ export type {
   UploadStats,
   UploadStatus,
 } from "./types";
-export { AttachmentUploader } from "./uploader";
+export { AttachmentUploader, type ActiveUploadInfo } from "./uploader";

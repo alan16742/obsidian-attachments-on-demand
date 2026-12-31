@@ -7,7 +7,7 @@ import type {
 } from "obsidian";
 import { TFile } from "./mocks/obsidian";
 import {
-  dehydrateRuleFolder,
+  dehydrateFiles,
   enforceLocalCacheLimit,
   PlaceholderHydrator,
 } from "../src/download";
@@ -15,9 +15,9 @@ import {
   computePayloadSha256Hex,
   EMPTY_PAYLOAD_SHA256,
   signS3Request,
-} from "../src/providers/s3";
+} from "../src/providers/s3/signing";
 import { createMapSecretResolver } from "../src/core/secrets";
-import { DEFAULT_SETTINGS } from "../src/ui/settings";
+import { DEFAULT_SETTINGS } from "../src/core/settings";
 import {
   createMemoryTable,
   LruAccessStore,
@@ -929,9 +929,10 @@ describe("Protection & persistent LRU integration", () => {
     const pending = new Set(["_ignore/assets/pending-upload.png"]);
 
     // 1. Dehydrate skips pending upload.
-    const dSummary = await dehydrateRuleFolder(
+    const dSummary = await dehydrateFiles(
       env.vault,
-      webDavRule,
+      env.vault.getFiles(),
+      [webDavRule],
       DEFAULT_SETTINGS.extensions,
       { isProtected: (p) => pending.has(p) },
     );
@@ -1906,9 +1907,10 @@ describe("Protection & persistent LRU integration", () => {
     expect(calls).toHaveLength(0);
 
     // Paused record still protects local file from dehydration.
-    const dehydrateRes = await dehydrateRuleFolder(
+    const dehydrateRes = await dehydrateFiles(
       env.vault,
-      webDavRule,
+      env.vault.getFiles(),
+      [webDavRule],
       DEFAULT_SETTINGS.extensions,
       { isProtected: (p) => uploader.isPathPending(p) },
     );
@@ -2667,6 +2669,135 @@ describe("Stale remote copy tracking on file move", () => {
     expect(renamedPlaceholders).toEqual([
       ["_ignore/a/ph.png", "_ignore/a/sub/ph.png"],
     ]);
+
+    uploader.destroy();
+  });
+
+  it("absorbs delayed watcher echoes via expected stat while letting immediate post-write user edits through", () => {
+    const suppressor = new InternalWriteSuppressor(2500);
+    const now = Date.now();
+    suppressor.expectStat("_ignore/a/doc.pdf", { size: 4096, mtime: 1000 });
+    suppressor.suppress("_ignore/a/doc.pdf", 2500);
+
+    // Delayed watcher echo 8s later (beyond 2.5s cooldown) still matches expected stat -> suppressed
+    expect(
+      suppressor.isSuppressed(
+        "_ignore/a/doc.pdf",
+        { size: 4096, mtime: 1000 },
+        now + 8000,
+      ),
+    ).toBe(true);
+
+    // User annotates file 100ms after hydration (well inside 2.5s cooldown) -> immediately unsuppressed
+    expect(
+      suppressor.isSuppressed(
+        "_ignore/a/doc.pdf",
+        { size: 4200, mtime: 1100 },
+        now + 100,
+      ),
+    ).toBe(false);
+  });
+
+  it("short-circuits vault.getFiles() on single-file uploads and tracks multipart upload progress", async () => {
+    const bigSize = 2 * 1024 * 1024 + 512; // > 1 MiB chunkSizeMB => 3 parts
+    const env = createMockEnv({
+      "_ignore/s3/video.mp4": makeBytes(bigSize, 9),
+    });
+    let getFilesCalls = 0;
+    const origGetFiles = env.vault.getFiles;
+    env.vault.getFiles = () => {
+      getFilesCalls++;
+      return origGetFiles();
+    };
+
+    const s3Rule: S3Rule = {
+      id: "s3-mp",
+      provider: "s3",
+      localFolder: "_ignore/s3",
+      enabled: true,
+      endpoint: "https://s3.us-east-1.amazonaws.com",
+      region: "us-east-1",
+      bucket: "bkt",
+      prefix: "media",
+      accessKeyId: "AKIA_TEST",
+      secretAccessKeySecretId: "s3-sec",
+      pathStyle: true,
+      customHeaders: {},
+    };
+    const secrets = createMapSecretResolver({ "s3-sec": "SECRET_VAL" });
+    const queueStore = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
+    const progressSnapshots: number[] = [];
+
+    const uploader = new AttachmentUploader(
+      env.app,
+      {
+        ...DEFAULT_SETTINGS,
+        allowUpload: true,
+        chunkSizeMB: 1,
+        chunkConcurrency: 2,
+        rules: [s3Rule],
+      },
+      queueStore,
+      {
+        secrets,
+        settleDelayMs: 0,
+        retryDelayBaseMs: 0,
+        onUploadProgress: () => {
+          const active = uploader.getActiveUploads();
+          if (active[0]) progressSnapshots.push(active[0].transferredBytes);
+        },
+        requestFn: async (req): Promise<RequestUrlResponse> => {
+          if (req.method === "GET" && req.url.includes("list-type=2")) {
+            return {
+              status: 200,
+              headers: {},
+              text: `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`,
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          if (req.method === "POST" && req.url.endsWith("?uploads")) {
+            return {
+              status: 200,
+              headers: {},
+              text: `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>`,
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          if (req.method === "PUT" && req.url.includes("partNumber=")) {
+            return {
+              status: 200,
+              headers: { etag: '"part-etag"' },
+              text: "",
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          if (req.method === "POST" && req.url.includes("uploadId=up-1")) {
+            return {
+              status: 200,
+              headers: {},
+              text: `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult><ETag>"final-etag"</ETag></CompleteMultipartUploadResult>`,
+              arrayBuffer: new ArrayBuffer(0),
+              json: null,
+            };
+          }
+          throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+        },
+      },
+    );
+
+    uploader.onFileCreated(env.tfiles.get("_ignore/s3/video.mp4")!);
+    await waitUntil(() => queueStore.size() === 0);
+
+    // Single-file upload (< 3 pending in dir) never scanned vault.getFiles()!
+    expect(getFilesCalls).toBe(0);
+    // Final multipart progress reached full payload size, and active upload tracking cleaned up.
+    expect(progressSnapshots).toContain(bigSize);
+    expect(uploader.getActiveUploads()).toEqual([]);
 
     uploader.destroy();
   });

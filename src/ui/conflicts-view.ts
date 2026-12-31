@@ -1,7 +1,7 @@
 import { ItemView, TFile, type WorkspaceLeaf } from "obsidian";
 import type { PluginActions } from "../commands";
 import { baseName, formatBytes } from "../core/rules";
-import type { ActiveDownloadInfo, PlaceholderHydrator } from "../download";
+import type { PlaceholderHydrator } from "../download";
 import { t, type TranslationKey } from "../i18n";
 import type { AttachmentUploader, ConflictKind } from "../upload";
 
@@ -24,7 +24,10 @@ export interface ConflictsViewDeps {
     | "getStaleRemoteCopies"
     | "getPendingRecords"
     | "getStats"
-    | "getActiveUploadPaths"
+    | "getActiveUploads"
+    | "removePendingUpload"
+    | "dismissLocalOnlyFiles"
+    | "dismissStaleRemoteCopies"
   >;
   actions: PluginActions;
   getAllowUpload: () => boolean;
@@ -67,18 +70,19 @@ const CONFLICT_LABEL_KEYS = {
   weak_remote_version: "panel.conflict.weakRemoteVersion",
 } as const satisfies Record<ConflictKind, TranslationKey>;
 
-function formatDownloadProgress(info: ActiveDownloadInfo): {
-  label: string;
-  pct: number;
-} {
-  if (info.totalBytes <= 0) return { label: t("panel.downloading"), pct: 0 };
-  const pct = Math.min(
-    100,
-    Math.round((info.downloadedBytes / info.totalBytes) * 100),
-  );
+function formatTransferProgress(
+  doneBytes: number,
+  totalBytes: number,
+  idleLabel: string,
+): { label: string; pct: number; showBar: boolean } {
+  if (totalBytes <= 0 || doneBytes <= 0) {
+    return { label: idleLabel, pct: 0, showBar: doneBytes > 0 };
+  }
+  const pct = Math.min(100, Math.round((doneBytes / totalBytes) * 100));
   return {
-    label: `${pct}% (${formatBytes(info.downloadedBytes)} / ${formatBytes(info.totalBytes)})`,
+    label: `${pct}% (${formatBytes(doneBytes)} / ${formatBytes(totalBytes)})`,
     pct,
+    showBar: true,
   };
 }
 
@@ -86,9 +90,9 @@ export class ConflictsView extends ItemView {
   private readonly deps: ConflictsViewDeps;
   private readonly busyPaths = new Set<string>();
   private batchBusy = false;
-  private readonly downloadRows = new Map<
+  private readonly transferRows = new Map<
     string,
-    { fillEl: HTMLElement; textEl: HTMLElement }
+    { barEl: HTMLElement; fillEl: HTMLElement; textEl: HTMLElement }
   >();
   private readonly collapsedSections = new Set<PanelFocusSection>();
   private readonly expandedLimits = new Set<PanelFocusSection>();
@@ -116,7 +120,7 @@ export class ConflictsView extends ItemView {
   }
 
   async onClose(): Promise<void> {
-    this.downloadRows.clear();
+    this.transferRows.clear();
     this.sectionEls.clear();
     this.contentEl.empty();
   }
@@ -130,28 +134,54 @@ export class ConflictsView extends ItemView {
     }
   }
 
-  updateDownloadProgress(): void {
+  updateTransferProgress(): void {
     const downloads = this.deps.hydrator.getActiveDownloads();
-    if (downloads.length !== this.downloadRows.size) {
+    const uploads = this.deps.uploader.getActiveUploads();
+    if (downloads.length + uploads.length !== this.transferRows.size) {
       this.render();
       return;
     }
-    for (const info of downloads) {
-      const refs = this.downloadRows.get(info.path);
-      if (!refs) {
-        this.render();
-        return;
-      }
-      const { label, pct } = formatDownloadProgress(info);
+    const syncRow = (
+      key: string,
+      done: number,
+      total: number,
+      idle: string,
+      alwaysShowBar: boolean,
+    ): boolean => {
+      const refs = this.transferRows.get(key);
+      if (!refs) return false;
+      const { label, pct, showBar } = formatTransferProgress(done, total, idle);
+      refs.barEl.toggleClass("aod-hidden", !(alwaysShowBar || showBar));
       refs.fillEl.style.width = `${pct}%`;
       refs.textEl.setText(label);
+      return true;
+    };
+    const groups = [
+      ["dl", t("panel.downloading"), true, downloads],
+      ["ul", t("panel.uploading"), false, uploads],
+    ] as const;
+    for (const [prefix, idle, alwaysBar, items] of groups) {
+      for (const item of items) {
+        if (
+          !syncRow(
+            `${prefix}:${item.path}`,
+            item.transferredBytes,
+            item.totalBytes,
+            idle,
+            alwaysBar,
+          )
+        ) {
+          this.render();
+          return;
+        }
+      }
     }
   }
 
   render(): void {
     const { contentEl } = this;
     contentEl.empty();
-    this.downloadRows.clear();
+    this.transferRows.clear();
     this.sectionEls.clear();
     contentEl.addClass("aod-panel");
 
@@ -189,13 +219,16 @@ export class ConflictsView extends ItemView {
         .setText(t("panel.persistError", { error: stats.persistError }));
     }
 
-    const transfersSection = contentEl.createDiv({ cls: "aod-panel-section" });
-    this.sectionEls.set("transfers", transfersSection);
-    transfersSection.createEl("h4", { text: t("panel.transfers") });
+    const transfersSection = this.createSection(
+      contentEl,
+      t("panel.transfers"),
+      [],
+      { sectionKey: "transfers" },
+    );
 
     const downloads = hydrator.getActiveDownloads();
-    const activeUploads = uploader.getActiveUploadPaths();
-    const activeUploadSet = new Set(activeUploads);
+    const activeUploads = uploader.getActiveUploads();
+    const activeUploadSet = new Set(activeUploads.map((u) => u.path));
     const queuedRecords = uploader
       .getPendingRecords()
       .filter((r) => !activeUploadSet.has(r.path));
@@ -206,18 +239,21 @@ export class ConflictsView extends ItemView {
       queuedRecords.length > 0
     ) {
       const list = transfersSection.createDiv({ cls: "aod-panel-list" });
-      for (const info of downloads) this.renderDownloadRow(list, info);
-      for (const path of activeUploads) {
-        const row = list.createDiv({ cls: "aod-transfer-item" });
-        const header = row.createDiv({ cls: "aod-transfer-header" });
-        header.createSpan({
-          cls: "aod-transfer-name",
-          text: `↑ ${baseName(path)}`,
-        });
-        header.createSpan({
-          cls: "aod-transfer-meta",
-          text: t("panel.uploading"),
-        });
+      for (const [prefix, arrow, idle, alwaysBar, items] of [
+        ["dl", "↓", t("panel.downloading"), true, downloads],
+        ["ul", "↑", t("panel.uploading"), false, activeUploads],
+      ] as const) {
+        for (const item of items) {
+          this.renderTransferRow(
+            list,
+            `${prefix}:${item.path}`,
+            `${arrow} ${item.name}`,
+            item.transferredBytes,
+            item.totalBytes,
+            idle,
+            alwaysBar,
+          );
+        }
       }
       for (const rec of queuedRecords) {
         const isBusy = this.batchBusy || this.busyPaths.has(rec.path);
@@ -246,7 +282,9 @@ export class ConflictsView extends ItemView {
             {
               text: t("common.remove"),
               disabled: isBusy,
-              onClick: () => actions.removePendingUpload(rec.path),
+              onClick: () => {
+                uploader.removePendingUpload(rec.path);
+              },
             },
           ],
         });
@@ -353,7 +391,9 @@ export class ConflictsView extends ItemView {
         {
           text: t("common.dismissAll"),
           disabled: this.batchBusy,
-          onClick: () => actions.dismissLocalOnlyFiles(allLocalOnlyPaths),
+          onClick: () => {
+            uploader.dismissLocalOnlyFiles(allLocalOnlyPaths);
+          },
         },
       ],
       getPath: (entry) => entry.path,
@@ -375,7 +415,9 @@ export class ConflictsView extends ItemView {
           {
             text: t("common.dismiss"),
             disabled: isBusy,
-            onClick: () => actions.dismissLocalOnlyFiles([entry.path]),
+            onClick: () => {
+              uploader.dismissLocalOnlyFiles([entry.path]);
+            },
           },
         ],
       }),
@@ -400,7 +442,9 @@ export class ConflictsView extends ItemView {
         {
           text: t("common.keepAll"),
           disabled: this.batchBusy,
-          onClick: () => actions.dismissStaleRemoteCopies(allOldPaths),
+          onClick: () => {
+            uploader.dismissStaleRemoteCopies(allOldPaths);
+          },
         },
       ],
       getPath: (entry) => entry.oldPath,
@@ -421,7 +465,9 @@ export class ConflictsView extends ItemView {
           {
             text: t("common.keep"),
             disabled: isBusy,
-            onClick: () => actions.dismissStaleRemoteCopies([entry.oldPath]),
+            onClick: () => {
+              uploader.dismissStaleRemoteCopies([entry.oldPath]);
+            },
           },
         ],
       }),
@@ -538,22 +584,31 @@ export class ConflictsView extends ItemView {
     }
   }
 
-  private renderDownloadRow(
+  private renderTransferRow(
     parent: HTMLElement,
-    info: ActiveDownloadInfo,
+    key: string,
+    title: string,
+    doneBytes: number,
+    totalBytes: number,
+    idleLabel: string,
+    alwaysShowBar: boolean,
   ): void {
     const row = parent.createDiv({ cls: "aod-transfer-item" });
     const header = row.createDiv({ cls: "aod-transfer-header" });
-    header.createSpan({ cls: "aod-transfer-name", text: `↓ ${info.name}` });
-    const { label, pct } = formatDownloadProgress(info);
+    header.createSpan({ cls: "aod-transfer-name", text: title });
+    const { label, pct, showBar } = formatTransferProgress(
+      doneBytes,
+      totalBytes,
+      idleLabel,
+    );
     const textEl = header.createSpan({ cls: "aod-transfer-meta", text: label });
 
-    const fillEl = row
-      .createDiv({ cls: "aod-progress-bar" })
-      .createDiv({ cls: "aod-progress-fill" });
+    const barEl = row.createDiv({ cls: "aod-progress-bar" });
+    barEl.toggleClass("aod-hidden", !(alwaysShowBar || showBar));
+    const fillEl = barEl.createDiv({ cls: "aod-progress-fill" });
     fillEl.style.width = `${pct}%`;
 
-    this.downloadRows.set(info.path, { fillEl, textEl });
+    this.transferRows.set(key, { barEl, fillEl, textEl });
   }
 
   private renderItemCard(parent: HTMLElement, spec: CardSpec): void {

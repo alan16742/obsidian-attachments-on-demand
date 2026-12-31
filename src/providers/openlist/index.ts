@@ -23,18 +23,15 @@ import {
   tryOpenListMultipartUpload,
   type OpenListEnvelope,
 } from "./multipart";
-
-export {
-  buildOpenListFullPath,
-  buildOpenListObjectUrl,
-  normalizeOpenListPath,
-};
 import {
+  applyHeaders,
+  dedupeRelativePaths,
+  failAllDeletes,
   formatProviderError,
   isOkStatus,
   providerRequest,
-  setHeaderIgnoreCase,
   TransferCancelledError,
+  type ProviderRequestOptions,
 } from "../shared/http";
 import { crawlDirectoryTree } from "../shared/operations";
 import type {
@@ -149,10 +146,6 @@ function buildApiUrl(rule: OpenListRule, apiPath: string): string {
   return baseUrl ? `${baseUrl}${apiPath}` : "";
 }
 
-function encodeFilePathHeader(fullPath: string): string {
-  return encodeURIComponent(fullPath);
-}
-
 function resolveFolderPassword(
   rule: OpenListRule,
   secrets: SecretResolver | undefined,
@@ -187,12 +180,9 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
     request: PrepareRequestInput,
     secrets: SecretResolver,
   ): Promise<PreparedRequest> {
-    const headers: Record<string, string> = {};
-    for (const [rawName, rawValue] of Object.entries(rule.customHeaders)) {
-      const name = rawName.trim();
-      if (!name || !rawValue) continue;
-      setHeaderIgnoreCase(headers, name, rawValue);
-    }
+    const headers = applyHeaders({}, rule.customHeaders, {
+      skipEmptyValue: true,
+    });
 
     const baseUrl = normalizeBaseUrl(rule.baseUrl);
     if (baseUrl && isOpenListApiUrl(request.url, baseUrl)) {
@@ -203,11 +193,41 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
       );
     }
 
-    for (const [k, v] of Object.entries(request.headers)) {
-      setHeaderIgnoreCase(headers, k, v);
-    }
-
+    applyHeaders(headers, request.headers);
     return { url: request.url, headers };
+  }
+
+  async requestApi<T = unknown>(
+    rule: OpenListRule,
+    apiPath: string,
+    ctx: ObjectTransferContext,
+    req: Omit<ProviderRequestOptions, "url"> & {
+      requireOk?: boolean;
+      rawOnStatuses?: ReadonlySet<number>;
+    },
+  ): Promise<{ status: number; env: OpenListEnvelope<T> | null }> {
+    const url = buildApiUrl(rule, apiPath);
+    if (!url) throw new Error(OPENLIST_URL_ERROR);
+
+    const res = await providerRequest(this, rule, ctx, { ...req, url });
+    if (req.rawOnStatuses?.has(res.status)) {
+      return { status: res.status, env: null };
+    }
+    const env = parseOpenListEnvelope<T>(
+      res.status,
+      res.text,
+      rule,
+      ctx.secrets,
+      req.label,
+    );
+    if (req.requireOk && env.code !== 200) {
+      throw formatProviderError(
+        `${req.label} failed (${env.code}): ${env.message || "unknown error"}`,
+        rule,
+        ctx.secrets,
+      );
+    }
+    return { status: res.status, env };
   }
 
   private async postJson<T>(
@@ -217,22 +237,13 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
     ctx: ObjectTransferContext,
     label: string,
   ): Promise<OpenListEnvelope<T>> {
-    const url = buildApiUrl(rule, apiPath);
-    if (!url) throw new Error(OPENLIST_URL_ERROR);
-
-    const bytes = new TextEncoder().encode(JSON.stringify(payload));
-    const body = bytes.buffer.slice(
-      bytes.byteOffset,
-      bytes.byteOffset + bytes.byteLength,
-    );
-    const res = await providerRequest(this, rule, ctx, {
-      url,
+    const { env } = await this.requestApi<T>(rule, apiPath, ctx, {
       method: "POST",
-      body,
+      body: JSON.stringify(payload),
       contentType: "application/json",
       label,
     });
-    return parseOpenListEnvelope<T>(res.status, res.text, rule, ctx.secrets, label);
+    return env!;
   }
 
   async statObject(
@@ -297,16 +308,22 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
 
     const entries: OpenListFsEntry[] = [];
     let scannedPages = 0;
+    const done = (
+      overrides: Partial<{
+        entries: OpenListFsEntry[];
+        notFound: boolean;
+        exceededMaxPages: boolean;
+      }> = {},
+    ) => ({
+      entries,
+      notFound: false,
+      exceededMaxPages: false,
+      scannedPages,
+      ...overrides,
+    });
 
     while (!ctx.isCancelled?.()) {
-      if (scannedPages >= maxPages) {
-        return {
-          entries,
-          notFound: false,
-          exceededMaxPages: true,
-          scannedPages,
-        };
-      }
+      if (scannedPages >= maxPages) return done({ exceededMaxPages: true });
 
       const page = scannedPages + 1;
       const label = `${labelPrefix} ${fullDir} p${page}`;
@@ -315,25 +332,14 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
       const env = await this.postJson<OpenListListData | null>(
         rule,
         "/api/fs/list",
-        {
-          path: fullDir,
-          password,
-          page,
-          per_page: perPage,
-          refresh: false,
-        },
+        { path: fullDir, password, page, per_page: perPage, refresh: false },
         ctx,
         label,
       );
 
       if (env.code !== 200) {
         if (isOpenListObjectNotFound(env.code, env.message)) {
-          return {
-            entries: [],
-            notFound: true,
-            exceededMaxPages: false,
-            scannedPages,
-          };
+          return done({ entries: [], notFound: true });
         }
         throw formatProviderError(
           `OpenList /api/fs/list ${fullDir} failed (${env.code}): ${env.message || "unknown error"}`,
@@ -343,8 +349,7 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
       }
 
       scannedPages++;
-      const rawContent = env.data?.content;
-      const pageItems = Array.isArray(rawContent) ? rawContent : [];
+      const pageItems = Array.isArray(env.data?.content) ? env.data.content : [];
       entries.push(...pageItems);
 
       const total =
@@ -356,21 +361,11 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
         (total !== undefined && entries.length >= total) ||
         (total === undefined && pageItems.length < perPage)
       ) {
-        return {
-          entries,
-          notFound: false,
-          exceededMaxPages: false,
-          scannedPages,
-        };
+        return done();
       }
     }
 
-    return {
-      entries,
-      notFound: false,
-      exceededMaxPages: false,
-      scannedPages,
-    };
+    return done();
   }
 
   async listDirectory(
@@ -492,12 +487,7 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
     const fullPath = buildOpenListFullPath(rule, relativePath);
     if (ctx.multipart && body.byteLength > 0) {
       const mpResult = await tryOpenListMultipartUpload(
-        {
-          provider: this,
-          buildApiUrl,
-          encodeFilePathHeader,
-          parseEnvelope: parseOpenListEnvelope,
-        },
+        (apiPath, reqCtx, req) => this.requestApi(rule, apiPath, reqCtx, req),
         rule,
         fullPath,
         relativePath,
@@ -508,44 +498,17 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
       if (mpResult !== null) return mpResult;
     }
 
-    return this.putObjectSingle(rule, fullPath, relativePath, body, ctx);
-  }
-
-  private async putObjectSingle(
-    rule: OpenListRule,
-    fullPath: string,
-    relativePath: string,
-    body: ArrayBuffer,
-    ctx: ObjectTransferContext,
-  ): Promise<PutObjectResult> {
-    const url = buildApiUrl(rule, "/api/fs/put");
-    const res = await providerRequest(this, rule, ctx, {
-      url,
+    await this.requestApi(rule, "/api/fs/put", ctx, {
       method: "PUT",
       headers: {
-        "File-Path": encodeFilePathHeader(fullPath),
+        "File-Path": encodeURIComponent(fullPath),
         "As-Task": "false",
       },
       body,
       contentType: "application/octet-stream",
       label: `OpenList PUT ${relativePath}`,
+      requireOk: true,
     });
-
-    const env = parseOpenListEnvelope(
-      res.status,
-      res.text,
-      rule,
-      ctx.secrets,
-      `OpenList PUT ${relativePath}`,
-    );
-    if (env.code !== 200) {
-      throw formatProviderError(
-        `OpenList PUT ${relativePath} failed (${env.code}): ${env.message || "unknown error"}`,
-        rule,
-        ctx.secrets,
-      );
-    }
-
     return {
       remoteVersion: buildRemoteVersion({ size: body.byteLength }),
     };
@@ -571,17 +534,11 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
     relativePaths: string[],
     ctx: DeleteObjectsOptions = {},
   ): Promise<RemoteDeleteBatchResult> {
-    const uniquePaths = Array.from(new Set(relativePaths.filter(Boolean)));
+    const uniquePaths = dedupeRelativePaths(relativePaths);
     if (uniquePaths.length === 0) return { deleted: [], failed: [] };
 
     if (!normalizeBaseUrl(rule.baseUrl)) {
-      return {
-        deleted: [],
-        failed: uniquePaths.map((relativePath) => ({
-          relativePath,
-          error: OPENLIST_URL_ERROR,
-        })),
-      };
+      return failAllDeletes(uniquePaths, OPENLIST_URL_ERROR);
     }
 
     const byDir = new Map<string, Array<{ rel: string; name: string }>>();

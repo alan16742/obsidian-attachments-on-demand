@@ -95,7 +95,7 @@ export const zhCN: Record<TranslationKey, string> = {
   // Settings tab
   "settings.syncWarning":
     "重要提示：请将所有已配置的规则文件夹从你的同步工具中排除，以免已下载或新建的附件被重复同步。",
-  "settings.section.rules": "文件夹映射规则",
+  "settings.section.rules": "文件夹映射规则（从上至下）",
   "settings.addRule": "添加规则",
   "settings.refreshAllPlaceholders": "刷新所有占位符",
   "settings.section.storage": "存储与传输",
@@ -150,6 +150,11 @@ export const zhCN: Record<TranslationKey, string> = {
 
   // Rule card
   "settings.rule.defaultTitle": "规则 #{index}",
+  "settings.rule.expand": "展开规则",
+  "settings.rule.collapse": "收起规则",
+  "settings.rule.moveUp": "上移规则",
+  "settings.rule.moveDown": "下移规则",
+  "settings.rule.disabledTag": "已禁用",
   "settings.rule.remove": "删除规则",
   "settings.rule.removeConfirm": "确定删除规则「{name}」吗？",
   "settings.rule.removePendingNotice.one":
@@ -161,9 +166,12 @@ export const zhCN: Record<TranslationKey, string> = {
   "settings.rule.editPendingWarning.other":
     "此规则下有 {count} 个待上传任务。修改文件夹或远程目标可能导致排队任务被阻塞或路由错误。",
   "settings.rule.incomplete": "规则配置不完整：请填写带 * 号的必填项。",
+  "settings.rule.shadowed":
+    "已被上方规则「{other}」完全覆盖：请将此规则上移以生效。",
   "settings.rule.enabled": "启用",
   "settings.rule.localFolder.name": "本地文件夹",
-  "settings.rule.localFolder.desc": "存放 0 字节占位符的库内相对文件夹路径。",
+  "settings.rule.localFolder.desc":
+    "固定目录或 ./ 子目录模式（* 仅匹配目录名）：\n_ignore/assets <-> https://example.com/assets\n./assets/media <-> https://example.com/vault\n./assets/*.folder <-> https://example.com/vault",
   "settings.rule.provider.name": "存储提供商",
   "settings.rule.customHeaders.name": "自定义请求头",
   "settings.rule.customHeaders.desc":

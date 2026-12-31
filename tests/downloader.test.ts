@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile } from "./mocks/obsidian";
 import { cleanupTempDir, downloadAndHydrateFile } from "../src/download";
+import { getTempDirForFile } from "../src/download/downloader";
 import { createMapSecretResolver } from "../src/core/secrets";
 import { DEFAULT_SETTINGS } from "../src/ui/settings";
 import type { AttachmentsOnDemandSettings, FolderRule } from "../src/core/types";
@@ -521,5 +522,26 @@ describe("downloadAndHydrateFile", () => {
     expect(Array.from(files.keys()).filter((k) => k.endsWith(".part"))).toEqual(
       [],
     );
+  });
+
+  it("places .aod-tmp inside the matched subfolder root for ./ rules", () => {
+    expect(
+      getTempDirForFile("_ignore/assets/a/b.mp4", {
+        localFolder: "_ignore/assets",
+      }),
+    ).toBe("_ignore/assets/.aod-tmp");
+    expect(
+      getTempDirForFile("projects/alpha/assets/sub-gallery/photo.gif", {
+        localFolder: "./assets",
+      }),
+    ).toBe("projects/alpha/assets/.aod-tmp");
+    expect(
+      getTempDirForFile("assets/root.jpg", { localFolder: "./assets" }),
+    ).toBe("assets/.aod-tmp");
+    expect(
+      getTempDirForFile("projects/Note.assets/clip.mp4", {
+        localFolder: "./*.assets",
+      }),
+    ).toBe("projects/Note.assets/.aod-tmp");
   });
 });

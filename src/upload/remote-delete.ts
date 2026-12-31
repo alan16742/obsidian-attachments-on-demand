@@ -1,7 +1,7 @@
 import { TFile, TFolder, type App, type TAbstractFile, type Vault } from "obsidian";
 import {
   errorMessage,
-  findMatchingRuleForFolder,
+  findStrictSubfolderRule,
   isExtensionAllowed,
   isInsideTempDir,
   iterRuleFiles,
@@ -58,35 +58,7 @@ export interface RemoteDeleteExecutionSummary {
   localFailed: Array<{ path: string; error: string }>;
 }
 
-/**
- * Matches a TFolder only if it is a strict subfolder inside an enabled FolderRule
- * (never a rule root itself) and does not contain any nested rule (enabled or disabled).
- */
-export function findStrictSubfolderRule(
-  folderPath: string,
-  rules: FolderRule[],
-): { rule: FolderRule; relativePath: string } | null {
-  const normalized = normalizeFolder(folderPath);
-  const bestRule = findMatchingRuleForFolder(normalized, rules);
-  if (!bestRule) return null;
-
-  const ruleFolder = normalizeFolder(bestRule.localFolder);
-  if (normalized === ruleFolder) return null;
-
-  const folderPrefix = `${normalized}/`;
-  for (const other of rules) {
-    const otherFolder = normalizeFolder(other.localFolder);
-    if (
-      otherFolder &&
-      (otherFolder === normalized || otherFolder.startsWith(folderPrefix))
-    ) {
-      return null;
-    }
-  }
-
-  const relativePath = normalized.slice(ruleFolder.length + 1);
-  return relativePath ? { rule: bestRule, relativePath } : null;
-}
+export { findStrictSubfolderRule };
 
 /**
  * Resolves right-clicked file(s) and/or strict rule subfolder(s) into a deduplicated
@@ -124,11 +96,10 @@ export function resolveRemoteDeleteSelection(
       const match = findStrictSubfolderRule(item.path, settings.rules);
       if (!match) continue;
       const folderPrefix = `${normalizeFolder(item.path)}/`;
-      const rulePrefix = `${normalizeFolder(match.rule.localFolder)}/`;
       allVaultFiles ??= vault.getFiles();
 
       let addedFromFolder = 0;
-      for (const { file } of iterRuleFiles(
+      for (const { file, relativePath } of iterRuleFiles(
         allVaultFiles,
         match.rule,
         settings.extensions,
@@ -142,7 +113,7 @@ export function resolveRemoteDeleteSelection(
           byPath.set(file.path, {
             file,
             rule: match.rule,
-            relativePath: file.path.slice(rulePrefix.length),
+            relativePath,
           });
         }
       }

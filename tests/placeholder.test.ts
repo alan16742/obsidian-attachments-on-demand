@@ -8,8 +8,16 @@ import {
 } from "../src/providers";
 import { resolveS3Credentials } from "../src/providers/s3";
 import {
+  doesRuleShadow,
   encodePathSegments,
+  findShadowingRule,
   isExtensionAllowed,
+  isMatchedSubfolderRoot,
+  iterRuleFiles,
+  normalizeFolder,
+  parseRuleFolder,
+  remotePathToLocalPath,
+  resolveRuleFile,
 } from "../src/core/rules";
 import { createMapSecretResolver } from "../src/core/secrets";
 import type { S3Rule, WebDavRule } from "../src/core/types";
@@ -23,17 +31,6 @@ const sampleSecrets = createMapSecretResolver({
 
 const sampleRules: WebDavRule[] = [
   {
-    id: "r1",
-    provider: "webdav",
-    localFolder: "_ignore/assets",
-    remoteBaseUrl: "https://example.com/dav/assets/",
-    enabled: true,
-    useBasicAuth: true,
-    username: "test",
-    passwordSecretId: "webdav-pass",
-    customHeaders: {},
-  },
-  {
     id: "r2",
     provider: "webdav",
     localFolder: "_ignore/assets/special",
@@ -43,6 +40,17 @@ const sampleRules: WebDavRule[] = [
     customHeaders: {
       "X-Token": "tok123",
     },
+  },
+  {
+    id: "r1",
+    provider: "webdav",
+    localFolder: "_ignore/assets",
+    remoteBaseUrl: "https://example.com/dav/assets/",
+    enabled: true,
+    useBasicAuth: true,
+    username: "test",
+    passwordSecretId: "webdav-pass",
+    customHeaders: {},
   },
   {
     id: "r3",
@@ -56,7 +64,7 @@ const sampleRules: WebDavRule[] = [
 ];
 
 describe("folder rule mapping & validation", () => {
-  it("resolves longest-prefix folder rule and encodes Unicode/space path segments", () => {
+  it("resolves top-to-bottom folder rules and encodes Unicode/space path segments", () => {
     const t1 = resolveRemoteTarget(
       "_ignore/assets/recordings/12月15日 14点17分.m4a",
       sampleRules,
@@ -68,13 +76,21 @@ describe("folder rule mapping & validation", () => {
       "https://example.com/dav/assets/recordings/12%E6%9C%8815%E6%97%A5%2014%E7%82%B917%E5%88%86.m4a",
     );
 
-    // Nested longer prefix wins over parent folder
+    // Earlier rule in top-to-bottom order wins over later broader folder
     const t2 = resolveRemoteTarget(
       "_ignore/assets/special/demo.jpg",
       sampleRules,
     );
     expect(t2?.rule.id).toBe("r2");
     expect(t2?.remoteUrl).toBe("https://cdn.example.com/special/demo.jpg");
+
+    // Reversing order lets the top rule match first
+    const t2Reversed = resolveRemoteTarget("_ignore/assets/special/demo.jpg", [
+      sampleRules[1],
+      sampleRules[0],
+    ]);
+    expect(t2Reversed?.rule.id).toBe("r1");
+    expect(t2Reversed?.relativePath).toBe("special/demo.jpg");
 
     // Prefix boundary protection: _ignore/assets_other must NOT match _ignore/assets
     expect(
@@ -85,6 +101,180 @@ describe("folder rule mapping & validation", () => {
     expect(
       resolveRemoteTarget("_ignore/disabled/a.jpg", sampleRules),
     ).toBeNull();
+  });
+
+  it("supports ./ subfolder rules (single, multi-segment, wildcard) with top-to-bottom priority and shadowing checks", () => {
+    expect(normalizeFolder("./assets/")).toBe("./assets");
+    expect(normalizeFolder(".\\media\\assets\\")).toBe("./media/assets");
+    expect(normalizeFolder("././*.assets/")).toBe("./*.assets");
+    expect(normalizeFolder("./")).toBe("");
+    expect(parseRuleFolder("./assets")).not.toBeNull();
+    expect(parseRuleFolder("./media/assets")).not.toBeNull();
+    expect(parseRuleFolder("./*.assets")).not.toBeNull();
+    expect(parseRuleFolder("./media/*.assets")).not.toBeNull();
+    expect(parseRuleFolder("./")).toBeNull();
+    expect(parseRuleFolder("./*")).toBeNull();
+    expect(parseRuleFolder("./**")).toBeNull();
+    expect(parseRuleFolder("./../assets")).toBeNull();
+    expect(parseRuleFolder("./.aod-tmp")).toBeNull();
+
+    const fixedRule: WebDavRule = {
+      id: "fixed",
+      provider: "webdav",
+      localFolder: "_ignore/assets",
+      remoteBaseUrl: "https://folder.example.com/assets",
+      enabled: true,
+      useBasicAuth: false,
+      customHeaders: {},
+    };
+    const subfolderRule: WebDavRule = {
+      id: "sub-assets",
+      provider: "webdav",
+      localFolder: "./assets",
+      remoteBaseUrl: "https://subfolder.example.com/vault",
+      enabled: true,
+      useBasicAuth: false,
+      customHeaders: {},
+    };
+    const multiSegRule: WebDavRule = {
+      id: "sub-multi",
+      provider: "webdav",
+      localFolder: "./media/files",
+      remoteBaseUrl: "https://multi.example.com/vault",
+      enabled: true,
+      useBasicAuth: false,
+      customHeaders: {},
+    };
+    const wildcardRule: WebDavRule = {
+      id: "sub-typora",
+      provider: "webdav",
+      localFolder: "./*.assets",
+      remoteBaseUrl: "https://typora.example.com/vault",
+      enabled: true,
+      useBasicAuth: false,
+      customHeaders: {},
+    };
+
+    const ordered = [fixedRule, subfolderRule, multiSegRule, wildcardRule];
+
+    // Fixed rule placed above ./assets owns _ignore/assets/*
+    const mFixed = resolveRemoteTarget("_ignore/assets/pic.png", ordered);
+    expect(mFixed?.rule.id).toBe("fixed");
+    expect(mFixed?.relativePath).toBe("pic.png");
+    expect(mFixed?.remoteUrl).toBe("https://folder.example.com/assets/pic.png");
+
+    // Vault-root assets/ and nested subfolder assets/ both match ./assets with 1:1 vault mirror path
+    const mRootAssets = resolveRemoteTarget(
+      "assets/root-subfolder-photo.jpg",
+      ordered,
+    );
+    expect(mRootAssets?.rule.id).toBe("sub-assets");
+    expect(mRootAssets?.relativePath).toBe("assets/root-subfolder-photo.jpg");
+    expect(mRootAssets?.remoteUrl).toBe(
+      "https://subfolder.example.com/vault/assets/root-subfolder-photo.jpg",
+    );
+
+    const mNested = resolveRemoteTarget(
+      "projects/alpha/assets/sub-gallery/photo.gif",
+      ordered,
+    );
+    expect(mNested?.rule.id).toBe("sub-assets");
+    expect(mNested?.relativePath).toBe(
+      "projects/alpha/assets/sub-gallery/photo.gif",
+    );
+    expect(
+      resolveRuleFile(
+        "projects/alpha/assets/sub-gallery/photo.gif",
+        subfolderRule,
+      )?.folderRoot,
+    ).toBe("projects/alpha/assets");
+
+    // Multi-segment ./media/files and wildcard ./*.assets
+    const mMulti = resolveRemoteTarget(
+      "docs/media/files/spec.pdf",
+      ordered,
+    );
+    expect(mMulti?.rule.id).toBe("sub-multi");
+    expect(mMulti?.remoteUrl).toBe(
+      "https://multi.example.com/vault/docs/media/files/spec.pdf",
+    );
+    expect(
+      resolveRuleFile("docs/media/files/spec.pdf", multiSegRule)?.folderRoot,
+    ).toBe("docs/media/files");
+
+    const mWildcard = resolveRemoteTarget(
+      "projects/Project-A.assets/banner.png",
+      ordered,
+    );
+    expect(mWildcard?.rule.id).toBe("sub-typora");
+    expect(mWildcard?.remoteUrl).toBe(
+      "https://typora.example.com/vault/projects/Project-A.assets/banner.png",
+    );
+    expect(
+      resolveRuleFile(
+        "projects/Project-A.assets/banner.png",
+        wildcardRule,
+      )?.folderRoot,
+    ).toBe("projects/Project-A.assets");
+
+    // Non-matching paths (filename named assets.png, sibling folder fixed-assets, root file, attachments)
+    expect(resolveRemoteTarget("projects/alpha/assets.png", ordered)).toBeNull();
+    expect(resolveRemoteTarget("_ignore/fixed-assets/pic.png", ordered)).toBeNull();
+    expect(resolveRemoteTarget("root-inline-image.png", ordered)).toBeNull();
+    expect(
+      resolveRemoteTarget("projects/beta/attachments/pic.png", ordered),
+    ).toBeNull();
+
+    // Remote-to-local filtering rejects paths outside ./assets
+    expect(
+      remotePathToLocalPath("projects/alpha/assets/a.png", subfolderRule),
+    ).toBe("projects/alpha/assets/a.png");
+    expect(
+      remotePathToLocalPath("same-folder/a.png", subfolderRule),
+    ).toBeNull();
+
+    // isMatchedSubfolderRoot aligns with resolveRuleFile(...).folderRoot (only root, not nested or same-name descendants)
+    expect(
+      isMatchedSubfolderRoot("projects/alpha/assets", subfolderRule),
+    ).toBe(true);
+    expect(
+      isMatchedSubfolderRoot("projects/alpha/assets/sub", subfolderRule),
+    ).toBe(false);
+    expect(
+      isMatchedSubfolderRoot("projects/alpha/assets/assets", subfolderRule),
+    ).toBe(false);
+    expect(isMatchedSubfolderRoot("_ignore/assets", fixedRule)).toBe(false);
+
+    // iterRuleFiles respects earlier enabled rules while ignoring earlier disabled rules
+    const files = [
+      { path: "_ignore/assets/fixed.png" },
+      { path: "projects/alpha/assets/sub.png" },
+    ];
+    expect(
+      Array.from(iterRuleFiles(files, subfolderRule, ["png"], ordered)).map(
+        (x) => x.file.path,
+      ),
+    ).toEqual(["projects/alpha/assets/sub.png"]);
+    expect(
+      Array.from(
+        iterRuleFiles(files, subfolderRule, ["png"], [
+          { ...fixedRule, enabled: false },
+          subfolderRule,
+        ]),
+      ).map((x) => x.file.path),
+    ).toEqual(["_ignore/assets/fixed.png", "projects/alpha/assets/sub.png"]);
+
+    // Shadowing detection
+    expect(doesRuleShadow(fixedRule, subfolderRule)).toBe(false);
+    expect(doesRuleShadow(subfolderRule, fixedRule)).toBe(true);
+    expect(doesRuleShadow(wildcardRule, { localFolder: "Projects/Note.assets" })).toBe(true);
+    expect(doesRuleShadow(subfolderRule, { localFolder: "./media/assets" })).toBe(true);
+    expect(doesRuleShadow({ localFolder: "./media/assets" }, subfolderRule)).toBe(false);
+
+    expect(findShadowingRule(fixedRule, [fixedRule, subfolderRule])).toBeNull();
+    expect(findShadowingRule(fixedRule, [subfolderRule, fixedRule])?.id).toBe(
+      "sub-assets",
+    );
   });
 
   it("encodes special path characters segment by segment", () => {
@@ -104,10 +294,10 @@ describe("folder rule mapping & validation", () => {
   });
 
   it("builds auth headers from SecretStorage password, customHeaders, and case-insensitive override", () => {
-    expect(buildRuleAuthHeaders(sampleRules[0], sampleSecrets)).toEqual({
+    expect(buildRuleAuthHeaders(sampleRules[1], sampleSecrets)).toEqual({
       Authorization: `Basic ${Buffer.from("test:secret").toString("base64")}`,
     });
-    expect(buildRuleAuthHeaders(sampleRules[1], sampleSecrets)).toEqual({
+    expect(buildRuleAuthHeaders(sampleRules[0], sampleSecrets)).toEqual({
       "X-Token": "tok123",
     });
     expect(buildRuleAuthHeaders(sampleRules[2], sampleSecrets)).toEqual({});
@@ -219,7 +409,7 @@ describe("folder rule mapping & validation", () => {
 
     const t1 = resolveRemoteTarget(
       "_ignore/s3/pics/photo (1) + 12月.jpg",
-      [s3PathRule, s3VhostRule],
+      [s3VhostRule, s3PathRule],
     );
     expect(t1?.rule.id).toBe("s3-path");
     expect(t1?.remoteUrl).toBe(
@@ -228,7 +418,7 @@ describe("folder rule mapping & validation", () => {
 
     const t2 = resolveRemoteTarget(
       "_ignore/s3/sub/doc.pdf",
-      [s3PathRule, s3VhostRule],
+      [s3VhostRule, s3PathRule],
     );
     expect(t2?.rule.id).toBe("s3-vhost");
     expect(t2?.remoteUrl).toBe(

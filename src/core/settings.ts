@@ -10,7 +10,12 @@ import {
   readTrimmed,
   type BaseRuleFields,
 } from "../providers/shared/descriptor";
-import { normalizeExtension, normalizeFolder } from "./rules";
+import {
+  findShadowingRule,
+  normalizeExtension,
+  normalizeFolder,
+  parseRuleFolder,
+} from "./rules";
 import type {
   AttachmentsOnDemandSettings,
   FolderRule,
@@ -292,10 +297,22 @@ export function sanitizeSettings(
 export function getRuleConfigWarning(
   rule: FolderRule,
   secrets: { getSecret(id: string): string | null },
+  allRules?: FolderRule[],
 ): string | null {
   const valid =
-    Boolean(normalizeFolder(rule.localFolder)) &&
+    parseRuleFolder(rule.localFolder) !== null &&
     getProviderDescriptor(rule).isValid(rule) &&
     !hasMissingRuleSecrets(rule, secrets);
-  return valid ? null : t("settings.rule.incomplete");
+  if (!valid) {
+    return t("settings.rule.incomplete");
+  }
+  if (allRules) {
+    const shadowing = findShadowingRule(rule, allRules);
+    if (shadowing) {
+      return t("settings.rule.shadowed", {
+        other: shadowing.localFolder || shadowing.id,
+      });
+    }
+  }
+  return null;
 }

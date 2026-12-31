@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { App, RequestUrlParam, RequestUrlResponse } from "obsidian";
-import { TFile } from "./mocks/obsidian";
+import { TFile, TFolder } from "./mocks/obsidian";
 import {
   dehydrateFiles,
   dehydrateRuleFolder,
@@ -537,6 +537,54 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     await hydrator.destroy();
   });
 
+  it("cleanupStaleTempFiles cleans ./ subfolder .aod-tmp dirs via getAllLoadedFiles (including empty TFolder) and via getFiles fallback", async () => {
+    const subfolderRule: FolderRule = {
+      id: "sub",
+      provider: "webdav",
+      localFolder: "./assets",
+      remoteBaseUrl: "https://example.com/dav/vault",
+      enabled: true,
+      useBasicAuth: false,
+      customHeaders: {},
+    };
+    const staleEmptyDir = "projects/empty-note/assets/.aod-tmp/orphan.mp4.part";
+    const staleWithFile = "projects/alpha/assets/.aod-tmp/interrupted.mp4.part";
+    const { app, storage, tfiles } = createTestEnv({
+      [staleEmptyDir]: 512,
+      [staleWithFile]: 1024,
+      "projects/alpha/assets/photo.jpg": 100,
+    });
+
+    // Without getAllLoadedFiles (fallback to getFiles), file-backed matched folders are cleaned.
+    const hydratorFallback = new PlaceholderHydrator(app, {
+      ...DEFAULT_SETTINGS,
+      rules: [subfolderRule],
+      showErrorNotices: false,
+    });
+    await hydratorFallback.cleanupStaleTempFiles();
+    expect(storage.has(staleWithFile)).toBe(false);
+    expect(storage.has(staleEmptyDir)).toBe(true);
+    await hydratorFallback.destroy();
+
+    // With getAllLoadedFiles returning TFolder + TFile, empty matched folders are also cleaned in one pass.
+    (
+      app.vault as unknown as {
+        getAllLoadedFiles: () => Array<TFile | TFolder>;
+      }
+    ).getAllLoadedFiles = () => [
+      new TFolder("projects/empty-note/assets"),
+      ...Array.from(tfiles.values()),
+    ];
+    const hydratorLoaded = new PlaceholderHydrator(app, {
+      ...DEFAULT_SETTINGS,
+      rules: [subfolderRule],
+      showErrorNotices: false,
+    });
+    await hydratorLoaded.cleanupStaleTempFiles();
+    expect(storage.has(staleEmptyDir)).toBe(false);
+    await hydratorLoaded.destroy();
+  });
+
   it("never marks offline local-only files as managed on open/render and never evicts them even when exceeding cache cap", async () => {
     const size800K = 800 * 1024;
     const size600K = 600 * 1024;
@@ -727,6 +775,27 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     hydrator.updateSettings({
       ...DEFAULT_SETTINGS,
       rules: [{ ...sampleRule, enabled: false }],
+      maxLocalCacheMB: 1,
+      showErrorNotices: false,
+    });
+    expect(hydrator.reconcileManagedCache()).toBe(0);
+    hydrator.onFileOpened(oldFile);
+    expect(hydrator.getManagedEntries().has(oldFile.path)).toBe(true);
+
+    // Even when an earlier disabled overlapping rule points to a different remote URL,
+    // the temporarily disabled rule's matching baseline must still be preserved.
+    const earlierDisabledOverlap: FolderRule = {
+      id: "r0",
+      provider: "webdav",
+      localFolder: "./assets",
+      remoteBaseUrl: "https://other.example.com/vault",
+      enabled: false,
+      useBasicAuth: false,
+      customHeaders: {},
+    };
+    hydrator.updateSettings({
+      ...DEFAULT_SETTINGS,
+      rules: [earlierDisabledOverlap, { ...sampleRule, enabled: false }],
       maxLocalCacheMB: 1,
       showErrorNotices: false,
     });

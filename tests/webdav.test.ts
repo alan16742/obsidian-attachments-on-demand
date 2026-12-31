@@ -448,7 +448,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
         },
         requestFn,
         secrets: sampleSecrets,
-        allRules: [sampleRule, childRule],
+        allRules: [childRule, sampleRule],
         isProtected: (p) => p === "_ignore/assets/hydrating.png",
         onLocalOnlyFile: (p) => localOnlyPaths.push(p),
       },
@@ -466,6 +466,148 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
     expect(tfiles.has("_ignore/assets/hydrating.png")).toBe(true);
     expect(tfiles.has("_ignore/assets/notes.md")).toBe(true);
     expect(tfiles.has("_ignore/assets/private/secret.png")).toBe(true);
+  });
+
+  it("syncs ./assets subfolder rules as a vault mirror, skips non-matching remote paths and higher-priority fixed rules", async () => {
+    const fixedRule: FolderRule = {
+      id: "r-fixed",
+      provider: "webdav",
+      localFolder: "_ignore/assets",
+      remoteBaseUrl: "https://folder.example.com/assets",
+      enabled: true,
+      useBasicAuth: false,
+      customHeaders: {},
+    };
+    const subfolderRule: FolderRule = {
+      id: "r-sub",
+      provider: "webdav",
+      localFolder: "./assets",
+      remoteBaseUrl: "https://subfolder.example.com/vault",
+      enabled: true,
+      useBasicAuth: false,
+      customHeaders: {},
+    };
+
+    const tfiles = new Map<string, TFile>([
+      [
+        "projects/alpha/assets/stale.png",
+        new TFile("projects/alpha/assets/stale.png", 0),
+      ],
+      [
+        "same-folder/unmanaged.png",
+        new TFile("same-folder/unmanaged.png", 0),
+      ],
+      [
+        "_ignore/assets/owned-by-fixed.png",
+        new TFile("_ignore/assets/owned-by-fixed.png", 0),
+      ],
+    ]);
+    const folders = new Set<string>(["projects", "projects/alpha", "projects/alpha/assets"]);
+    const deletedPaths: string[] = [];
+
+    const vault = {
+      adapter: {
+        async exists(p: string) {
+          return tfiles.has(p) || folders.has(p);
+        },
+        async mkdir(p: string) {
+          folders.add(p);
+        },
+      },
+      async createFolder(p: string) {
+        folders.add(p);
+      },
+      async createBinary(p: string, buf: ArrayBuffer) {
+        tfiles.set(p, new TFile(p, buf.byteLength));
+      },
+      async delete(file: TFile) {
+        deletedPaths.push(file.path);
+        tfiles.delete(file.path);
+      },
+      getFiles() {
+        return Array.from(tfiles.values());
+      },
+    } as unknown as Vault;
+
+    const responses: Record<string, string> = {
+      "https://subfolder.example.com/vault/": `
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/vault/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          <D:response><D:href>/vault/root-outside.png</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+          <D:response><D:href>/vault/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          <D:response><D:href>/vault/projects/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          <D:response><D:href>/vault/_ignore/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+        </D:multistatus>`,
+      "https://subfolder.example.com/vault/assets/": `
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/vault/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          <D:response><D:href>/vault/assets/root-sub.jpg</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+        </D:multistatus>`,
+      "https://subfolder.example.com/vault/projects/": `
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/vault/projects/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          <D:response><D:href>/vault/projects/alpha/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+        </D:multistatus>`,
+      "https://subfolder.example.com/vault/projects/alpha/": `
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/vault/projects/alpha/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          <D:response><D:href>/vault/projects/alpha/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+        </D:multistatus>`,
+      "https://subfolder.example.com/vault/projects/alpha/assets/": `
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/vault/projects/alpha/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          <D:response><D:href>/vault/projects/alpha/assets/banner.png</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+        </D:multistatus>`,
+      "https://subfolder.example.com/vault/_ignore/": `
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/vault/_ignore/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          <D:response><D:href>/vault/_ignore/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+        </D:multistatus>`,
+      "https://subfolder.example.com/vault/_ignore/assets/": `
+        <D:multistatus xmlns:D="DAV:">
+          <D:response><D:href>/vault/_ignore/assets/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+          <D:response><D:href>/vault/_ignore/assets/shadowed-on-remote.png</D:href><D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat></D:response>
+        </D:multistatus>`,
+    };
+
+    const requestFn = async (req: { url: string }): Promise<RequestUrlResponse> => ({
+      status: 207,
+      headers: {},
+      text: responses[req.url] ?? "",
+      arrayBuffer: new ArrayBuffer(0),
+      json: null,
+    });
+
+    const summary = await syncPlaceholdersForRule(
+      vault,
+      subfolderRule,
+      ["jpg", "png"],
+      {
+        fileManager: {
+          trashFile: async (file) => {
+            await vault.delete(file);
+            return true;
+          },
+        },
+        requestFn,
+        allRules: [fixedRule, subfolderRule],
+      },
+    );
+
+    expect(summary.errors).toEqual([]);
+    expect(summary.remoteMatchedFiles).toBe(2);
+    expect(summary.created).toBe(2);
+    expect(summary.removedPlaceholders).toBe(1);
+    expect(tfiles.has("assets/root-sub.jpg")).toBe(true);
+    expect(tfiles.has("projects/alpha/assets/banner.png")).toBe(true);
+    // Remote file outside ./assets is ignored
+    expect(tfiles.has("root-outside.png")).toBe(false);
+    // Remote file owned by earlier fixed rule _ignore/assets is ignored
+    expect(tfiles.has("_ignore/assets/shadowed-on-remote.png")).toBe(false);
+    // Stale 0-byte inside ./assets is removed, while files outside or owned by fixed rule are untouched
+    expect(deletedPaths).toEqual(["projects/alpha/assets/stale.png"]);
+    expect(tfiles.has("same-folder/unmanaged.png")).toBe(true);
+    expect(tfiles.has("_ignore/assets/owned-by-fixed.png")).toBe(true);
   });
 
   it("skips all local cleanup if any remote PROPFIND fails", async () => {

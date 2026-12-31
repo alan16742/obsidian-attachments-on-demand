@@ -21,6 +21,7 @@ import {
   isInsideTempDir,
   iterRuleFiles,
   normalizeFolder,
+  parseRuleFolder,
 } from "./core/rules";
 import { getRuleConfigWarning } from "./core/settings";
 import type { SecretResolver } from "./core/secrets";
@@ -213,7 +214,7 @@ export class PluginActions {
       .rules.filter(
         (r) =>
           r.enabled &&
-          (!options.requireFolder || Boolean(normalizeFolder(r.localFolder))),
+          (!options.requireFolder || parseRuleFolder(r.localFolder) !== null),
       );
     if (enabledRules.length === 0) {
       if (!options.quiet) {

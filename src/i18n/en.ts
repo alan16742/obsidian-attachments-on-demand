@@ -94,7 +94,7 @@ export const en = {
   // Settings tab
   "settings.syncWarning":
     "Important: Exclude all configured rule folders from your sync tools so downloaded or newly created attachments are not synced twice.",
-  "settings.section.rules": "Folder Mapping Rules",
+  "settings.section.rules": "Folder Mapping Rules (top to bottom)",
   "settings.addRule": "Add rule",
   "settings.refreshAllPlaceholders": "Refresh all placeholders",
   "settings.section.storage": "Storage & Transfers",
@@ -153,6 +153,11 @@ export const en = {
 
   // Rule card
   "settings.rule.defaultTitle": "Rule #{index}",
+  "settings.rule.expand": "Expand rule",
+  "settings.rule.collapse": "Collapse rule",
+  "settings.rule.moveUp": "Move rule up",
+  "settings.rule.moveDown": "Move rule down",
+  "settings.rule.disabledTag": "Disabled",
   "settings.rule.remove": "Remove rule",
   "settings.rule.removeConfirm": 'Remove rule "{name}"?',
   "settings.rule.removePendingNotice.one":
@@ -165,10 +170,12 @@ export const en = {
     "{count} pending uploads are queued for this rule. Changing the folder or remote target may block or misroute queued uploads.",
   "settings.rule.incomplete":
     "Incomplete rule: please fill in the required (*) fields.",
+  "settings.rule.shadowed":
+    'Shadowed by earlier rule "{other}": move this rule higher to take effect.',
   "settings.rule.enabled": "Enabled",
   "settings.rule.localFolder.name": "Local folder",
   "settings.rule.localFolder.desc":
-    "Vault-relative folder where 0-byte placeholders live.",
+    "Fixed folder or ./ subfolder pattern (* matches folder names only):\n_ignore/assets <-> https://example.com/assets\n./assets/media <-> https://example.com/vault\n./assets/*.folder <-> https://example.com/vault",
   "settings.rule.provider.name": "Storage provider",
   "settings.rule.customHeaders.name": "Custom headers",
   "settings.rule.customHeaders.desc":

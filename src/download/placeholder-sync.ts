@@ -10,7 +10,14 @@ import {
   type RequestUrlFn,
 } from "../providers";
 import type { RemoteEntry } from "../providers/types";
-import { errorMessage, iterRuleFiles, normalizeFolder } from "../core/rules";
+import {
+  errorMessage,
+  isFileOwnedByRule,
+  iterRuleFiles,
+  normalizeFolder,
+  parseRuleFolder,
+  remotePathToLocalPath,
+} from "../core/rules";
 import {
   EMPTY_SECRET_RESOLVER,
   type SecretResolver,
@@ -98,8 +105,9 @@ export async function syncPlaceholdersForRule(
     errors: [],
   };
 
-  if (!localFolder) {
-    summary.errors.push("Rule has an empty local folder");
+  const parsedFolder = parseRuleFolder(rule.localFolder);
+  if (!parsedFolder) {
+    summary.errors.push("Rule has an empty or invalid local folder");
     return summary;
   }
 
@@ -109,7 +117,6 @@ export async function syncPlaceholdersForRule(
   const log = options.log ?? (() => {});
 
   let scanComplete = false;
-  let remotePaths: string[] = [];
   let remoteEntries: RemoteEntry[] = [];
 
   try {
@@ -130,7 +137,6 @@ export async function syncPlaceholdersForRule(
     scanComplete =
       !isCancelled() && listResult.complete && listResult.errors.length === 0;
     remoteEntries = listResult.entries;
-    remotePaths = listResult.entries.map((entry) => entry.relativePath);
   } catch (err) {
     summary.errors.push(
       `Remote list failed: ${redactRuleSecrets(errorMessage(err), rule, secrets)}`,
@@ -139,14 +145,21 @@ export async function syncPlaceholdersForRule(
 
   if (isCancelled()) return summary;
 
-  summary.remoteMatchedFiles = remotePaths.length;
+  const ownedEntries: Array<{ localPath: string; entry: RemoteEntry }> = [];
+  for (const entry of remoteEntries) {
+    const localPath = remotePathToLocalPath(entry.relativePath, rule);
+    if (!localPath) continue;
+    if (!isFileOwnedByRule(localPath, rule, options.allRules)) continue;
+    ownedEntries.push({ localPath, entry });
+  }
+
+  summary.remoteMatchedFiles = ownedEntries.length;
 
   const emptyBuf = new ArrayBuffer(0);
   const ensuredFolders = new Set<string>();
 
-  for (const relPath of remotePaths) {
+  for (const { localPath } of ownedEntries) {
     if (isCancelled()) break;
-    const localPath = `${localFolder}/${relPath}`;
 
     if (await vault.adapter.exists(localPath)) {
       summary.skippedExisting++;
@@ -172,8 +185,8 @@ export async function syncPlaceholdersForRule(
 
   if (scanComplete && !isCancelled()) {
     const remoteByPath = new Map<string, RemoteEntry>();
-    for (const entry of remoteEntries) {
-      remoteByPath.set(`${localFolder}/${entry.relativePath}`, entry);
+    for (const { localPath, entry } of ownedEntries) {
+      remoteByPath.set(localPath, entry);
     }
     options.onCompleteRemoteEntries?.(remoteByPath);
 

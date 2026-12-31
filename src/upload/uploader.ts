@@ -15,8 +15,10 @@ import {
 } from "../providers";
 import {
   isExtensionAllowed,
+  isFileOwnedByRule,
   iterRuleFiles,
-  normalizeFolder,
+  parseRuleFolder,
+  remotePathToLocalPath,
 } from "../core/rules";
 import {
   createObsidianSecretResolver,
@@ -961,8 +963,7 @@ export class AttachmentUploader {
 
     for (const rule of enabledRules) {
       if (this.destroyed) break;
-      const localFolder = normalizeFolder(rule.localFolder);
-      if (!localFolder) continue;
+      if (!parseRuleFolder(rule.localFolder)) continue;
 
       const provider = getProviderForRule(rule);
       const listResult = await provider.list(rule, {
@@ -983,7 +984,10 @@ export class AttachmentUploader {
 
       const remoteByPath = new Map<string, RemoteEntry>();
       for (const entry of listResult.entries) {
-        remoteByPath.set(`${localFolder}/${entry.relativePath}`, entry);
+        const localPath = remotePathToLocalPath(entry.relativePath, rule);
+        if (!localPath) continue;
+        if (!isFileOwnedByRule(localPath, rule, this.settings.rules)) continue;
+        remoteByPath.set(localPath, entry);
       }
 
       const enqueueImmediate = (file: TFile, forceOverwrite = false) => {

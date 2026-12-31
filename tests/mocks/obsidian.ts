@@ -69,6 +69,8 @@ export class SecretComponent {
   }
 }
 
+export function setIcon(): void {}
+
 export function getLanguage(): string {
   return "en";
 }

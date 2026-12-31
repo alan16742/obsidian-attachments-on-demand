@@ -1,5 +1,12 @@
+import type { SettingDefinitionGroup } from "obsidian";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, sanitizeSettings } from "../src/ui/settings";
+import { createMapSecretResolver } from "../src/core/secrets";
+import { getRuleConfigWarning } from "../src/core/settings";
+import {
+  AttachmentsOnDemandSettingTab,
+  DEFAULT_SETTINGS,
+  sanitizeSettings,
+} from "../src/ui/settings";
 
 describe("settings sanitization", () => {
   it("sanitizes autoUpdateDelaySeconds, WebDAV rules with SecretStorage IDs, customHeaders, and drops rules without valid provider", () => {
@@ -156,5 +163,113 @@ describe("settings sanitization", () => {
     expect(sanitized.rules[1].id).not.toBe("dup");
     expect(sanitized.rules[2].id).toBeTruthy();
     expect(new Set(sanitized.rules.map((r) => r.id)).size).toBe(3);
+  });
+
+  it("preserves ./ subfolder patterns, validates invalid patterns, and detects shadowed rules", () => {
+    const sanitized = sanitizeSettings({
+      rules: [
+        {
+          id: "r-sub",
+          provider: "webdav",
+          localFolder: ".\\assets\\",
+          remoteBaseUrl: "https://subfolder.example.com/vault",
+        },
+        {
+          id: "r-fixed",
+          provider: "webdav",
+          localFolder: "_ignore/assets",
+          remoteBaseUrl: "https://folder.example.com/assets",
+        },
+        {
+          id: "r-wild",
+          provider: "webdav",
+          localFolder: "././*.assets/",
+          remoteBaseUrl: "https://typora.example.com/vault",
+        },
+        {
+          id: "r-bad-dot",
+          provider: "webdav",
+          localFolder: "./",
+          remoteBaseUrl: "https://bad.example.com/vault",
+        },
+        {
+          id: "r-bad-star",
+          provider: "webdav",
+          localFolder: "./*",
+          remoteBaseUrl: "https://bad2.example.com/vault",
+        },
+      ],
+    });
+
+    expect(sanitized.rules.map((r) => r.localFolder)).toEqual([
+      "./assets",
+      "_ignore/assets",
+      "./*.assets",
+      "",
+      "./*",
+    ]);
+
+    const secrets = createMapSecretResolver({});
+    // r-sub (./assets) is valid and not shadowed
+    expect(getRuleConfigWarning(sanitized.rules[0], secrets, sanitized.rules)).toBeNull();
+    // r-fixed (_ignore/assets) below ./assets IS shadowed
+    expect(
+      getRuleConfigWarning(sanitized.rules[1], secrets, sanitized.rules),
+    ).toContain("./assets");
+    // Swapping r-fixed above r-sub clears the shadowing warning
+    const reordered = [sanitized.rules[1], sanitized.rules[0], sanitized.rules[2]];
+    expect(getRuleConfigWarning(reordered[0], secrets, reordered)).toBeNull();
+    expect(getRuleConfigWarning(reordered[1], secrets, reordered)).toBeNull();
+    // Invalid ./ and ./* report incomplete warning
+    expect(getRuleConfigWarning(sanitized.rules[3], secrets, sanitized.rules)).toBeTruthy();
+    expect(getRuleConfigWarning(sanitized.rules[4], secrets, sanitized.rules)).toBeTruthy();
+  });
+
+  it("renders rule groups collapsed by default in Settings tab", () => {
+    const plugin = {
+      settings: sanitizeSettings({
+        rules: [
+          {
+            id: "r1",
+            provider: "openlist",
+            localFolder: "assets",
+            baseUrl: "https://openlist.example.com",
+            remotePath: "/assets",
+            tokenSecretId: "tok",
+          },
+          {
+            id: "r2",
+            provider: "webdav",
+            localFolder: "./assets",
+            remoteBaseUrl: "https://sub.example.com/vault",
+          },
+        ],
+      }),
+      secrets: createMapSecretResolver({ tok: "abc" }),
+      uploader: {
+        countPendingForRule: () => 0,
+        isPathPending: () => false,
+      },
+      hydrator: {
+        getManagedEntries: () => new Map(),
+      },
+    };
+    const app = { vault: { getFiles: () => [] } };
+    const tab = new AttachmentsOnDemandSettingTab(
+      app as never,
+      plugin as never,
+    );
+
+    const defs = tab.getSettingDefinitions();
+    const ruleGroups = defs.filter(
+      (d): d is SettingDefinitionGroup =>
+        "type" in d && d.type === "group" && Boolean(d.id?.startsWith("rule-")),
+    );
+    expect(ruleGroups).toHaveLength(2);
+    // Collapsed by default: only header item is present
+    expect(ruleGroups[0].cls).toContain("is-collapsed");
+    expect(ruleGroups[0].items?.map((i) => i.id)).toEqual(["r1-header"]);
+    expect(ruleGroups[1].cls).toContain("is-collapsed");
+    expect(ruleGroups[1].items?.map((i) => i.id)).toEqual(["r2-header"]);
   });
 });

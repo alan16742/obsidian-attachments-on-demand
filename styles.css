@@ -1,5 +1,116 @@
-.aod-rule-group .aod-rule-delete-btn:hover {
-  color: var(--text-error);
+.aod-local-folder-setting .setting-item-description {
+  white-space: pre-line;
+}
+
+.setting-item.aod-rule-header,
+.is-phone .modal .setting-item.aod-rule-header {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.setting-item.aod-rule-header .setting-item-info,
+.is-phone .modal .setting-item.aod-rule-header .setting-item-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.setting-item.aod-rule-header .setting-item-name {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.setting-item.aod-rule-header .setting-item-control,
+.is-phone .modal .setting-item.aod-rule-header .setting-item-control {
+  flex: 0 0 auto;
+  width: auto;
+  margin: 0;
+  padding: 0;
+  gap: 4px;
+  justify-content: flex-end;
+}
+
+.aod-rule-header .aod-btn-disabled {
+  opacity: 0.3;
+  pointer-events: none;
+}
+
+.aod-rule-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 0;
+  color: var(--text-normal);
+  cursor: pointer;
+  user-select: none;
+}
+
+.aod-rule-toggle:hover .aod-rule-title {
+  color: var(--text-accent);
+}
+
+.aod-rule-chevron {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 2px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.aod-rule-chevron svg {
+  width: 16px;
+  height: 16px;
+}
+
+.aod-rule-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.aod-rule-title {
+  font-weight: var(--font-semibold);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.aod-rule-title-disabled {
+  color: var(--text-muted);
+}
+
+.aod-rule-subtitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-normal);
+  color: var(--text-muted);
+  line-height: 1.25;
+}
+
+.aod-rule-header-warning {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-warning);
+  flex-shrink: 0;
+}
+
+.aod-rule-header-warning svg {
+  width: 14px;
+  height: 14px;
+}
+
+.aod-rule-header-warning.aod-hidden {
+  display: none;
 }
 
 .aod-headers-list .aod-header-row {

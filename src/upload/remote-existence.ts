@@ -6,7 +6,12 @@ import {
   type RemoteObjectStat,
   type RemoteProvider,
 } from "../providers";
-import { errorMessage, getParentRelativeDir, normalizeFolder } from "../core/rules";
+import {
+  errorMessage,
+  getParentRelativeDir,
+  parseRuleFolder,
+  type ParsedRuleFolder,
+} from "../core/rules";
 import type { SecretResolver } from "../core/secrets";
 import type { FolderRule } from "../core/types";
 import type { PendingUploadRecord } from "./types";
@@ -29,6 +34,17 @@ export function computeBatchListThreshold(existingLocalFilesInDir: number): numb
     Math.ceil(safeExisting / BATCH_LIST_PAGE_ESTIMATE) *
       BATCH_LIST_PAGE_MULTIPLIER,
   );
+}
+
+function buildDirVaultPrefix(
+  parsed: ParsedRuleFolder,
+  parentDir: string,
+): string {
+  const base = parsed.kind === "fixed" ? parsed.prefix : "";
+  if (base && parentDir) return `${base}/${parentDir}/`;
+  if (base) return `${base}/`;
+  if (parentDir) return `${parentDir}/`;
+  return "";
 }
 
 export interface RemoteExistenceResolverDeps {
@@ -117,10 +133,11 @@ export class RemoteExistenceResolver {
       return provider.statObject(rule, targetRelativePath, transferCtx);
     }
 
-    const localFolder = normalizeFolder(rule.localFolder);
-    const dirVaultPrefix = parentDir
-      ? `${localFolder}/${parentDir}/`
-      : `${localFolder}/`;
+    const parsed = parseRuleFolder(rule.localFolder);
+    if (!parsed) {
+      return provider.statObject(rule, targetRelativePath, transferCtx);
+    }
+    const dirVaultPrefix = buildDirVaultPrefix(parsed, parentDir);
 
     let batchCount = 0;
     for (const rec of this.deps.listPendingRecords()) {

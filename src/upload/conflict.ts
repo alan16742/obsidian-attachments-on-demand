@@ -2,7 +2,7 @@ import { TFile, type App } from "obsidian";
 import {
   buildRemoteVersion,
   isStrongRemoteVersion,
-  normalizeFolder,
+  resolveRuleFile,
 } from "../core/rules";
 import { buildRemoteUrlForRule } from "../providers";
 import type { LruManagedEntry, UploadQueueStore } from "../storage";
@@ -195,9 +195,6 @@ export function buildCollisionRenameTarget(
   rule: FolderRule,
   nowMs?: number,
 ): CollisionRenameTarget {
-  const ruleFolder = normalizeFolder(rule.localFolder);
-  const prefix = `${ruleFolder}/`;
-
   let ts: number;
   if (nowMs !== undefined) {
     ts = nowMs;
@@ -208,11 +205,11 @@ export function buildCollisionRenameTarget(
   }
 
   const vaultPath = buildTimestampCandidatePath(originalPath, ts);
-  if (!vaultPath.startsWith(prefix)) {
+  const relativePath = resolveRuleFile(vaultPath, rule)?.relativePath;
+  if (!relativePath) {
     throw new Error(`Candidate path escaped rule folder: ${vaultPath}`);
   }
 
-  const relativePath = vaultPath.slice(prefix.length);
   const remoteUrl = buildRemoteUrlForRule(rule, relativePath);
   if (!remoteUrl) {
     throw new Error("Rule has invalid remote URL configuration");

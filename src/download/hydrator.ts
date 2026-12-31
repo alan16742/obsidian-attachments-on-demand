@@ -1,18 +1,21 @@
-import { Notice, TFile, type App, type TAbstractFile } from "obsidian";
+import { Notice, TFile, TFolder, type App, type TAbstractFile } from "obsidian";
 import { ConcurrencyLimiter } from "../core/concurrency-limiter";
 import { t } from "../i18n";
 import {
   cleanupTempDir,
   downloadAndHydrateFile,
-  getRuleTempDir,
   HydrationCancelledError,
   type DownloadProgress,
 } from "./downloader";
 import {
   errorMessage,
-  findLongestMatchingRule,
   getLowerExtension,
   isExtensionAllowed,
+  isMatchedSubfolderRoot,
+  normalizeFolder,
+  parseRuleFolder,
+  resolveRuleFile,
+  RULE_TMP_DIR_NAME,
 } from "../core/rules";
 import {
   buildRemoteUrlForRule,
@@ -161,21 +164,20 @@ export class PlaceholderHydrator {
     if (target) {
       return entry.remoteUrl === target.remoteUrl;
     }
-    const covering = findLongestMatchingRule(filePath, this.settings.rules, {
-      includeDisabled: true,
-    });
-    if (!covering) return false;
-    const expectedUrl = buildRemoteUrlForRule(
-      covering.rule,
-      covering.relativePath,
-    );
-    if (expectedUrl) {
-      return entry.remoteUrl === expectedUrl;
-    }
-    return (
+    const isFingerprintClean =
       entry.size === stat.size &&
-      Math.round(entry.mtime) === Math.round(stat.mtime)
-    );
+      Math.round(entry.mtime) === Math.round(stat.mtime);
+    for (const rule of this.settings.rules) {
+      const relativePath = resolveRuleFile(filePath, rule)?.relativePath;
+      if (!relativePath) continue;
+      const expectedUrl = buildRemoteUrlForRule(rule, relativePath);
+      if (expectedUrl) {
+        if (entry.remoteUrl === expectedUrl) return true;
+      } else if (isFingerprintClean) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private touchIfManaged(file: TFile): void {
@@ -238,12 +240,42 @@ export class PlaceholderHydrator {
 
   private getAllTempDirs(): string[] {
     const dirs = new Set<string>();
+    const subfolderRules = [];
+
     for (const rule of this.settings.rules) {
-      const ruleTmpDir = getRuleTempDir(rule.localFolder);
-      if (ruleTmpDir) {
-        dirs.add(ruleTmpDir);
+      const parsed = parseRuleFolder(rule.localFolder);
+      if (!parsed) continue;
+      if (parsed.kind === "fixed") {
+        dirs.add(`${parsed.prefix}/${RULE_TMP_DIR_NAME}`);
+      } else {
+        subfolderRules.push(rule);
       }
     }
+
+    if (subfolderRules.length > 0) {
+      const vaultEntries =
+        typeof this.app.vault.getAllLoadedFiles === "function"
+          ? this.app.vault.getAllLoadedFiles()
+          : this.app.vault.getFiles();
+
+      for (const abs of vaultEntries) {
+        if (abs instanceof TFolder) {
+          const norm = normalizeFolder(abs.path);
+          if (!norm) continue;
+          for (const rule of subfolderRules) {
+            if (isMatchedSubfolderRoot(norm, rule)) {
+              dirs.add(`${norm}/${RULE_TMP_DIR_NAME}`);
+            }
+          }
+        } else if (abs instanceof TFile) {
+          for (const rule of subfolderRules) {
+            const root = resolveRuleFile(abs.path, rule)?.folderRoot;
+            if (root) dirs.add(`${root}/${RULE_TMP_DIR_NAME}`);
+          }
+        }
+      }
+    }
+
     return Array.from(dirs);
   }
 

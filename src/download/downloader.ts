@@ -14,7 +14,7 @@ import {
   type RequestUrlFn,
 } from "../providers";
 import {
-  normalizeFolder,
+  resolveRuleFile,
   RULE_TMP_DIR_NAME,
 } from "../core/rules";
 import type { SecretResolver } from "../core/secrets";
@@ -61,9 +61,12 @@ export class HydrationCancelledError extends Error {
   }
 }
 
-export function getRuleTempDir(ruleLocalFolder: string): string {
-  const normalized = normalizeFolder(ruleLocalFolder);
-  return normalized ? `${normalized}/${RULE_TMP_DIR_NAME}` : "";
+export function getTempDirForFile(
+  filePath: string,
+  rule: Pick<FolderRule, "localFolder">,
+): string {
+  const root = resolveRuleFile(filePath, rule)?.folderRoot;
+  return root ? `${root}/${RULE_TMP_DIR_NAME}` : "";
 }
 
 function hasActiveTempInDir(
@@ -362,8 +365,8 @@ export async function downloadAndHydrateFile(
     totalBytes: totalSize,
   });
 
-  const tmpDir = getRuleTempDir(rule.localFolder);
-  if (!tmpDir) throw new Error("Rule has empty localFolder");
+  const tmpDir = getTempDirForFile(file.path, rule);
+  if (!tmpDir) throw new Error("Rule has empty or non-matching localFolder");
   const tmpPath = makeTempPartPath(tmpDir, file.path);
   ctx.activeTempPaths?.add(tmpPath);
   let committed = false;

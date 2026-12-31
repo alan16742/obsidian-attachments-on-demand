@@ -407,6 +407,55 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
     expect(MAX_REMOTE_DELETE_FILES).toBe(100);
   });
 
+  it("allows deleting matched ./ subfolder directories while rejecting parent note folders", () => {
+    const subfolderRule: WebDavRule = {
+      ...webDavRule,
+      id: "dav-sub",
+      localFolder: "./assets",
+      remoteBaseUrl: "https://subfolder.example.com/vault",
+    };
+    const nestedFixedRule: WebDavRule = {
+      ...webDavRule,
+      id: "dav-nested-fixed",
+      localFolder: "projects/alpha/assets/locked",
+      enabled: false,
+    };
+    const settings = makeSettings({ rules: [subfolderRule, nestedFixedRule] });
+
+    // Parent note folders are rejected
+    expect(findStrictSubfolderRule("projects", settings.rules)).toBeNull();
+    expect(findStrictSubfolderRule("projects/alpha", settings.rules)).toBeNull();
+    // Matched subfolder containing a nested fixed rule (even disabled) is rejected
+    expect(
+      findStrictSubfolderRule("projects/alpha/assets", settings.rules),
+    ).toBeNull();
+    // Clean matched subfolder and its child directory are accepted with full vault path as relativePath
+    expect(
+      findStrictSubfolderRule("projects/beta/assets", settings.rules),
+    ).toEqual({
+      rule: subfolderRule,
+      relativePath: "projects/beta/assets",
+    });
+    expect(
+      findStrictSubfolderRule("projects/beta/assets/gallery", settings.rules),
+    ).toEqual({
+      rule: subfolderRule,
+      relativePath: "projects/beta/assets/gallery",
+    });
+
+    const f1 = new TFile("projects/beta/assets/a.png", 0);
+    const f2 = new TFile("projects/beta/assets/gallery/b.jpg", 512);
+    const betaAssets = new TFolder("projects/beta/assets", [f1, f2]);
+    const vault = { getFiles: () => [f1, f2] } as unknown as Vault;
+
+    const sel = resolveRemoteDeleteSelection([betaAssets], vault, settings);
+    expect(sel?.targets.map((t) => t.relativePath)).toEqual([
+      "projects/beta/assets/a.png",
+      "projects/beta/assets/gallery/b.jpg",
+    ]);
+    expect(sel?.singleSubfolder?.relativePath).toBe("projects/beta/assets");
+  });
+
   it("counts distinct notes referencing any target path", () => {
     const app = {
       metadataCache: {

@@ -1,4 +1,4 @@
-import { findLongestMatchingRule } from "../core/rules";
+import { findMatchingRule } from "../core/rules";
 import type {
   FolderRule,
   RemoteProviderId,
@@ -60,14 +60,14 @@ export function buildRemoteUrlForRule(
 }
 
 /**
- * Matches a vault-relative file path against enabled FolderRules using
- * longest localFolder prefix match, and derives its deterministic remote URL.
+ * Matches a vault-relative file path against enabled FolderRules in top-to-bottom
+ * order and derives its deterministic remote URL.
  */
 export function resolveRemoteTarget(
   filePath: string,
   rules: FolderRule[],
 ): ResolvedRemoteTarget | null {
-  const matched = findLongestMatchingRule(filePath, rules);
+  const matched = findMatchingRule(filePath, rules);
   if (!matched) return null;
 
   const remoteUrl = buildRemoteUrlForRule(matched.rule, matched.relativePath);

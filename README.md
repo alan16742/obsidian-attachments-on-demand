@@ -26,7 +26,7 @@ Opening a note with a 0-byte placeholder fetches the file automatically and hand
 
 ## How It Works
 
-Configure one or more **Folder Mapping Rules** linking a vault folder (e.g. `_ignore/assets`) to a supported remote storage target:
+Configure one or more **Folder Mapping Rules** linking a vault folder (e.g. `_ignore/assets`) or a `./` subfolder pattern (e.g. `./assets`, `./media/assets`, `./*.assets` — mirrored 1:1 on remote storage without notes) to a supported remote storage target. Rules are matched from **top to bottom**; the first matching enabled rule applies:
 
 - **On-demand download**: Any 0-byte file in an enabled rule folder with an allowed extension is fetched automatically when Obsidian displays it (images, audio, video, PDFs). If a download fails and enters cooldown, right-click the 0-byte file for **AOD: Retry download**.
 - **Placeholder refresh**: **Refresh all placeholders** is strictly one-way cloud → local sync (never writes to remote). It scans the remote folder, creates missing 0-byte placeholders locally, deletes stale 0-byte placeholders permanently (bypassing Trash) once the scan completes cleanly, adopts matching same-size local files with no baseline, and populates **AOD Sync** without uploading or overwriting non-empty files:

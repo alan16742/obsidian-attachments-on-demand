@@ -4,21 +4,25 @@ import type { RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile } from "./mocks/obsidian";
 import { downloadAndHydrateFile } from "../src/download";
 import {
-  buildS3BucketBaseUrl,
   buildS3ListUrl,
-  buildS3ObjectUrl,
-  EMPTY_PAYLOAD_SHA256,
-  encodeS3PathSegments,
   extractRelativePathFromS3Key,
-  parseListObjectsV2Xml,
   s3Provider,
-  signS3Request,
 } from "../src/providers/s3";
+import {
+  buildS3BucketBaseUrl,
+  buildS3ObjectUrl,
+  encodeS3PathSegments,
+} from "../src/providers/s3/meta";
+import {
+  EMPTY_PAYLOAD_SHA256,
+  signS3Request,
+} from "../src/providers/s3/signing";
+import { parseListObjectsV2Xml } from "../src/providers/s3/xml";
 import {
   createMapSecretResolver,
   createObsidianSecretResolver,
 } from "../src/core/secrets";
-import { DEFAULT_SETTINGS } from "../src/ui/settings";
+import { DEFAULT_SETTINGS } from "../src/core/settings";
 import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
 import type { AttachmentsOnDemandSettings, S3Rule } from "../src/core/types";
 

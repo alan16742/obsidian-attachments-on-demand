@@ -37,6 +37,8 @@ export type RuleFieldSpec<R extends FolderRule> =
       fullWidth?: boolean;
       mappingField?: boolean;
       required?: boolean;
+      cls?: string;
+      onBlur?: (val: string) => void;
       isInvalid?: (rule: R) => boolean;
       when?: (rule: R) => boolean;
     }

@@ -1,6 +1,7 @@
 import { TFile, type App } from "obsidian";
 import {
   buildRemoteVersion,
+  isSameFileStat,
   isStrongRemoteVersion,
   resolveRuleFile,
 } from "../core/rules";
@@ -97,9 +98,7 @@ export function classifyExistingRemoteFile(params: {
     };
   }
 
-  const localUnchanged =
-    baseline!.size === localStat.size &&
-    Math.round(baseline!.mtime) === Math.round(localStat.mtime);
+  const localUnchanged = isSameFileStat(baseline!, localStat);
   const remoteMatches =
     Boolean(remoteVersion) && baseline!.remoteVersion === remoteVersion;
 
@@ -171,8 +170,7 @@ export function isCrashRecoveryMatch(
   return (
     record.inFlight &&
     localStat.size > 0 &&
-    record.size === localStat.size &&
-    Math.round(record.mtime) === Math.round(localStat.mtime) &&
+    isSameFileStat(record, localStat) &&
     remoteStat.contentLength !== undefined &&
     remoteStat.contentLength === localStat.size
   );

@@ -4,19 +4,13 @@ import {
   type TFile,
   type Vault,
 } from "obsidian";
-import {
-  getProviderForRule,
-  redactRuleSecrets,
-  type RequestUrlFn,
-} from "../providers";
+import { listOwnedRuleEntries, type RequestUrlFn } from "../providers";
 import type { RemoteEntry } from "../providers/types";
 import {
   errorMessage,
-  isFileOwnedByRule,
   iterRuleFiles,
   normalizeFolder,
   parseRuleFolder,
-  remotePathToLocalPath,
 } from "../core/rules";
 import {
   EMPTY_SECRET_RESOLVER,
@@ -111,54 +105,31 @@ export async function syncPlaceholdersForRule(
     return summary;
   }
 
-  const provider = getProviderForRule(rule);
   const secrets = options.secrets ?? EMPTY_SECRET_RESOLVER;
   const isCancelled = options.isCancelled ?? (() => false);
   const log = options.log ?? (() => {});
 
-  let scanComplete = false;
-  let remoteEntries: RemoteEntry[] = [];
+  const listRes = await listOwnedRuleEntries(rule, options.allRules, {
+    extensions,
+    requestFn: options.requestFn ?? requestUrl,
+    secrets,
+    isCancelled,
+    log,
+    maxKeysPerPage: options.maxKeysPerPage,
+    retryDelayBaseMs: options.retryDelayBaseMs,
+  });
 
-  try {
-    const listResult = await provider.list(rule, {
-      extensions,
-      requestFn: options.requestFn ?? requestUrl,
-      secrets,
-      isCancelled,
-      log,
-      maxKeysPerPage: options.maxKeysPerPage,
-      retryDelayBaseMs: options.retryDelayBaseMs,
-    });
-
-    summary.scannedDirs = listResult.scannedDirs;
-    for (const err of listResult.errors) {
-      summary.errors.push(redactRuleSecrets(err, rule, secrets));
-    }
-    scanComplete =
-      !isCancelled() && listResult.complete && listResult.errors.length === 0;
-    remoteEntries = listResult.entries;
-  } catch (err) {
-    summary.errors.push(
-      `Remote list failed: ${redactRuleSecrets(errorMessage(err), rule, secrets)}`,
-    );
-  }
-
+  summary.scannedDirs = listRes.scannedDirs;
+  summary.errors.push(...listRes.errors);
   if (isCancelled()) return summary;
 
-  const ownedEntries: Array<{ localPath: string; entry: RemoteEntry }> = [];
-  for (const entry of remoteEntries) {
-    const localPath = remotePathToLocalPath(entry.relativePath, rule);
-    if (!localPath) continue;
-    if (!isFileOwnedByRule(localPath, rule, options.allRules)) continue;
-    ownedEntries.push({ localPath, entry });
-  }
-
-  summary.remoteMatchedFiles = ownedEntries.length;
+  const remoteByPath = listRes.entriesByPath;
+  summary.remoteMatchedFiles = remoteByPath.size;
 
   const emptyBuf = new ArrayBuffer(0);
   const ensuredFolders = new Set<string>();
 
-  for (const { localPath } of ownedEntries) {
+  for (const localPath of remoteByPath.keys()) {
     if (isCancelled()) break;
 
     if (await vault.adapter.exists(localPath)) {
@@ -174,8 +145,11 @@ export async function syncPlaceholdersForRule(
     }
 
     try {
-      await withOptionalSuppression(options.suppressor, localPath, () =>
-        vault.createBinary(localPath, emptyBuf),
+      await withOptionalSuppression(
+        options.suppressor,
+        localPath,
+        () => vault.createBinary(localPath, emptyBuf),
+        { size: 0 },
       );
       summary.created++;
     } catch (err) {
@@ -183,11 +157,7 @@ export async function syncPlaceholdersForRule(
     }
   }
 
-  if (scanComplete && !isCancelled()) {
-    const remoteByPath = new Map<string, RemoteEntry>();
-    for (const { localPath, entry } of ownedEntries) {
-      remoteByPath.set(localPath, entry);
-    }
+  if (listRes.complete && !isCancelled()) {
     options.onCompleteRemoteEntries?.(remoteByPath);
 
     const localOnlyFiles: TFile[] = [];
@@ -228,7 +198,7 @@ export async function syncPlaceholdersForRule(
     if (!isCancelled()) {
       options.onCompleteLocalOnlyFiles?.(localOnlyFiles);
     }
-  } else if (!scanComplete) {
+  } else if (!listRes.complete) {
     log(
       `Skipping stale placeholder cleanup for "${localFolder}" because remote scan was incomplete`,
     );

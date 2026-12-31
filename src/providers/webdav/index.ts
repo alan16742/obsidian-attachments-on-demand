@@ -10,14 +10,16 @@ import type { SecretResolver } from "../../core/secrets";
 import type { WebDavRule } from "../../core/types";
 import { redactRuleSecrets } from "../descriptors";
 import {
+  applyHeaders,
   buildRuleAuthHeaders,
+  dedupeRelativePaths,
   deleteObjectsIndividually,
+  failAllDeletes,
   formatProviderError,
   isOkStatus,
   providerRequest,
   sendDeleteObject,
   sendPutObject,
-  setHeaderIgnoreCase,
   toPutObjectResult,
   TransferCancelledError,
 } from "../shared/http";
@@ -36,13 +38,6 @@ import type {
   RemoteProvider,
 } from "../types";
 import {
-  extractRelativePathFromHref,
-  getWebDavParentDirs,
-  parsePropfindXml,
-  type PropfindEntry,
-} from "./xml";
-
-export {
   extractRelativePathFromHref,
   getWebDavParentDirs,
   parsePropfindXml,
@@ -79,10 +74,10 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     request: PrepareRequestInput,
     secrets: SecretResolver,
   ): Promise<PreparedRequest> {
-    const headers = buildRuleAuthHeaders(rule, secrets);
-    for (const [k, v] of Object.entries(request.headers)) {
-      setHeaderIgnoreCase(headers, k, v);
-    }
+    const headers = applyHeaders(
+      buildRuleAuthHeaders(rule, secrets),
+      request.headers,
+    );
     return { url: request.url, headers };
   }
 
@@ -144,9 +139,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     const remoteBaseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
     if (!remoteBaseUrl) throw new Error(WEBDAV_URL_ERROR);
     const cleanDir = trimSlashes(relativeDir);
-    const dirUrl = cleanDir
-      ? `${remoteBaseUrl}/${encodePathSegments(cleanDir)}/`
-      : `${remoteBaseUrl}/`;
+    const dirUrl = this.buildCollectionUrl(rule, cleanDir);
 
     ctx.log?.("PROPFIND Depth: 1 (batch dir)", dirUrl);
     const res = await providerRequest(this, rule, ctx, {
@@ -396,7 +389,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     relativePaths: string[],
     ctx: DeleteObjectsOptions = {},
   ): Promise<RemoteDeleteBatchResult> {
-    const uniquePaths = Array.from(new Set(relativePaths.filter(Boolean)));
+    const uniquePaths = dedupeRelativePaths(relativePaths);
     if (uniquePaths.length === 0) return { deleted: [], failed: [] };
     if (uniquePaths.length === 1) {
       return deleteObjectsIndividually(this, rule, uniquePaths, ctx);
@@ -404,13 +397,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
 
     const remoteBaseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
     if (!remoteBaseUrl) {
-      return {
-        deleted: [],
-        failed: uniquePaths.map((relativePath) => ({
-          relativePath,
-          error: WEBDAV_URL_ERROR,
-        })),
-      };
+      return failAllDeletes(uniquePaths, WEBDAV_URL_ERROR);
     }
 
     const cleanDir = ctx.folderRelativePath ? trimSlashes(ctx.folderRelativePath) : "";
@@ -500,9 +487,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
       formatError: (relDir, err) =>
         `PROPFIND ${relDir || "/"} error: ${redactRuleSecrets(errorMessage(err), rule, ctx.secrets)}`,
       scanDir: async (relDir, enqueueDir, entriesByPath, errors) => {
-        const url = relDir
-          ? `${remoteBaseUrl}/${encodePathSegments(relDir)}/`
-          : `${remoteBaseUrl}/`;
+        const url = this.buildCollectionUrl(rule, relDir);
 
         ctx.log("PROPFIND Depth: 1", url);
         const res = await providerRequest(this, rule, ctx, {

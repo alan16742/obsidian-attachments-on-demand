@@ -13,15 +13,13 @@ import {
   type LocalDatabase,
 } from "./storage";
 import type { AttachmentsOnDemandSettings } from "./core/types";
+import { sanitizeSettings } from "./core/settings";
 import {
   CONFLICTS_VIEW_TYPE,
   ConflictsView,
   type PanelFocusSection,
 } from "./ui/conflicts-view";
-import {
-  AttachmentsOnDemandSettingTab,
-  sanitizeSettings,
-} from "./ui/settings";
+import { AttachmentsOnDemandSettingTab } from "./ui/settings";
 import { UploadStatusBar } from "./ui/status-bar";
 import { AttachmentUploader } from "./upload";
 import { InternalWriteSuppressor } from "./core/write-suppressor";
@@ -107,13 +105,11 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         getBaseline: (path) => this.hydrator.getBaseline(path),
         onAdoptBaseline: (path, meta) =>
           this.hydrator.markFileManaged(path, meta),
-        onQueueChange: () => {
+        onStateChange: () => {
           this.renderStatusBar();
           this.refreshConflictsViews();
         },
-        onConflictsChange: () => this.refreshConflictsViews(),
-        onLocalOnlyFilesChange: () => this.refreshConflictsViews(),
-        onStaleRemoteCopiesChange: () => this.refreshConflictsViews(),
+        onUploadProgress: () => this.updateConflictsViewProgress(),
         onStaleRemoteCopyDetected: (entry) =>
           this.actions.notifyStaleRemoteCopy(entry.oldPath),
         onPlaceholderRenamed: (oldPath) =>
@@ -227,7 +223,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     if (this.unloading) return;
     for (const leaf of this.app.workspace.getLeavesOfType(CONFLICTS_VIEW_TYPE)) {
       if (leaf.view instanceof ConflictsView) {
-        leaf.view.updateDownloadProgress();
+        leaf.view.updateTransferProgress();
       }
     }
   }

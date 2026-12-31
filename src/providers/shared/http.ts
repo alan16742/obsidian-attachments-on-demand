@@ -73,6 +73,24 @@ export function setHeaderIgnoreCase(
   headers[name] = value;
 }
 
+export function applyHeaders(
+  target: Record<string, string>,
+  source: Record<string, string>,
+  options: {
+    skipEmptyValue?: boolean;
+    reservedLowerNames?: ReadonlySet<string>;
+  } = {},
+): Record<string, string> {
+  for (const [rawName, rawValue] of Object.entries(source)) {
+    const name = rawName.trim();
+    if (!name) continue;
+    if (options.skipEmptyValue && !rawValue) continue;
+    if (options.reservedLowerNames?.has(name.toLowerCase())) continue;
+    setHeaderIgnoreCase(target, name, rawValue);
+  }
+  return target;
+}
+
 export function getHeaderIgnoreCase(
   headers: Record<string, string> | undefined,
   name: string,
@@ -105,12 +123,7 @@ export function buildRuleAuthHeaders(
       resolveRuleSecret(rule, "passwordSecretId", secrets) ?? "",
     );
   }
-  for (const [rawName, rawValue] of Object.entries(rule.customHeaders)) {
-    const name = rawName.trim();
-    if (!name || !rawValue) continue;
-    setHeaderIgnoreCase(headers, name, rawValue);
-  }
-  return headers;
+  return applyHeaders(headers, rule.customHeaders, { skipEmptyValue: true });
 }
 
 export interface ContentRangeInfo {
@@ -218,9 +231,22 @@ export interface ProviderRequestOptions {
   url: string;
   method: string;
   headers?: Record<string, string>;
-  body?: ArrayBuffer;
+  body?: ArrayBuffer | Uint8Array | string;
   contentType?: string;
   label: string;
+}
+
+function toArrayBufferBody(
+  body: ArrayBuffer | Uint8Array | string | undefined,
+): ArrayBuffer | undefined {
+  if (body === undefined) return undefined;
+  if (body instanceof ArrayBuffer) return body;
+  const bytes =
+    typeof body === "string" ? new TextEncoder().encode(body) : body;
+  return bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength,
+  ) as ArrayBuffer;
 }
 
 export async function providerRequest<TRule extends FolderRule>(
@@ -230,6 +256,7 @@ export async function providerRequest<TRule extends FolderRule>(
   req: ProviderRequestOptions,
 ): Promise<RequestUrlResponse> {
   const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
+  const rawBody = toArrayBufferBody(req.body);
   return requestWithRetry({
     doRequest: ctx.requestFn ?? requestUrl,
     buildParam: async () => {
@@ -239,7 +266,7 @@ export async function providerRequest<TRule extends FolderRule>(
           url: req.url,
           method: req.method,
           headers: req.headers ?? {},
-          body: req.body,
+          body: rawBody,
         },
         secrets,
       );
@@ -247,7 +274,7 @@ export async function providerRequest<TRule extends FolderRule>(
         url: prepared.url,
         method: req.method,
         headers: prepared.headers,
-        ...(req.body !== undefined ? { body: req.body } : {}),
+        ...(rawBody !== undefined ? { body: rawBody } : {}),
         ...(req.contentType ? { contentType: req.contentType } : {}),
         throw: false,
       };
@@ -297,6 +324,20 @@ export async function sendDeleteObject<TRule extends FolderRule>(
       ctx.secrets,
     );
   }
+}
+
+export function dedupeRelativePaths(relativePaths: string[]): string[] {
+  return Array.from(new Set(relativePaths.filter(Boolean)));
+}
+
+export function failAllDeletes(
+  relativePaths: string[],
+  error: string,
+): RemoteDeleteBatchResult {
+  return {
+    deleted: [],
+    failed: relativePaths.map((relativePath) => ({ relativePath, error })),
+  };
 }
 
 export async function deleteObjectsIndividually<TRule extends FolderRule>(

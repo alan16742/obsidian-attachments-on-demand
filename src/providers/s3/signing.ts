@@ -5,7 +5,11 @@ import {
   resolveRequiredRuleSecret,
   resolveRuleSecret,
 } from "../descriptors";
-import { getHeaderIgnoreCase, setHeaderIgnoreCase } from "../shared/http";
+import {
+  applyHeaders,
+  getHeaderIgnoreCase,
+  setHeaderIgnoreCase,
+} from "../shared/http";
 import type { PreparedRequest, PrepareRequestInput } from "../types";
 
 export interface ResolvedS3Credentials {
@@ -95,18 +99,11 @@ export async function signS3Request(
   );
 
   // Merge non-reserved custom headers first, then explicit request headers.
-  const mergedHeaders: Record<string, string> = {};
-  for (const [rawName, rawValue] of Object.entries(rule.customHeaders)) {
-    const name = rawName.trim();
-    if (!name || !rawValue || RESERVED_S3_CUSTOM_HEADERS.has(name.toLowerCase())) {
-      continue;
-    }
-    setHeaderIgnoreCase(mergedHeaders, name, rawValue);
-  }
-  for (const [rawName, rawValue] of Object.entries(request.headers)) {
-    const name = rawName.trim();
-    if (name) setHeaderIgnoreCase(mergedHeaders, name, rawValue);
-  }
+  const mergedHeaders = applyHeaders({}, rule.customHeaders, {
+    skipEmptyValue: true,
+    reservedLowerNames: RESERVED_S3_CUSTOM_HEADERS,
+  });
+  applyHeaders(mergedHeaders, request.headers);
 
   // Build the exact subset of headers signed by SigV4:
   // x-amz-content-sha256 (empty hash for GET/HEAD, real SHA-256 when body is provided),

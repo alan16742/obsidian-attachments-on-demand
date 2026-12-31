@@ -19,14 +19,13 @@ import {
   formatBytes,
   isExtensionAllowed,
   isInsideTempDir,
-  iterRuleFiles,
-  normalizeFolder,
   parseRuleFolder,
 } from "./core/rules";
 import { getRuleConfigWarning } from "./core/settings";
 import type { SecretResolver } from "./core/secrets";
 import { syncPlaceholdersForRule } from "./download/placeholder-sync";
 import {
+  collectRuleTargetsFromSelection,
   getProviderForRule,
   redactRuleSecrets,
   resolveRemoteTarget,
@@ -252,52 +251,46 @@ export class PluginActions {
   populateContextMenu(menu: Menu, items: TAbstractFile[]): void {
     const settings = this.ctx.getSettings();
     const single = items.length === 1 ? items[0] : null;
-    const menuSpecs: Array<{
-      title: string;
-      icon: string;
-      section: "action" | "danger";
-      warning?: boolean;
-      run: () => Promise<unknown> | void;
-    }> = [];
+    const add = (
+      title: string,
+      icon: string,
+      run: () => Promise<unknown> | void,
+      danger = false,
+    ): void => {
+      menu.addItem((item) => {
+        item
+          .setTitle(title)
+          .setIcon(icon)
+          .setSection(danger ? "danger" : "action")
+          .onClick(() => void run());
+        if (danger) item.setWarning(true);
+      });
+    };
 
     if (single instanceof TFile && !isInsideTempDir(single.path)) {
       const target = isExtensionAllowed(single.path, settings.extensions)
         ? resolveRemoteTarget(single.path, settings.rules)
         : null;
       if (target) {
-        menuSpecs.push({
-          title: t("menu.refreshPlaceholders"),
-          icon: "refresh-cw",
-          section: "action",
-          run: () => this.refreshRulePlaceholders(target.rule),
-        });
+        add(t("menu.refreshPlaceholders"), "refresh-cw", () =>
+          this.refreshRulePlaceholders(target.rule),
+        );
         if (
           single.stat.size === 0 &&
           this.ctx.hydrator.isPathFailed(single.path)
         ) {
-          menuSpecs.push({
-            title: t("menu.retryDownload"),
-            icon: "download",
-            section: "action",
-            run: () => this.retryFailedDownload(single),
-          });
+          add(t("menu.retryDownload"), "download", () =>
+            this.retryFailedDownload(single),
+          );
         }
-        menuSpecs.push({
-          title: t("menu.copyRemoteUrl"),
-          icon: "link",
-          section: "action",
-          run: () => this.copyRemoteUrl(single),
-        });
+        add(t("menu.copyRemoteUrl"), "link", () => this.copyRemoteUrl(single));
       }
     } else if (single instanceof TFolder) {
       const rule = findMatchingRuleForFolder(single.path, settings.rules);
       if (rule) {
-        menuSpecs.push({
-          title: t("menu.refreshPlaceholders"),
-          icon: "refresh-cw",
-          section: "action",
-          run: () => this.refreshRulePlaceholders(rule),
-        });
+        add(t("menu.refreshPlaceholders"), "refresh-cw", () =>
+          this.refreshRulePlaceholders(rule),
+        );
       }
     }
 
@@ -317,12 +310,9 @@ export class PluginActions {
           : dehydrateTargets.length > 1
             ? t("menu.dehydrateFiles", { count: dehydrateTargets.length })
             : t("menu.dehydrate");
-      menuSpecs.push({
-        title,
-        icon: "cloud-off",
-        section: "action",
-        run: () => this.dehydrateSelection(dehydrateTargets, label),
-      });
+      add(title, "cloud-off", () =>
+        this.dehydrateSelection(dehydrateTargets, label),
+      );
     }
 
     const delSelection = resolveRemoteDeleteSelection(
@@ -336,57 +326,26 @@ export class PluginActions {
         : delSelection.targets.length > 1
           ? t("menu.deleteFiles", { count: delSelection.targets.length })
           : t("menu.delete");
-      menuSpecs.push({
-        title: delTitle,
-        icon: "trash-2",
-        section: "danger",
-        warning: true,
-        run: () => this.deleteLocalAndRemote(delSelection),
-      });
-    }
-
-    for (const spec of menuSpecs) {
-      menu.addItem((item) => {
-        item
-          .setTitle(spec.title)
-          .setIcon(spec.icon)
-          .setSection(spec.section)
-          .onClick(() => void spec.run());
-        if (spec.warning) item.setWarning(true);
-      });
+      add(
+        delTitle,
+        "trash-2",
+        () => this.deleteLocalAndRemote(delSelection),
+        true,
+      );
     }
   }
 
   private collectSelectedRuleFiles(items: TAbstractFile[]): TFile[] {
     const settings = this.ctx.getSettings();
-    const byPath = new Map<string, TFile>();
-    let allFiles: TFile[] | null = null;
-
-    for (const item of items) {
-      if (item instanceof TFile) {
-        if (
-          !isInsideTempDir(item.path) &&
-          isExtensionAllowed(item.path, settings.extensions) &&
-          resolveRemoteTarget(item.path, settings.rules)
-        ) {
-          byPath.set(item.path, item);
-        }
-      } else if (item instanceof TFolder) {
-        const rule = findMatchingRuleForFolder(item.path, settings.rules);
-        if (!rule) continue;
-        const prefix = `${normalizeFolder(item.path)}/`;
-        allFiles ??= this.ctx.app.vault.getFiles();
-        for (const { file } of iterRuleFiles(
-          allFiles,
-          rule,
-          settings.extensions,
-          settings.rules,
-        )) {
-          if (file.path.startsWith(prefix)) byPath.set(file.path, file);
-        }
-      }
-    }
-    return Array.from(byPath.values());
+    return collectRuleTargetsFromSelection(
+      items,
+      this.ctx.app.vault,
+      settings,
+      (folderPath) => {
+        const rule = findMatchingRuleForFolder(folderPath, settings.rules);
+        return rule ? { rule, relativePath: "" } : null;
+      },
+    ).targets.map((t) => t.file);
   }
 
   async refreshRulePlaceholders(
@@ -552,7 +511,7 @@ export class PluginActions {
       {
         isProtected,
         suppressor,
-        onDehydrated: (path) => hydrator.onFileDehydrated(path),
+        onDehydrated: (path) => hydrator.unmarkManaged(path),
         managedEntries,
         log: (m, ...a) => hydrator.log(m, ...a),
       },
@@ -621,7 +580,13 @@ export class PluginActions {
     }
   }
 
-  private notifyUploadOutcome(path: string, status: string, suffix = ""): void {
+  private async runSingleUploadAction(
+    path: string,
+    run: () => Promise<string>,
+    suffix = "",
+  ): Promise<void> {
+    if (!this.requireUploadsEnabled()) return;
+    const status = await run();
     if (status === "uploaded") {
       new Notice(t("action.uploaded", { name: baseName(path), suffix }));
     } else if (status === "failed") {
@@ -652,15 +617,9 @@ export class PluginActions {
   }
 
   async retryPendingUpload(path: string): Promise<void> {
-    if (!this.requireUploadsEnabled()) return;
-    this.notifyUploadOutcome(
-      path,
-      await this.ctx.uploader.retryPendingUpload(path),
+    await this.runSingleUploadAction(path, () =>
+      this.ctx.uploader.retryPendingUpload(path),
     );
-  }
-
-  removePendingUpload(path: string): void {
-    this.ctx.uploader.removePendingUpload(path);
   }
 
   async uploadNonConflictingFiles(): Promise<void> {
@@ -733,36 +692,49 @@ export class PluginActions {
     await this.ctx.onOpenConflictsPanel?.(focusSection);
   }
 
-  dismissLocalOnlyFiles(paths: string[]): void {
-    this.ctx.uploader.dismissLocalOnlyFiles(paths);
+  async uploadLocalOnlyFile(path: string): Promise<void> {
+    await this.runSingleUploadAction(path, () =>
+      this.ctx.uploader.uploadLocalOnlyFile(path),
+    );
   }
 
-  async uploadLocalOnlyFile(path: string): Promise<void> {
-    if (!this.requireUploadsEnabled()) return;
-    this.notifyUploadOutcome(
-      path,
-      await this.ctx.uploader.uploadLocalOnlyFile(path),
+  private async runParallelOutcomes<T>(
+    items: readonly T[],
+    runOne: (item: T) => Promise<"ok" | "failed" | "skip">,
+  ): Promise<{ ok: number; failed: number }> {
+    const results = await Promise.all(
+      items.map((item) =>
+        this.ctx.isUnloading()
+          ? Promise.resolve("skip" as const)
+          : runOne(item),
+      ),
     );
+    let ok = 0;
+    let failed = 0;
+    for (const r of results) {
+      if (r === "ok") ok++;
+      else if (r === "failed") failed++;
+    }
+    return { ok, failed };
   }
 
   async uploadLocalOnlyFiles(paths: string[]): Promise<void> {
-    if (!this.requireUploadsEnabled()) return;
-    if (paths.length === 0) return;
+    if (!this.requireUploadsEnabled() || paths.length === 0) return;
 
-    const outcomes = await Promise.all(
-      paths.map((path) =>
-        this.ctx.isUnloading()
-          ? Promise.resolve("cancelled" as const)
-          : this.ctx.uploader.uploadLocalOnlyFile(path),
-      ),
+    const { ok: uploaded, failed } = await this.runParallelOutcomes(
+      paths,
+      async (path) => {
+        const s = await this.ctx.uploader.uploadLocalOnlyFile(path);
+        return s === "uploaded" ? "ok" : s === "failed" ? "failed" : "skip";
+      },
     );
-    const uploaded = outcomes.filter((s) => s === "uploaded").length;
-    const failed = outcomes.filter((s) => s === "failed").length;
     if (uploaded === 0 && failed === 0) {
       new Notice(t("action.upload.noLocalOnlyFiles"));
       return;
     }
-    new Notice(formatOutcomeNotice(uploaded, "action.outcome.uploaded", failed));
+    new Notice(
+      formatOutcomeNotice(uploaded, "action.outcome.uploaded", failed),
+    );
   }
 
   async resolveConflictByDownload(path: string): Promise<void> {
@@ -777,10 +749,9 @@ export class PluginActions {
   }
 
   async resolveConflictByUpload(path: string): Promise<void> {
-    if (!this.requireUploadsEnabled()) return;
-    this.notifyUploadOutcome(
+    await this.runSingleUploadAction(
       path,
-      await this.ctx.uploader.resolveConflictByUpload(path),
+      () => this.ctx.uploader.resolveConflictByUpload(path),
       t("action.uploadedToRemoteSuffix"),
     );
   }
@@ -804,13 +775,9 @@ export class PluginActions {
     });
     if (!confirmed || isUnloading()) return;
 
-    const results = await Promise.all(
-      conflicts.map((c) =>
-        isUnloading() ? Promise.resolve("skip" as const) : runOne(c.path),
-      ),
+    const { ok, failed } = await this.runParallelOutcomes(conflicts, (c) =>
+      runOne(c.path),
     );
-    const ok = results.filter((r) => r === "ok").length;
-    const failed = results.filter((r) => r === "failed").length;
     new Notice(formatOutcomeNotice(ok, verbKey, failed));
   }
 
@@ -926,10 +893,19 @@ export class PluginActions {
     return confirmed && !isUnloading();
   }
 
-  async deleteLocalAndRemote(selection: RemoteDeleteSelection): Promise<void> {
+  private deleteExecOptions() {
     const { app, hydrator, secrets, isUnloading } = this.ctx;
+    return {
+      app,
+      settings: this.ctx.getSettings(),
+      secrets,
+      isCancelled: isUnloading,
+      log: (m: string, ...a: unknown[]) => hydrator.log(m, ...a),
+    };
+  }
+
+  async deleteLocalAndRemote(selection: RemoteDeleteSelection): Promise<void> {
     if (!this.requireUploadsEnabled(true)) return;
-    const settings = this.ctx.getSettings();
     const { targets, singleSubfolder } = selection;
 
     const ok = await this.confirmRemoteDeletion({
@@ -937,9 +913,7 @@ export class PluginActions {
       busyCount: targets.filter((t) => this.isPathProtected(t.file.path)).length,
       busyMessage: (n) => tn("action.delete.busy", n),
       title: singleSubfolder
-        ? t("action.delete.folderTitle", {
-            name: singleSubfolder.folder.name,
-          })
+        ? t("action.delete.folderTitle", { name: singleSubfolder.folder.name })
         : t("action.delete.title"),
       message: singleSubfolder
         ? tn("action.delete.folderMessage", targets.length, {
@@ -959,21 +933,12 @@ export class PluginActions {
 
     const progressNotice =
       targets.length > 1
-        ? new Notice(
-            t("action.delete.progress", { count: targets.length }),
-            0,
-          )
+        ? new Notice(t("action.delete.progress", { count: targets.length }), 0)
         : null;
 
     let summary;
     try {
-      summary = await executeRemoteDelete(selection, {
-        app,
-        settings,
-        secrets,
-        isCancelled: isUnloading,
-        log: (m, ...a) => hydrator.log(m, ...a),
-      });
+      summary = await executeRemoteDelete(selection, this.deleteExecOptions());
     } finally {
       progressNotice?.hide();
     }
@@ -997,12 +962,8 @@ export class PluginActions {
     }
   }
 
-  dismissStaleRemoteCopies(oldPaths: string[]): void {
-    this.ctx.uploader.dismissStaleRemoteCopies(oldPaths);
-  }
-
   async deleteStaleRemoteCopies(oldPaths: string[]): Promise<void> {
-    const { app, hydrator, uploader, secrets, isUnloading } = this.ctx;
+    const { uploader } = this.ctx;
     if (!this.requireUploadsEnabled(true)) return;
     const settings = this.ctx.getSettings();
 
@@ -1036,13 +997,10 @@ export class PluginActions {
     });
     if (!ok) return;
 
-    const summary = await executeDeleteStaleRemoteCopies(entries, {
-      app,
-      settings,
-      secrets,
-      isCancelled: isUnloading,
-      log: (m, ...a) => hydrator.log(m, ...a),
-    });
+    const summary = await executeDeleteStaleRemoteCopies(
+      entries,
+      this.deleteExecOptions(),
+    );
     if (summary.deletedPaths.length > 0) {
       uploader.dismissStaleRemoteCopies(summary.deletedPaths);
     }

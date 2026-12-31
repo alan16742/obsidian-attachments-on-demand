@@ -13,13 +13,13 @@ import type {
 } from "obsidian";
 import { TFile } from "./mocks/obsidian";
 import {
-  dehydrateRuleFolder,
+  dehydrateFiles,
   downloadAndHydrateFile,
   PlaceholderHydrator,
 } from "../src/download";
 import { s3Provider } from "../src/providers/s3";
 import { createMapSecretResolver } from "../src/core/secrets";
-import { DEFAULT_SETTINGS } from "../src/ui/settings";
+import { DEFAULT_SETTINGS } from "../src/core/settings";
 import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
 import type { AttachmentsOnDemandSettings, S3Rule } from "../src/core/types";
 
@@ -621,7 +621,7 @@ describe.skipIf(!hasRclone)(
     ).toBe(0);
 
     // Dehydrate back to 0-byte placeholder -> immediately becomes a hydration candidate again
-    const deh = await dehydrateRuleFolder(vault, s3Rule, ["jpg"]);
+    const deh = await dehydrateFiles(vault, vault.getFiles(), [s3Rule], ["jpg"]);
     expect(deh).toEqual({
       dehydratedFiles: 1,
       reclaimedBytes: smallImageBytes.byteLength,

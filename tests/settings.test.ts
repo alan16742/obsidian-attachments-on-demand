@@ -1,12 +1,12 @@
 import type { SettingDefinitionGroup } from "obsidian";
 import { describe, expect, it } from "vitest";
 import { createMapSecretResolver } from "../src/core/secrets";
-import { getRuleConfigWarning } from "../src/core/settings";
 import {
-  AttachmentsOnDemandSettingTab,
   DEFAULT_SETTINGS,
+  getRuleConfigWarning,
   sanitizeSettings,
-} from "../src/ui/settings";
+} from "../src/core/settings";
+import { AttachmentsOnDemandSettingTab } from "../src/ui/settings";
 
 describe("settings sanitization", () => {
   it("sanitizes autoUpdateDelaySeconds, WebDAV rules with SecretStorage IDs, customHeaders, and drops rules without valid provider", () => {

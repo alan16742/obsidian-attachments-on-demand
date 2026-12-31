@@ -12,12 +12,12 @@ import {
   sanitizeSettings,
 } from "../src/core/settings";
 import type { OpenListRule } from "../src/core/types";
+import { openListProvider } from "../src/providers/openlist";
 import {
   buildOpenListFullPath,
   buildOpenListObjectUrl,
   normalizeOpenListPath,
-  openListProvider,
-} from "../src/providers/openlist";
+} from "../src/providers/openlist/meta";
 
 const TEST_TOKEN = "openlist-secret-token-xyz";
 const TEST_FOLDER_PW = "folder-pw-123";

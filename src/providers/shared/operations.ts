@@ -96,6 +96,11 @@ export interface MultipartPartSlice {
   body: ArrayBuffer;
 }
 
+export interface MultipartUploadProgress {
+  uploadedBytes: number;
+  totalBytes: number;
+}
+
 export interface RunMultipartUploadOptions<TPart> {
   body: ArrayBuffer;
   chunkSizeBytes: number;
@@ -103,6 +108,7 @@ export interface RunMultipartUploadOptions<TPart> {
   partCount?: number;
   isCancelled?: () => boolean;
   log?: (msg: string, ...args: unknown[]) => void;
+  onProgress?: (progress: MultipartUploadProgress) => void;
   rule: FolderRule;
   secrets?: SecretResolver;
   abortErrorLabel: string;
@@ -140,23 +146,32 @@ export async function runMultipartUpload<TPart>(
   const limiter = new ConcurrencyLimiter(() => concurrency);
 
   try {
+    let uploadedBytes = 0;
     const partTasks: Array<Promise<TPart>> = [];
     for (let i = 0; i < partCount; i++) {
       const start = i * effectiveChunkSize;
       const end = Math.min(body.byteLength, start + effectiveChunkSize);
       if (start >= end) continue;
-      const partBody = body.slice(start, end);
-      const part: MultipartPartSlice = {
-        index: i,
-        partNumber: i + 1,
-        body: partBody,
-      };
+      const partIndex = i;
+      const partNumber = i + 1;
       partTasks.push(
         (async () => {
           await limiter.acquire();
           try {
             if (isCancelled?.()) throw new TransferCancelledError();
-            return await uploadPart(part);
+            // Slice lazily inside the concurrency slot so at most `concurrency` chunk copies exist in memory at once.
+            const partBody = body.slice(start, end);
+            const result = await uploadPart({
+              index: partIndex,
+              partNumber,
+              body: partBody,
+            });
+            uploadedBytes += partBody.byteLength;
+            options.onProgress?.({
+              uploadedBytes,
+              totalBytes: body.byteLength,
+            });
+            return result;
           } finally {
             limiter.release();
           }

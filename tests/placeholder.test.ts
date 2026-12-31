@@ -6,7 +6,7 @@ import {
   redactRuleSecrets,
   resolveRemoteTarget,
 } from "../src/providers";
-import { resolveS3Credentials } from "../src/providers/s3";
+import { resolveS3Credentials } from "../src/providers/s3/signing";
 import {
   doesRuleShadow,
   encodePathSegments,

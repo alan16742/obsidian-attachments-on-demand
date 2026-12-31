@@ -1,14 +1,15 @@
+import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
 import type { App, RequestUrlParam, RequestUrlResponse } from "obsidian";
 import { TFile, TFolder } from "./mocks/obsidian";
 import {
   dehydrateFiles,
-  dehydrateRuleFolder,
+  getCacheUsage,
   PlaceholderHydrator,
   previewDehydrateFiles,
 } from "../src/download";
 import { syncPlaceholdersForRule } from "../src/download/placeholder-sync";
-import { DEFAULT_SETTINGS } from "../src/ui/settings";
+import { DEFAULT_SETTINGS } from "../src/core/settings";
 import type { FolderRule } from "../src/core/types";
 
 const sampleRule: FolderRule = {
@@ -903,10 +904,16 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     expect(removedRemotely.stat.size).toBe(size700K);
 
     // Manual dehydrate with managedEntries dehydrates still-remote.jpg but keeps removed-remotely.jpg intact!
-    const deh = await dehydrateRuleFolder(app.vault, sampleRule, ["jpg", "png"], {
-      managedEntries: hydrator.getManagedEntries(),
-      onDehydrated: (p) => hydrator.onFileDehydrated(p),
-    });
+    const deh = await dehydrateFiles(
+      app.vault,
+      app.vault.getFiles(),
+      [sampleRule],
+      ["jpg", "png"],
+      {
+        managedEntries: hydrator.getManagedEntries(),
+        onDehydrated: (p) => hydrator.unmarkManaged(p),
+      },
+    );
     expect(deh.dehydratedFiles).toBe(1);
     expect(stillRemote.stat.size).toBe(0);
     expect(removedRemotely.stat.size).toBe(size700K);
@@ -968,7 +975,7 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
       ["jpg"],
       {
         managedEntries: hydrator.getManagedEntries(),
-        onDehydrated: (p) => hydrator.onFileDehydrated(p),
+        onDehydrated: (p) => hydrator.unmarkManaged(p),
       },
     );
     expect(res).toEqual({ dehydratedFiles: 1, reclaimedBytes: 4096 });
@@ -981,6 +988,90 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     expect(hydrator.isPathFailed(missing.path)).toBe(true);
     expect(hydrator.retryFailedPath(missing.path)).toBe(true);
     expect(hydrator.isPathFailed(missing.path)).toBe(false);
+
+    await hydrator.destroy();
+  });
+
+  it("computes managed cache usage via O(M) point lookups without scanning vault.getFiles() and observes popout window DOM mounts", async () => {
+    const { app, tfiles } = createTestEnv({
+      "_ignore/assets/cached.jpg": 2048,
+      "_ignore/assets/popout.jpg": 0,
+      "notes/unrelated.md": 500,
+    });
+
+    let getFilesCalls = 0;
+    const origGetFiles = app.vault.getFiles;
+    app.vault.getFiles = () => {
+      getFilesCalls++;
+      return origGetFiles();
+    };
+
+    const popoutDom = new JSDOM("<!doctype html><html><body></body></html>");
+    const popoutDoc = popoutDom.window.document;
+    (
+      app as unknown as {
+        workspace: {
+          iterateAllLeaves: (cb: (leaf: unknown) => void) => void;
+        };
+      }
+    ).workspace = {
+      iterateAllLeaves: (cb) =>
+        cb({ view: { containerEl: popoutDoc.body } }),
+    };
+
+    const hydrator = new PlaceholderHydrator(
+      app,
+      { ...DEFAULT_SETTINGS, rules: [sampleRule], showErrorNotices: false },
+      async () => {
+        const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+        return {
+          status: 206,
+          headers: {
+            "content-type": "image/jpeg",
+            "content-range": "bytes 0-3/4",
+          },
+          arrayBuffer: bytes.buffer,
+          json: null,
+          text: "",
+        };
+      },
+    );
+
+    const cached = tfiles.get("_ignore/assets/cached.jpg")!;
+    hydrator.markFileManaged(cached.path, {
+      size: cached.stat.size,
+      mtime: cached.stat.mtime,
+      remoteUrl: "https://example.com/dav/assets/cached.jpg",
+    });
+
+    const usage = getCacheUsage(
+      app.vault,
+      [sampleRule],
+      ["jpg"],
+      undefined,
+      hydrator.getManagedEntries(),
+    );
+    expect(usage).toEqual({ hydratedFiles: 1, totalBytes: 2048 });
+    expect(getFilesCalls).toBe(0);
+
+    // Hydrate popout.jpg BEFORE mounting <img> into popoutDoc.body, then mount it afterward
+    const popoutFile = tfiles.get("_ignore/assets/popout.jpg")!;
+    const sentinel = hydrator.interceptGetResourcePath(
+      popoutFile,
+      (f) => `app://local/${f.path}`,
+    );
+    await waitUntil(() => hydrator.getStats().pending === 0);
+
+    const img = popoutDoc.createElement("img");
+    img.setAttribute("src", sentinel);
+    popoutDoc.body.appendChild(img);
+
+    await waitUntil(
+      () => img.getAttribute("src") === "app://local/_ignore/assets/popout.jpg",
+    );
+    expect(img.getAttribute("src")).toBe(
+      "app://local/_ignore/assets/popout.jpg",
+    );
 
     await hydrator.destroy();
   });

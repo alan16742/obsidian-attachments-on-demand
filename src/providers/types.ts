@@ -81,6 +81,8 @@ export interface PutObjectOptions extends ObjectTransferContext {
    * Providers that support it use it; others may fall back to a regular single PUT.
    */
   multipart?: MultipartUploadConfig;
+  /** Optional progress callback invoked as multipart chunks complete. */
+  onProgress?: (progress: { uploadedBytes: number; totalBytes: number }) => void;
 }
 
 export interface DirectoryListContext extends ObjectTransferContext {

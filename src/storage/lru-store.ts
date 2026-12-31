@@ -1,3 +1,4 @@
+import { isSameFileStat } from "../core/rules";
 import { BufferedKeyValueStore, type KeyValueTable } from "./indexed-db";
 
 const DEFAULT_DEBOUNCE_MS = 3_000;
@@ -30,8 +31,7 @@ export function isLruManagedMatch(
   return Boolean(
     entry &&
       stat.size > 0 &&
-      entry.size === stat.size &&
-      Math.round(entry.mtime) === Math.round(stat.mtime) &&
+      isSameFileStat(entry, stat) &&
       remoteUrl &&
       entry.remoteUrl === remoteUrl,
   );

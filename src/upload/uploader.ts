@@ -5,20 +5,20 @@ import {
   type App,
   type TAbstractFile,
 } from "obsidian";
-import { ConcurrencyLimiter } from "../core/concurrency-limiter";
+import {
+  ConcurrencyLimiter,
+  TransferProgressTracker,
+} from "../core/concurrency-limiter";
 import { t } from "../i18n";
 import {
-  getProviderForRule,
-  redactRuleSecrets,
+  listOwnedRuleEntries,
   resolveRemoteTarget,
   type RequestUrlFn,
 } from "../providers";
 import {
   isExtensionAllowed,
-  isFileOwnedByRule,
   iterRuleFiles,
   parseRuleFolder,
-  remotePathToLocalPath,
 } from "../core/rules";
 import {
   createObsidianSecretResolver,
@@ -29,7 +29,11 @@ import type {
   ManagedFileFingerprint,
   UploadQueueStore,
 } from "../storage";
-import type { AttachmentsOnDemandSettings, FolderRule } from "../core/types";
+import type {
+  ActiveTransferInfo,
+  AttachmentsOnDemandSettings,
+  FolderRule,
+} from "../core/types";
 import { InternalWriteSuppressor } from "../core/write-suppressor";
 import type { RemoteEntry } from "../providers/types";
 import { classifyExistingRemoteFile } from "./conflict";
@@ -49,6 +53,7 @@ import {
 } from "./upload-task";
 
 export type { UploadedFileMetadata } from "./upload-task";
+export type ActiveUploadInfo = ActiveTransferInfo;
 
 const DEFAULT_SETTLE_DELAY_MS = 400;
 const MAX_SETTLE_CHECKS = 8;
@@ -67,6 +72,68 @@ function countUploadOutcomes(outcomes: UploadStatus[]): {
   return { uploaded, failed };
 }
 
+class KeyedRecordMap<T> {
+  readonly map = new Map<string, T>();
+
+  constructor(
+    private readonly getKey: (item: T) => string,
+    private readonly onChange: (items: T[]) => void,
+  ) {}
+
+  get(key: string): T | undefined {
+    return this.map.get(key);
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  list(): T[] {
+    return Array.from(this.map.values()).sort((a, b) =>
+      this.getKey(a).localeCompare(this.getKey(b)),
+    );
+  }
+
+  emit(): void {
+    this.onChange(this.list());
+  }
+
+  set(key: string, item: T, emit = true): void {
+    this.map.set(key, item);
+    if (emit) this.emit();
+  }
+
+  delete(key: string, emit = true): boolean {
+    const removed = this.map.delete(key);
+    if (removed && emit) this.emit();
+    return removed;
+  }
+
+  deleteMany(keys: Iterable<string>): number {
+    let removed = 0;
+    for (const key of keys) {
+      if (this.map.delete(key)) removed++;
+    }
+    if (removed > 0) this.emit();
+    return removed;
+  }
+
+  deleteWhere(
+    predicate: (item: T, key: string) => boolean,
+    emit = true,
+  ): number {
+    let removed = 0;
+    for (const [key, item] of Array.from(this.map.entries())) {
+      if (predicate(item, key)) {
+        this.map.delete(key);
+        removed++;
+      }
+    }
+    if (removed > 0 && emit) this.emit();
+    return removed;
+  }
+}
+
 export interface AttachmentUploaderOptions {
   requestFn?: RequestUrlFn;
   secrets?: SecretResolver;
@@ -78,6 +145,10 @@ export interface AttachmentUploaderOptions {
   log?: (msg: string, ...args: unknown[]) => void;
   getBaseline?: (path: string) => LruManagedEntry | undefined;
   onAdoptBaseline?: (path: string, meta: ManagedFileFingerprint) => void;
+  /** Unified notification fired whenever upload queue, active transfers, or sidebar lists change. */
+  onStateChange?: () => void;
+  /** Throttled progress notification while an active multipart upload transfers chunks. */
+  onUploadProgress?: () => void;
   onQueueChange?: (stats: UploadStats) => void;
   onConflictsChange?: (conflicts: ConflictRecord[]) => void;
   onLocalOnlyFilesChange?: (entries: LocalOnlyFileRecord[]) => void;
@@ -103,9 +174,10 @@ export class AttachmentUploader {
   private readonly taskContext: UploadTaskContext;
 
   private readonly activeUploads = new Map<string, Promise<UploadStatus>>();
-  private readonly conflicts = new Map<string, ConflictRecord>();
-  private readonly localOnlyFiles = new Map<string, LocalOnlyFileRecord>();
-  private readonly staleRemoteCopies = new Map<string, StaleRemoteCopyRecord>();
+  private readonly uploadsProgress: TransferProgressTracker;
+  private readonly conflicts: KeyedRecordMap<ConflictRecord>;
+  private readonly localOnlyFiles: KeyedRecordMap<LocalOnlyFileRecord>;
+  private readonly staleRemoteCopies: KeyedRecordMap<StaleRemoteCopyRecord>;
   private readonly settleTimers = new Map<
     string,
     { timer: number; checks: number }
@@ -139,10 +211,34 @@ export class AttachmentUploader {
     this.limiter = new ConcurrencyLimiter(
       () => this.settings.maxConcurrentFiles,
     );
+    this.uploadsProgress = new TransferProgressTracker((_items, listChanged) => {
+      if (!listChanged) this.opts.onUploadProgress?.();
+    });
+    this.conflicts = new KeyedRecordMap(
+      (c) => c.path,
+      (items) => {
+        this.opts.onConflictsChange?.(items);
+        this.opts.onStateChange?.();
+      },
+    );
+    this.localOnlyFiles = new KeyedRecordMap(
+      (f) => f.path,
+      (items) => {
+        this.opts.onLocalOnlyFilesChange?.(items);
+        this.opts.onStateChange?.();
+      },
+    );
+    this.staleRemoteCopies = new KeyedRecordMap(
+      (s) => s.oldPath,
+      (items) => {
+        this.opts.onStaleRemoteCopiesChange?.(items);
+        this.opts.onStateChange?.();
+      },
+    );
 
     this.existenceResolver = new RemoteExistenceResolver({
       vault: this.app.vault,
-      listPendingRecords: () => this.queueStore.list(),
+      listPendingRecords: () => this.queueStore.values(),
       secrets: this.secrets,
       isDestroyed: () => this.destroyed,
       log: this.logFn,
@@ -173,6 +269,17 @@ export class AttachmentUploader {
     };
   }
 
+  private now(): number {
+    return this.opts.now ? this.opts.now() : Date.now();
+  }
+
+  private cancelAllSettleTimers(): void {
+    for (const entry of this.settleTimers.values()) {
+      window.clearTimeout(entry.timer);
+    }
+    this.settleTimers.clear();
+  }
+
   updateSettings(settings: AttachmentsOnDemandSettings): void {
     const wasAllowed = this.wasUploadAllowed;
     this.settings = settings;
@@ -182,11 +289,9 @@ export class AttachmentUploader {
     this.existenceResolver.clear();
 
     if (!settings.allowUpload) {
-      for (const path of Array.from(this.settleTimers.keys())) {
-        this.cancelSettleTimer(path);
-      }
+      this.cancelAllSettleTimers();
     } else if (!wasAllowed && !this.destroyed) {
-      for (const rec of this.queueStore.list()) {
+      for (const rec of this.queueStore.values()) {
         if (!rec.blocked && !this.activeUploads.has(rec.path)) {
           this.scheduleSettle(rec.path, 0);
         }
@@ -196,16 +301,7 @@ export class AttachmentUploader {
     const enabledRuleIds = new Set(
       settings.rules.filter((r) => r.enabled).map((r) => r.id),
     );
-    let localOnlyPruned = false;
-    for (const [path, rec] of Array.from(this.localOnlyFiles.entries())) {
-      if (!enabledRuleIds.has(rec.ruleId)) {
-        this.localOnlyFiles.delete(path);
-        localOnlyPruned = true;
-      }
-    }
-    if (localOnlyPruned) {
-      this.emitLocalOnlyFilesChange();
-    }
+    this.localOnlyFiles.deleteWhere((rec) => !enabledRuleIds.has(rec.ruleId));
 
     this.emitQueueChange();
   }
@@ -214,8 +310,8 @@ export class AttachmentUploader {
     return this.queueStore.has(path) || this.activeUploads.has(path);
   }
 
-  getActiveUploadPaths(): string[] {
-    return Array.from(this.activeUploads.keys()).sort();
+  getActiveUploads(): ActiveTransferInfo[] {
+    return this.uploadsProgress.list();
   }
 
   getPendingRecords(): PendingUploadRecord[] {
@@ -224,7 +320,7 @@ export class AttachmentUploader {
 
   countPendingForRule(ruleId: string): number {
     let count = 0;
-    for (const rec of this.queueStore.list()) {
+    for (const rec of this.queueStore.values()) {
       if (rec.ruleId === ruleId) count++;
     }
     return count;
@@ -251,10 +347,11 @@ export class AttachmentUploader {
   }
 
   getStats(): UploadStats {
-    const records = this.queueStore.list();
+    let pending = 0;
     let failed = 0;
     let blocked = 0;
-    for (const rec of records) {
+    for (const rec of this.queueStore.values()) {
+      pending++;
       if (rec.blocked) {
         blocked++;
       } else if (rec.attempts > 0 && rec.lastError) {
@@ -262,7 +359,7 @@ export class AttachmentUploader {
       }
     }
     return {
-      pending: records.length,
+      pending,
       active: this.activeUploads.size,
       failed,
       blocked,
@@ -272,162 +369,116 @@ export class AttachmentUploader {
 
   private emitQueueChange(): void {
     this.opts.onQueueChange?.(this.getStats());
-  }
-
-  private emitConflictsChange(): void {
-    this.opts.onConflictsChange?.(this.getConflicts());
-  }
-
-  private emitLocalOnlyFilesChange(): void {
-    this.opts.onLocalOnlyFilesChange?.(this.getLocalOnlyFiles());
-  }
-
-  private emitStaleRemoteCopiesChange(): void {
-    this.opts.onStaleRemoteCopiesChange?.(this.getStaleRemoteCopies());
+    this.opts.onStateChange?.();
   }
 
   getLocalOnlyFiles(): LocalOnlyFileRecord[] {
-    return Array.from(this.localOnlyFiles.values()).sort((a, b) =>
-      a.path.localeCompare(b.path),
-    );
+    return this.localOnlyFiles.list();
   }
 
   setLocalOnlyFilesForRule(
     ruleId: string,
     files: ReadonlyArray<{ path: string; size: number }>,
   ): void {
-    let changed = false;
     const nextByPath = new Map<string, { path: string; size: number }>();
     for (const f of files) {
       if (f.size > 0 && !this.isPathPending(f.path)) {
         nextByPath.set(f.path, f);
       }
     }
-    for (const [path, rec] of Array.from(this.localOnlyFiles.entries())) {
-      if (rec.ruleId === ruleId && !nextByPath.has(path)) {
-        this.localOnlyFiles.delete(path);
-        changed = true;
-      }
-    }
-    const now = this.opts.now ? this.opts.now() : Date.now();
+    let changed =
+      this.localOnlyFiles.deleteWhere(
+        (rec, path) => rec.ruleId === ruleId && !nextByPath.has(path),
+        false,
+      ) > 0;
+    const now = this.now();
     for (const [path, f] of nextByPath) {
       const prev = this.localOnlyFiles.get(path);
       if (!prev || prev.ruleId !== ruleId || prev.size !== f.size) {
-        this.localOnlyFiles.set(path, {
+        this.localOnlyFiles.set(
           path,
-          ruleId,
-          size: f.size,
-          detectedAt: prev?.detectedAt ?? now,
-        });
+          { path, ruleId, size: f.size, detectedAt: prev?.detectedAt ?? now },
+          false,
+        );
         changed = true;
       }
     }
-    if (changed) {
-      this.emitLocalOnlyFilesChange();
-    }
+    if (changed) this.localOnlyFiles.emit();
   }
 
   dismissLocalOnlyFiles(paths: Iterable<string>): number {
-    let removed = 0;
-    for (const path of paths) {
-      if (this.localOnlyFiles.delete(path)) removed++;
+    return this.localOnlyFiles.deleteMany(paths);
+  }
+
+  private async enqueueAndAwait(
+    path: string,
+    opts: { skipRemoteCheck: boolean; forceOverwrite?: boolean },
+    onInvalid?: () => void,
+  ): Promise<UploadStatus> {
+    if (!this.settings.allowUpload) return "skipped";
+    const abs = this.app.vault.getAbstractFileByPath(path);
+    if (!(abs instanceof TFile) || abs.stat.size <= 0) {
+      onInvalid?.();
+      return "skipped";
     }
-    if (removed > 0) this.emitLocalOnlyFilesChange();
-    return removed;
+    if (!this.enqueueFile(abs, { immediate: true, ...opts })) return "skipped";
+    return (await this.activeUploads.get(path)) ?? "skipped";
   }
 
   async uploadLocalOnlyFile(path: string): Promise<UploadStatus> {
-    if (!this.settings.allowUpload) return "skipped";
-    const abstract = this.app.vault.getAbstractFileByPath(path);
-    if (!(abstract instanceof TFile) || abstract.stat.size <= 0) {
-      if (this.localOnlyFiles.delete(path)) {
-        this.emitLocalOnlyFilesChange();
-      }
-      return "skipped";
-    }
-    // Keep skipRemoteCheck=false so a newly arrived remote object since the last refresh
-    // goes through normal collision protection rather than blind overwrite.
-    const enqueued = this.enqueueFile(abstract, {
-      immediate: true,
-      skipRemoteCheck: false,
-    });
-    if (!enqueued) return "skipped";
-    const task = this.activeUploads.get(path);
-    return task ? await task : "skipped";
-  }
-
-  getStaleRemoteCopies(): StaleRemoteCopyRecord[] {
-    return Array.from(this.staleRemoteCopies.values()).sort((a, b) =>
-      a.oldPath.localeCompare(b.oldPath),
+    // Keep skipRemoteCheck=false so newly arrived remote objects still trigger collision protection.
+    return this.enqueueAndAwait(path, { skipRemoteCheck: false }, () =>
+      this.localOnlyFiles.delete(path),
     );
   }
 
+  getStaleRemoteCopies(): StaleRemoteCopyRecord[] {
+    return this.staleRemoteCopies.list();
+  }
+
   dismissStaleRemoteCopies(oldPaths: Iterable<string>): number {
-    let removed = 0;
-    for (const oldPath of oldPaths) {
-      if (this.staleRemoteCopies.delete(oldPath)) removed++;
-    }
-    if (removed > 0) this.emitStaleRemoteCopiesChange();
-    return removed;
+    return this.staleRemoteCopies.deleteMany(oldPaths);
   }
 
   private updateStaleLinksOnRename(oldPath: string, newPath: string): boolean {
     let changed = false;
     let chained = false;
-    for (const [key, entry] of Array.from(this.staleRemoteCopies.entries())) {
+    for (const [key, entry] of Array.from(this.staleRemoteCopies.map.entries())) {
       if (entry.newPath !== oldPath) continue;
       chained = true;
       if (entry.oldPath === newPath) {
-        this.staleRemoteCopies.delete(key);
+        this.staleRemoteCopies.delete(key, false);
       } else {
-        this.staleRemoteCopies.set(key, { ...entry, newPath });
+        this.staleRemoteCopies.set(key, { ...entry, newPath }, false);
       }
       changed = true;
     }
-    if (this.staleRemoteCopies.delete(newPath)) {
+    if (this.staleRemoteCopies.delete(newPath, false)) {
       changed = true;
     }
-    if (changed) {
-      this.emitStaleRemoteCopiesChange();
-    }
+    if (changed) this.staleRemoteCopies.emit();
     return chained;
   }
 
   getConflicts(): ConflictRecord[] {
-    return Array.from(this.conflicts.values()).sort((a, b) =>
-      a.path.localeCompare(b.path),
-    );
+    return this.conflicts.list();
   }
 
   private recordConflict(conflict: ConflictRecord): void {
     this.conflicts.set(conflict.path, conflict);
-    this.emitConflictsChange();
   }
 
   clearConflict(path: string): boolean {
-    if (!this.conflicts.delete(path)) return false;
-    this.emitConflictsChange();
-    return true;
+    return this.conflicts.delete(path);
   }
 
   async resolveConflictByUpload(path: string): Promise<UploadStatus> {
-    const abstract = this.app.vault.getAbstractFileByPath(path);
-    if (!(abstract instanceof TFile) || abstract.stat.size <= 0) {
-      this.clearConflict(path);
-      return "skipped";
-    }
-    const enqueued = this.enqueueFile(abstract, {
-      immediate: true,
-      skipRemoteCheck: true,
-      forceOverwrite: true,
-    });
-    if (!enqueued) return "skipped";
-    const task = this.activeUploads.get(path);
-    if (!task) return "skipped";
-    const status = await task;
-    if (status === "uploaded") {
-      this.clearConflict(path);
-    }
+    const status = await this.enqueueAndAwait(
+      path,
+      { skipRemoteCheck: true, forceOverwrite: true },
+      () => this.clearConflict(path),
+    );
+    if (status === "uploaded") this.clearConflict(path);
     return status;
   }
 
@@ -438,19 +489,19 @@ export class AttachmentUploader {
 
   onFileCreated(file: TAbstractFile): void {
     if (this.destroyed || !(file instanceof TFile)) return;
-    if (this.staleRemoteCopies.delete(file.path)) {
-      this.emitStaleRemoteCopiesChange();
-    }
+    this.staleRemoteCopies.delete(file.path);
     if (!this.settings.allowUpload) return;
-    if (this.suppressor.isSuppressed(file.path)) return;
+    if (this.suppressor.isSuppressed(file.path, file.stat)) return;
     if (!this.matchRule(file.path)) return;
+
+    const now = Date.now();
+    for (const [p, exp] of this.recentZeroByteCreates) {
+      if (now > exp) this.recentZeroByteCreates.delete(p);
+    }
 
     if (file.stat.size <= 0) {
       // External apps may create a 0-byte file first and write bytes moments later.
-      this.recentZeroByteCreates.set(
-        file.path,
-        Date.now() + ZERO_BYTE_WATCH_TTL_MS,
-      );
+      this.recentZeroByteCreates.set(file.path, now + ZERO_BYTE_WATCH_TTL_MS);
       return;
     }
 
@@ -460,7 +511,7 @@ export class AttachmentUploader {
 
   onFileModified(file: TAbstractFile): void {
     if (this.destroyed || !(file instanceof TFile)) return;
-    if (this.suppressor.isSuppressed(file.path)) return;
+    if (this.suppressor.isSuppressed(file.path, file.stat)) return;
 
     const now = Date.now();
     const watchUntil = this.recentZeroByteCreates.get(file.path);
@@ -481,13 +532,11 @@ export class AttachmentUploader {
     if (localOnly) {
       if (file.stat.size <= 0) {
         this.localOnlyFiles.delete(file.path);
-        this.emitLocalOnlyFilesChange();
       } else if (localOnly.size !== file.stat.size) {
         this.localOnlyFiles.set(file.path, {
           ...localOnly,
           size: file.stat.size,
         });
-        this.emitLocalOnlyFilesChange();
       }
     }
 
@@ -523,9 +572,7 @@ export class AttachmentUploader {
     this.recentZeroByteCreates.delete(path);
     this.cancelSettleTimer(path);
     this.clearConflict(path);
-    if (this.localOnlyFiles.delete(path)) {
-      this.emitLocalOnlyFilesChange();
-    }
+    this.localOnlyFiles.delete(path);
     if (this.queueStore.delete(path)) {
       this.logFn("Removed pending upload record for deleted file:", path);
       this.emitQueueChange();
@@ -533,11 +580,14 @@ export class AttachmentUploader {
   }
 
   onFileRenamed(file: TAbstractFile, oldPath: string): void {
-    if (this.destroyed) return;
+    if (this.destroyed || oldPath === file.path) return;
     this.recentZeroByteCreates.delete(oldPath);
     if (
       this.suppressor.isSuppressed(oldPath) &&
-      this.suppressor.isSuppressed(file.path)
+      this.suppressor.isSuppressed(
+        file.path,
+        file instanceof TFile ? file.stat : undefined,
+      )
     ) {
       return;
     }
@@ -549,21 +599,23 @@ export class AttachmentUploader {
     this.cancelSettleTimer(oldPath);
 
     const newRule = this.matchRule(file.path);
-    if (oldPath !== file.path) {
-      this.updateStaleLinksOnRename(oldPath, file.path);
-      const prevLocalOnly = this.localOnlyFiles.get(oldPath);
-      if (prevLocalOnly) {
-        this.localOnlyFiles.delete(oldPath);
-        if (!this.settings.allowUpload && newRule && file.stat.size > 0) {
-          this.localOnlyFiles.set(file.path, {
+    this.updateStaleLinksOnRename(oldPath, file.path);
+    const prevLocalOnly = this.localOnlyFiles.get(oldPath);
+    if (prevLocalOnly) {
+      this.localOnlyFiles.delete(oldPath, false);
+      if (!this.settings.allowUpload && newRule && file.stat.size > 0) {
+        this.localOnlyFiles.set(
+          file.path,
+          {
             ...prevLocalOnly,
             path: file.path,
             ruleId: newRule.id,
             size: file.stat.size,
-          });
-        }
-        this.emitLocalOnlyFilesChange();
+          },
+          false,
+        );
       }
+      this.localOnlyFiles.emit();
     }
 
     if (hadPending) {
@@ -575,9 +627,7 @@ export class AttachmentUploader {
           inFlight: false,
           blocked: undefined,
         });
-        if (this.settings.allowUpload) {
-          this.scheduleSettle(file.path, 0);
-        }
+        if (this.settings.allowUpload) this.scheduleSettle(file.path, 0);
       } else {
         this.queueStore.delete(oldPath);
       }
@@ -585,58 +635,42 @@ export class AttachmentUploader {
       return;
     }
 
-    if (
-      oldPath !== file.path &&
-      file.stat.size === 0 &&
-      !this.suppressor.isSuppressed(oldPath) &&
-      !this.suppressor.isSuppressed(file.path) &&
-      isExtensionAllowed(oldPath, this.settings.extensions) &&
-      resolveRemoteTarget(oldPath, this.settings.rules)
-    ) {
-      this.opts.onPlaceholderRenamed?.(oldPath, file.path);
+    if (this.suppressor.isSuppressed(file.path, file.stat)) return;
+
+    if (file.stat.size === 0) {
+      if (
+        !this.suppressor.isSuppressed(oldPath) &&
+        isExtensionAllowed(oldPath, this.settings.extensions) &&
+        resolveRemoteTarget(oldPath, this.settings.rules)
+      ) {
+        this.opts.onPlaceholderRenamed?.(oldPath, file.path);
+      }
       return;
     }
 
+    if (!this.settings.allowUpload) return;
+
     // Track old remote copy after moving a confirmed remote-backed non-empty file.
-    // Never creates a placeholder at oldPath and never auto-deletes remote storage.
-    if (
-      this.settings.allowUpload &&
-      oldPath !== file.path &&
-      file.stat.size > 0 &&
-      !this.suppressor.isSuppressed(file.path) &&
-      isExtensionAllowed(oldPath, this.settings.extensions)
-    ) {
+    if (isExtensionAllowed(oldPath, this.settings.extensions)) {
       const oldTarget = resolveRemoteTarget(oldPath, this.settings.rules);
-      const oldBaseline = oldTarget ? this.opts.getBaseline?.(oldPath) : undefined;
-      if (
-        oldTarget &&
-        oldBaseline &&
-        oldBaseline.remoteUrl === oldTarget.remoteUrl
-      ) {
+      const oldBaseline = oldTarget
+        ? this.opts.getBaseline?.(oldPath)
+        : undefined;
+      if (oldTarget && oldBaseline?.remoteUrl === oldTarget.remoteUrl) {
         const staleEntry: StaleRemoteCopyRecord = {
           oldPath,
           ruleId: oldTarget.rule.id,
           relativePath: oldTarget.relativePath,
           remoteUrl: oldTarget.remoteUrl,
           newPath: file.path,
-          detectedAt: this.opts.now ? this.opts.now() : Date.now(),
+          detectedAt: this.now(),
         };
         this.staleRemoteCopies.set(oldPath, staleEntry);
-        this.emitStaleRemoteCopiesChange();
         this.opts.onStaleRemoteCopyDetected?.(staleEntry);
       }
     }
 
-    // Moved or renamed non-empty file into/within a rule folder while uploads are allowed.
-    if (
-      this.settings.allowUpload &&
-      newRule &&
-      oldPath !== file.path &&
-      file.stat.size > 0 &&
-      !this.suppressor.isSuppressed(file.path)
-    ) {
-      this.enqueueFile(file);
-    }
+    if (newRule) this.enqueueFile(file);
   }
 
   enqueueFile(
@@ -674,9 +708,7 @@ export class AttachmentUploader {
       });
     }
 
-    if (this.localOnlyFiles.delete(file.path)) {
-      this.emitLocalOnlyFilesChange();
-    }
+    this.localOnlyFiles.delete(file.path);
     this.emitQueueChange();
 
     if (options.immediate || this.settleDelayMs === 0) {
@@ -759,6 +791,8 @@ export class AttachmentUploader {
         return await executeUploadTask(this.taskContext, path, options, {
           onActivePathAdded: (extraPath) => {
             trackedPaths.add(extraPath);
+            this.uploadsProgress.finish(path);
+            this.uploadsProgress.start(extraPath);
             if (!this.activeUploads.has(extraPath)) {
               this.activeUploads.set(extraPath, task);
             }
@@ -766,14 +800,21 @@ export class AttachmentUploader {
           requestRequeue: (nextPath) => {
             requeuePath = nextPath;
           },
+          onUploadProgress: (p, uploadedBytes, totalBytes) => {
+            if (!this.destroyed && uploadedBytes > 0) {
+              this.uploadsProgress.update(p, uploadedBytes, totalBytes);
+            }
+          },
         });
       } finally {
         this.limiter.release();
       }
     };
 
+    this.uploadsProgress.start(path);
     const task = runWithSlot().finally(() => {
       for (const p of trackedPaths) {
+        this.uploadsProgress.finish(p);
         if (this.activeUploads.get(p) === task) {
           this.activeUploads.delete(p);
         }
@@ -831,12 +872,6 @@ export class AttachmentUploader {
     return { attempted: records.length, ...countUploadOutcomes(outcomes) };
   }
 
-  private clearConflictsForRule(ruleId: string): void {
-    for (const [conflictPath, rec] of this.conflicts) {
-      if (rec.ruleId === ruleId) this.conflicts.delete(conflictPath);
-    }
-  }
-
   private scanRuleAgainstRemote(
     rule: FolderRule,
     remoteByPath: ReadonlyMap<string, RemoteEntry>,
@@ -852,7 +887,7 @@ export class AttachmentUploader {
       ) => void;
     } = {},
   ): { conflicts: number; adopted: number } {
-    this.clearConflictsForRule(rule.id);
+    this.conflicts.deleteWhere((rec) => rec.ruleId === rule.id, false);
     let conflicts = 0;
     let adopted = 0;
 
@@ -885,7 +920,7 @@ export class AttachmentUploader {
         remoteUrl: target.remoteUrl,
         remoteEntry,
         baseline: this.opts.getBaseline?.(file.path),
-        now: this.opts.now ? this.opts.now() : Date.now(),
+        now: this.now(),
       });
 
       if (classification.kind === "adopt_baseline") {
@@ -897,7 +932,7 @@ export class AttachmentUploader {
         });
         adopted++;
       } else if (classification.kind === "conflict") {
-        this.conflicts.set(file.path, classification.conflict);
+        this.conflicts.set(file.path, classification.conflict, false);
         conflicts++;
       } else {
         handlers.onExistingClassified?.(file, classification.kind);
@@ -916,7 +951,7 @@ export class AttachmentUploader {
     remoteByPath: ReadonlyMap<string, RemoteEntry>,
   ): { conflicts: number; adopted: number } {
     const res = this.scanRuleAgainstRemote(rule, remoteByPath);
-    this.emitConflictsChange();
+    this.conflicts.emit();
     return res;
   }
 
@@ -965,8 +1000,7 @@ export class AttachmentUploader {
       if (this.destroyed) break;
       if (!parseRuleFolder(rule.localFolder)) continue;
 
-      const provider = getProviderForRule(rule);
-      const listResult = await provider.list(rule, {
+      const listRes = await listOwnedRuleEntries(rule, this.settings.rules, {
         extensions: this.settings.extensions,
         requestFn: this.opts.requestFn ?? requestUrl,
         secrets: this.secrets,
@@ -975,20 +1009,12 @@ export class AttachmentUploader {
         retryDelayBaseMs: this.opts.retryDelayBaseMs,
       });
 
-      if (!listResult.complete) {
-        for (const err of listResult.errors) {
-          errors.push(redactRuleSecrets(err, rule, this.secrets));
-        }
+      if (!listRes.complete) {
+        errors.push(...listRes.errors);
         continue;
       }
 
-      const remoteByPath = new Map<string, RemoteEntry>();
-      for (const entry of listResult.entries) {
-        const localPath = remotePathToLocalPath(entry.relativePath, rule);
-        if (!localPath) continue;
-        if (!isFileOwnedByRule(localPath, rule, this.settings.rules)) continue;
-        remoteByPath.set(localPath, entry);
-      }
+      const remoteByPath = listRes.entriesByPath;
 
       const enqueueImmediate = (file: TFile, forceOverwrite = false) => {
         if (
@@ -1031,7 +1057,7 @@ export class AttachmentUploader {
       this.setLocalOnlyFilesForRule(rule.id, []);
     }
 
-    this.emitConflictsChange();
+    this.conflicts.emit();
     const [outcomes] = await Promise.all([
       Promise.all(tasks),
       Promise.all(refreshTasks),
@@ -1048,9 +1074,7 @@ export class AttachmentUploader {
   }
 
   clearPendingQueue(): number {
-    for (const path of Array.from(this.settleTimers.keys())) {
-      this.cancelSettleTimer(path);
-    }
+    this.cancelAllSettleTimers();
     this.existenceResolver.clear();
     const cleared = this.queueStore.clear();
     this.emitQueueChange();
@@ -1069,9 +1093,7 @@ export class AttachmentUploader {
 
   destroy(): void {
     this.destroyed = true;
-    for (const path of Array.from(this.settleTimers.keys())) {
-      this.cancelSettleTimer(path);
-    }
+    this.cancelAllSettleTimers();
     this.recentZeroByteCreates.clear();
     this.existenceResolver.clear();
     this.limiter.drain();

@@ -184,7 +184,7 @@ export const en = {
   "settings.rule.enabled": "Enabled",
   "settings.rule.localFolder.name": "Local folder",
   "settings.rule.localFolder.desc":
-    "Fixed folder or ./ subfolder pattern (* matches folder names only):\n_ignore/assets <-> https://example.com/assets\n./assets/media <-> https://example.com/vault\n./assets/*.folder <-> https://example.com/vault",
+    "Fixed folder or ./ subfolder pattern (* matches folder names only)",
   "settings.rule.provider.name": "Storage provider",
   "settings.rule.customHeaders.name": "Custom headers",
   "settings.rule.customHeaders.desc":

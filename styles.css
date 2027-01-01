@@ -5,7 +5,7 @@
 .aod-category-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 12px;
+  gap: 8px;
   align-items: center;
   justify-content: flex-end;
 }
@@ -14,26 +14,33 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 10px;
+  white-space: nowrap;
+  padding: 5px 8px;
   border-radius: 6px;
   border: 1px solid var(--background-modifier-border);
-  background: var(--background-secondary);
+  background: var(--interactive-normal);
+  box-shadow: var(--input-shadow);
   font-size: var(--font-ui-small);
   color: var(--text-normal);
   cursor: pointer;
   user-select: none;
 }
 
-.aod-category-chip:hover {
+.aod-category-chip:hover,
+.aod-category-chip:has(input[type="checkbox"]:checked) {
   border-color: var(--interactive-accent);
 }
 
-.aod-category-chip input[type="checkbox"] {
+.setting-item.aod-direct-link-setting
+  .setting-item-control
+  .aod-category-chip
+  input[type="checkbox"] {
   margin: 0;
+  width: var(--checkbox-size);
   cursor: pointer;
 }
 
-.is-phone .modal .setting-item.aod-direct-link-setting .aod-category-chips {
+.is-phone .aod-category-chips {
   justify-content: flex-start;
   width: 100%;
 }

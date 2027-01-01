@@ -531,8 +531,11 @@ export class RuleSettingsController {
       kind: "text",
       key: "localFolder",
       name: () => t("settings.rule.localFolder.name"),
-      desc: () => t("settings.rule.localFolder.desc"),
-      placeholder: "_ignore/assets / ./assets",
+      desc: () =>
+        "_ignore/assets <-> https://example.com/assets\n" +
+        "./*.assets/folder <-> https://example.com/vault\n" +
+        t("settings.rule.localFolder.desc"),
+      placeholder: "_ignore/assets | ./assets",
       transform: normalizeFolder,
       mappingField: true,
       required: true,

@@ -179,7 +179,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "settings.rule.enabled": "启用",
   "settings.rule.localFolder.name": "本地文件夹",
   "settings.rule.localFolder.desc":
-    "固定目录或 ./ 子目录模式（* 仅匹配目录名）：\n_ignore/assets <-> https://example.com/assets\n./assets/media <-> https://example.com/vault\n./assets/*.folder <-> https://example.com/vault",
+    "固定目录或 ./ 子目录模式（* 仅匹配目录名）",
   "settings.rule.provider.name": "存储提供商",
   "settings.rule.customHeaders.name": "自定义请求头",
   "settings.rule.customHeaders.desc":

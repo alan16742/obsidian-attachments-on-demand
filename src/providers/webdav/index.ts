@@ -68,7 +68,9 @@ class WebDavProvider implements RemoteProvider<WebDavRule> {
     const baseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
     if (!baseUrl) return "";
     const trimmed = trimSlashes(relativeDir);
-    return trimmed ? `${baseUrl}/${encodePathSegments(trimmed)}/` : `${baseUrl}/`;
+    return trimmed
+      ? `${baseUrl}/${encodePathSegments(trimmed)}/`
+      : `${baseUrl}/`;
   }
 
   async prepareRequest(
@@ -112,7 +114,12 @@ class WebDavProvider implements RemoteProvider<WebDavRule> {
     });
 
     if (res.status === 404) return { exists: false };
-    assertOkStatus(res.status, `PROPFIND Depth: 0 failed with HTTP ${res.status}`, rule, ctx.secrets);
+    assertOkStatus(
+      res.status,
+      `PROPFIND Depth: 0 failed with HTTP ${res.status}`,
+      rule,
+      ctx.secrets,
+    );
 
     const parsed = parsePropfindXml(res.text);
     if (parsed.length === 0) return { exists: false };
@@ -164,7 +171,12 @@ class WebDavProvider implements RemoteProvider<WebDavRule> {
       }
       return new Map();
     }
-    assertOkStatus(res.status, `PROPFIND Depth: 1 ${cleanDir || "/"} failed with HTTP ${res.status}`, rule, ctx.secrets);
+    assertOkStatus(
+      res.status,
+      `PROPFIND Depth: 1 ${cleanDir || "/"} failed with HTTP ${res.status}`,
+      rule,
+      ctx.secrets,
+    );
 
     const entries = new Map<string, RemoteObjectStat>();
     for (const entry of parsePropfindXml(res.text)) {
@@ -244,7 +256,11 @@ class WebDavProvider implements RemoteProvider<WebDavRule> {
         );
       }
 
-      this.markDirsVerified(verifiedDirs, rule.id, parentDirs.slice(0, idx + 1));
+      this.markDirsVerified(
+        verifiedDirs,
+        rule.id,
+        parentDirs.slice(0, idx + 1),
+      );
     };
 
     await ensureAtIndex(parentDirs.length - 1);
@@ -263,7 +279,8 @@ class WebDavProvider implements RemoteProvider<WebDavRule> {
     const parentDirs = getWebDavParentDirs(relativePath);
     const deepestParent = parentDirs[parentDirs.length - 1] ?? "";
     const parentAlreadyVerified =
-      !deepestParent || Boolean(verifiedDirs?.has(`${rule.id}:${deepestParent}`));
+      !deepestParent ||
+      Boolean(verifiedDirs?.has(`${rule.id}:${deepestParent}`));
 
     if (
       parentDirs.length > 0 &&
@@ -284,7 +301,12 @@ class WebDavProvider implements RemoteProvider<WebDavRule> {
       res = await sendPutObject(this, rule, url, relativePath, body, ctx);
     }
 
-    assertOkStatus(res.status, `HTTP ${res.status} while uploading ${relativePath}`, rule, ctx.secrets);
+    assertOkStatus(
+      res.status,
+      `HTTP ${res.status} while uploading ${relativePath}`,
+      rule,
+      ctx.secrets,
+    );
 
     if (parentDirs.length > 0) {
       this.markDirsVerified(verifiedDirs, rule.id, parentDirs);
@@ -403,7 +425,9 @@ class WebDavProvider implements RemoteProvider<WebDavRule> {
       return failAllDeletes(uniquePaths, WEBDAV_URL_ERROR);
     }
 
-    const cleanDir = ctx.folderRelativePath ? trimSlashes(ctx.folderRelativePath) : "";
+    const cleanDir = ctx.folderRelativePath
+      ? trimSlashes(ctx.folderRelativePath)
+      : "";
     if (cleanDir) {
       const targetSet = new Set(uniquePaths);
       const verifiedDirs = this.getVerifiedDirSet(ctx.cacheScope);
@@ -431,7 +455,9 @@ class WebDavProvider implements RemoteProvider<WebDavRule> {
 
       if (verification === "verified_match") {
         const dirUrl = this.buildCollectionUrl(rule, cleanDir);
-        ctx.log?.(`WebDAV fast collection DELETE ${cleanDir}/ (${uniquePaths.length} files)`);
+        ctx.log?.(
+          `WebDAV fast collection DELETE ${cleanDir}/ (${uniquePaths.length} files)`,
+        );
         try {
           const res = await providerRequest(this, rule, ctx, {
             url: dirUrl,
@@ -443,7 +469,14 @@ class WebDavProvider implements RemoteProvider<WebDavRule> {
             return { deleted: uniquePaths, failed: [] };
           }
           if (res.status === 401 || res.status === 403) {
-            return failAllDeletes(uniquePaths, redactRuleSecrets(`HTTP ${res.status} while deleting ${cleanDir}/`, rule, ctx.secrets));
+            return failAllDeletes(
+              uniquePaths,
+              redactRuleSecrets(
+                `HTTP ${res.status} while deleting ${cleanDir}/`,
+                rule,
+                ctx.secrets,
+              ),
+            );
           }
           ctx.log?.(
             `WebDAV collection DELETE ${cleanDir}/ returned HTTP ${res.status}; falling back to per-file DELETE`,
@@ -490,7 +523,9 @@ class WebDavProvider implements RemoteProvider<WebDavRule> {
         });
 
         if (!isOkStatus(res.status)) {
-          errors.push(`PROPFIND ${relDir || "/"} failed with HTTP ${res.status}`);
+          errors.push(
+            `PROPFIND ${relDir || "/"} failed with HTTP ${res.status}`,
+          );
           return false;
         }
 

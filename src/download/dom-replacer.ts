@@ -16,10 +16,7 @@ export class DomMediaReplacer {
   private observerStopTimer: number | null = null;
   private destroyed = false;
 
-  constructor(
-    app: App,
-    getActiveResolvedPairs: () => Array<[string, string]>,
-  ) {
+  constructor(app: App, getActiveResolvedPairs: () => Array<[string, string]>) {
     this.app = app;
     this.getActiveResolvedPairs = getActiveResolvedPairs;
   }
@@ -127,7 +124,9 @@ export class DomMediaReplacer {
             candidates.add(el);
           }
           if (typeof el.querySelectorAll === "function") {
-            for (const nested of Array.from(el.querySelectorAll(MEDIA_SELECTOR))) {
+            for (const nested of Array.from(
+              el.querySelectorAll(MEDIA_SELECTOR),
+            )) {
               candidates.add(nested);
             }
           }

@@ -34,15 +34,21 @@ export const DIRECT_LINK_CATEGORIES: ReadonlyArray<{
     id: "image",
     label: () => t("settings.directLink.category.image"),
     extensions: new Set([
-      "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico",
+      "png",
+      "jpg",
+      "jpeg",
+      "gif",
+      "webp",
+      "svg",
+      "bmp",
+      "avif",
+      "ico",
     ]),
   },
   {
     id: "audio",
     label: () => t("settings.directLink.category.audio"),
-    extensions: new Set([
-      "mp3", "m4a", "flac", "wav", "ogg", "opus", "aac",
-    ]),
+    extensions: new Set(["mp3", "m4a", "flac", "wav", "ogg", "opus", "aac"]),
   },
   {
     id: "video",
@@ -86,10 +92,7 @@ export const NUMERIC_SETTINGS = {
 } as const;
 
 export type NumericSettingKey = keyof typeof NUMERIC_SETTINGS;
-type BooleanSettingKey =
-  | "allowUpload"
-  | "showErrorNotices"
-  | "debugLogging";
+type BooleanSettingKey = "allowUpload" | "showErrorNotices" | "debugLogging";
 
 export type GlobalSettingSpec =
   | {

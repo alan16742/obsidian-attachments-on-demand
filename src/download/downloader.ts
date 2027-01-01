@@ -21,10 +21,7 @@ import {
   RULE_TMP_DIR_NAME,
 } from "../core/rules";
 import type { SecretResolver } from "../core/secrets";
-import type {
-  AttachmentsOnDemandSettings,
-  FolderRule,
-} from "../core/types";
+import type { AttachmentsOnDemandSettings, FolderRule } from "../core/types";
 import {
   withOptionalSuppression,
   type InternalWriteSuppressor,
@@ -130,9 +127,10 @@ async function removeQuietly(
   }
 }
 
-function getInternalRename(
-  adapter: ExtendedDataAdapter,
-): { label: string; rename: (from: string, to: string) => Promise<void> } | null {
+function getInternalRename(adapter: ExtendedDataAdapter): {
+  label: string;
+  rename: (from: string, to: string) => Promise<void>;
+} | null {
   if (typeof adapter.getFullPath !== "function") return null;
   if (Platform.isDesktop) {
     const fsPromises = (
@@ -542,7 +540,10 @@ export async function downloadAndHydrateFile(
       await removeQuietly(adapter, tmpPath);
     }
     ctx.activeTempPaths?.delete(tmpPath);
-    if (ctx.activeTempPaths && !hasActiveTempInDir(tmpDir, ctx.activeTempPaths)) {
+    if (
+      ctx.activeTempPaths &&
+      !hasActiveTempInDir(tmpDir, ctx.activeTempPaths)
+    ) {
       await removeEmptyDirQuietly(adapter, tmpDir);
     }
   }

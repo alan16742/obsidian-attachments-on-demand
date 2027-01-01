@@ -155,7 +155,10 @@ export class PlaceholderHydrator {
     stat: { size: number; mtime: number },
     entry: LruManagedEntry,
   ): boolean {
-    if (stat.size <= 0 || !isExtensionAllowed(filePath, this.settings.extensions)) {
+    if (
+      stat.size <= 0 ||
+      !isExtensionAllowed(filePath, this.settings.extensions)
+    ) {
       return false;
     }
     const target = resolveRemoteTarget(filePath, this.settings.rules);
@@ -196,7 +199,10 @@ export class PlaceholderHydrator {
     );
   }
 
-  private getCachedDirectUrl(filePath: string, remoteUrl: string): string | null {
+  private getCachedDirectUrl(
+    filePath: string,
+    remoteUrl: string,
+  ): string | null {
     const cached = this.directUrlCache.get(filePath);
     if (!cached) return null;
     if (
@@ -619,11 +625,16 @@ export class PlaceholderHydrator {
       try {
         await this.limiter.acquire();
         try {
-          if (this.destroyed) return { ok: false, error: "Plugin is unloading" };
+          if (this.destroyed)
+            return { ok: false, error: "Plugin is unloading" };
           const currentFile = this.getCurrentFile(file);
-          const previousDirectUrl =
-            this.directUrlCache.get(currentFile.path)?.directUrl;
-          const { latestFile } = await this.downloadTracked(currentFile, target);
+          const previousDirectUrl = this.directUrlCache.get(
+            currentFile.path,
+          )?.directUrl;
+          const { latestFile } = await this.downloadTracked(
+            currentFile,
+            target,
+          );
           if (
             previousDirectUrl &&
             typeof this.app.vault.getResourcePath === "function"
@@ -756,7 +767,8 @@ export class PlaceholderHydrator {
 
         // Re-check file size after waiting in queue in case it was already hydrated externally.
         const currentFile = this.getCurrentFile(file);
-        if (this.markResolvedIfHydrated(currentFile, sentinel, original)) return;
+        if (this.markResolvedIfHydrated(currentFile, sentinel, original))
+          return;
 
         const { latestFile, bytesWritten, streamed } =
           await this.downloadTracked(currentFile, target);

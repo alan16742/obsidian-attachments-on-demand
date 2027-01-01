@@ -226,18 +226,28 @@ describe("settings sanitization", () => {
 
     const secrets = createMapSecretResolver({});
     // r-sub (./assets) is valid and not shadowed
-    expect(getRuleConfigWarning(sanitized.rules[0], secrets, sanitized.rules)).toBeNull();
+    expect(
+      getRuleConfigWarning(sanitized.rules[0], secrets, sanitized.rules),
+    ).toBeNull();
     // r-fixed (_ignore/assets) below ./assets IS shadowed
     expect(
       getRuleConfigWarning(sanitized.rules[1], secrets, sanitized.rules),
     ).toContain("./assets");
     // Swapping r-fixed above r-sub clears the shadowing warning
-    const reordered = [sanitized.rules[1], sanitized.rules[0], sanitized.rules[2]];
+    const reordered = [
+      sanitized.rules[1],
+      sanitized.rules[0],
+      sanitized.rules[2],
+    ];
     expect(getRuleConfigWarning(reordered[0], secrets, reordered)).toBeNull();
     expect(getRuleConfigWarning(reordered[1], secrets, reordered)).toBeNull();
     // Invalid ./ and ./* report incomplete warning
-    expect(getRuleConfigWarning(sanitized.rules[3], secrets, sanitized.rules)).toBeTruthy();
-    expect(getRuleConfigWarning(sanitized.rules[4], secrets, sanitized.rules)).toBeTruthy();
+    expect(
+      getRuleConfigWarning(sanitized.rules[3], secrets, sanitized.rules),
+    ).toBeTruthy();
+    expect(
+      getRuleConfigWarning(sanitized.rules[4], secrets, sanitized.rules),
+    ).toBeTruthy();
   });
 
   it("renders rule groups collapsed by default in Settings tab", () => {

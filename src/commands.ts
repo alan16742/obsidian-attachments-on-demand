@@ -69,7 +69,8 @@ function formatOutcomeNotice(
   failedCount: number,
 ): string {
   const parts = [t(verbKey, { count: okCount })];
-  if (failedCount > 0) parts.push(t("action.outcome.failed", { count: failedCount }));
+  if (failedCount > 0)
+    parts.push(t("action.outcome.failed", { count: failedCount }));
   return t("action.outcome", { parts: parts.join(", ") });
 }
 
@@ -959,7 +960,8 @@ export class PluginActions {
 
     const ok = await this.confirmRemoteDeletion({
       targetPaths: targets.map((t) => t.file.path),
-      busyCount: targets.filter((t) => this.isPathProtected(t.file.path)).length,
+      busyCount: targets.filter((t) => this.isPathProtected(t.file.path))
+        .length,
       busyMessage: (n) => tn("action.delete.busy", n),
       title: singleSubfolder
         ? t("action.delete.folderTitle", { name: singleSubfolder.folder.name })
@@ -1029,7 +1031,8 @@ export class PluginActions {
 
     const ok = await this.confirmRemoteDeletion({
       targetPaths: entries.map((e) => e.oldPath),
-      busyCount: entries.filter((e) => uploader.isPathPending(e.newPath)).length,
+      busyCount: entries.filter((e) => uploader.isPathPending(e.newPath))
+        .length,
       busyMessage: (n) => tn("action.staleDelete.busy", n),
       extraDanger:
         outsideCount > 0
@@ -1075,11 +1078,31 @@ export class PluginActions {
 
   registerCommands(plugin: Plugin): void {
     const defs: Array<[string, string, () => unknown]> = [
-      ["refresh-all-placeholders", t("command.refreshAllPlaceholders"), () => this.refreshAllPlaceholders()],
-      ["upload-non-conflicting-files", t("command.uploadNonConflictingFiles"), () => this.uploadNonConflictingFiles()],
-      ["clear-pending-uploads", t("command.clearPendingUploads"), () => this.clearPendingUploads()],
-      ["open-conflicts-panel", t("command.openConflictsPanel"), () => this.openConflictsPanel()],
-      ["dehydrate-all-folders", t("command.dehydrateAllFolders"), () => this.dehydrateAll()],
+      [
+        "refresh-all-placeholders",
+        t("command.refreshAllPlaceholders"),
+        () => this.refreshAllPlaceholders(),
+      ],
+      [
+        "upload-non-conflicting-files",
+        t("command.uploadNonConflictingFiles"),
+        () => this.uploadNonConflictingFiles(),
+      ],
+      [
+        "clear-pending-uploads",
+        t("command.clearPendingUploads"),
+        () => this.clearPendingUploads(),
+      ],
+      [
+        "open-conflicts-panel",
+        t("command.openConflictsPanel"),
+        () => this.openConflictsPanel(),
+      ],
+      [
+        "dehydrate-all-folders",
+        t("command.dehydrateAllFolders"),
+        () => this.dehydrateAll(),
+      ],
     ];
     for (const [id, name, run] of defs) {
       plugin.addCommand({ id, name, callback: () => void run() });

@@ -113,7 +113,9 @@ export async function tryOpenListMultipartUpload(
   }
 
   if (initEnv.code !== 200) {
-    if (isOpenListMultipartUnsupported(initStatus, initEnv.code, initEnv.message)) {
+    if (
+      isOpenListMultipartUnsupported(initStatus, initEnv.code, initEnv.message)
+    ) {
       ctx.log?.(
         `OpenList multipart upload unavailable (${initEnv.code}: ${initEnv.message}); falling back to PUT /api/fs/put`,
       );
@@ -148,7 +150,8 @@ export async function tryOpenListMultipartUpload(
       ? Math.floor(initEnv.data.chunk_size)
       : requestedChunkSize;
   const totalChunks =
-    typeof initEnv.data?.total_chunks === "number" && initEnv.data.total_chunks > 0
+    typeof initEnv.data?.total_chunks === "number" &&
+    initEnv.data.total_chunks > 0
       ? Math.floor(initEnv.data.total_chunks)
       : Math.ceil(body.byteLength / effectiveChunkSize);
   const concurrency = Math.max(1, Math.floor(multipart.chunkConcurrency ?? 3));

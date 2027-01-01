@@ -86,9 +86,7 @@ describe("OpenList rule config & URL helpers", () => {
       "Incomplete rule: please fill in the required (*) fields.",
     );
     expect(getRuleConfigWarning(sampleRule, sampleSecrets)).toBeNull();
-    expect(
-      getRuleConfigWarning(sampleRule, createMapSecretResolver({})),
-    ).toBe(
+    expect(getRuleConfigWarning(sampleRule, createMapSecretResolver({}))).toBe(
       "Incomplete rule: please fill in the required (*) fields.",
     );
 
@@ -154,7 +152,9 @@ describe("OpenListProvider", () => {
 
   it("handles statObject via /api/fs/get including HTTP 200 error envelopes", async () => {
     const requestFn = async (req: RequestUrlParam) => {
-      const body = JSON.parse(new TextDecoder().decode(req.body as ArrayBuffer));
+      const body = JSON.parse(
+        new TextDecoder().decode(req.body as ArrayBuffer),
+      );
       expect(req.url).toBe("https://openlist.example.com/api/fs/get");
       expect(req.headers?.Authorization).toBe(TEST_TOKEN);
       if (body.path === "/od/Attachments/a.png") {
@@ -224,7 +224,9 @@ describe("OpenListProvider", () => {
   it("lists recursively with refresh: false, pagination, and fail-closed errors", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const requestFn = async (req: RequestUrlParam) => {
-      const body = JSON.parse(new TextDecoder().decode(req.body as ArrayBuffer));
+      const body = JSON.parse(
+        new TextDecoder().decode(req.body as ArrayBuffer),
+      );
       requests.push(body);
       if (body.path === "/od/Attachments" && body.page === 1) {
         return jsonRes({
@@ -351,10 +353,7 @@ describe("OpenListProvider", () => {
       },
     );
     expect(res.remoteVersion).toBe("size:4");
-    expect(calls).toEqual([
-      "POST /api/fs/multipart/init",
-      "PUT /api/fs/put",
-    ]);
+    expect(calls).toEqual(["POST /api/fs/multipart/init", "PUT /api/fs/put"]);
   });
 
   it("uploads via multipart/init -> concurrent chunks -> complete and aborts on failure", async () => {
@@ -400,16 +399,11 @@ describe("OpenListProvider", () => {
       return jsonRes({ code: 500, message: "unexpected", data: null });
     };
 
-    const res = await openListProvider.putObject(
-      sampleRule,
-      "big.mp4",
-      body,
-      {
-        requestFn: okRequestFn,
-        secrets: sampleSecrets,
-        multipart: { chunkSizeBytes: 1024 * 1024, chunkConcurrency: 2 },
-      },
-    );
+    const res = await openListProvider.putObject(sampleRule, "big.mp4", body, {
+      requestFn: okRequestFn,
+      secrets: sampleSecrets,
+      multipart: { chunkSizeBytes: 1024 * 1024, chunkConcurrency: 2 },
+    });
     expect(completed).toBe(true);
     expect(chunkIndices.sort()).toEqual([0, 1, 2]);
     expect(res.remoteVersion).toBe(`size:${size}`);

@@ -1,11 +1,14 @@
-import { TFile, TFolder, type App, type TAbstractFile, type Vault } from "obsidian";
+import {
+  TFile,
+  TFolder,
+  type App,
+  type TAbstractFile,
+  type Vault,
+} from "obsidian";
 import { errorMessage, findStrictSubfolderRule } from "../core/rules";
 import { removeVaultItem } from "../core/vault";
 import type { SecretResolver } from "../core/secrets";
-import type {
-  AttachmentsOnDemandSettings,
-  FolderRule,
-} from "../core/types";
+import type { AttachmentsOnDemandSettings, FolderRule } from "../core/types";
 import {
   collectRuleTargetsFromSelection,
   getProviderForRule,
@@ -93,10 +96,7 @@ export function countReferencingNotes(
   return count;
 }
 
-async function removeEmptyFolderTree(
-  app: App,
-  folder: TFolder,
-): Promise<void> {
+async function removeEmptyFolderTree(app: App, folder: TFolder): Promise<void> {
   const children = Array.isArray(folder.children) ? [...folder.children] : [];
   for (const child of children) {
     if (child instanceof TFolder) {

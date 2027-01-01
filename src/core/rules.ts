@@ -399,7 +399,11 @@ export function isMatchedSubfolderRoot(
   const parsed = parseRuleFolder(rule.localFolder);
   if (!parsed || parsed.kind !== "subfolder") return false;
   const normalized = normalizeFolder(folderPath);
-  if (!normalized || normalized.startsWith("./") || isInsideTempDir(normalized)) {
+  if (
+    !normalized ||
+    normalized.startsWith("./") ||
+    isInsideTempDir(normalized)
+  ) {
     return false;
   }
   return (
@@ -532,7 +536,11 @@ export function findMatchingRuleForFolder(
   rules: FolderRule[],
 ): FolderRule | null {
   const normalized = normalizeFolder(folderPath);
-  if (!normalized || normalized.startsWith("./") || isInsideTempDir(normalized)) {
+  if (
+    !normalized ||
+    normalized.startsWith("./") ||
+    isInsideTempDir(normalized)
+  ) {
     return null;
   }
   return findMatchingRule(`${normalized}/_`, rules)?.rule ?? null;
@@ -551,7 +559,11 @@ export function findStrictSubfolderRule(
   rules: FolderRule[],
 ): { rule: FolderRule; relativePath: string } | null {
   const normalized = normalizeFolder(folderPath);
-  if (!normalized || normalized.startsWith("./") || isInsideTempDir(normalized)) {
+  if (
+    !normalized ||
+    normalized.startsWith("./") ||
+    isInsideTempDir(normalized)
+  ) {
     return null;
   }
   const bestRule = findMatchingRuleForFolder(normalized, rules);

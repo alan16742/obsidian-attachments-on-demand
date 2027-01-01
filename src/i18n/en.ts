@@ -205,8 +205,7 @@ export const en = {
     "Send HTTP basic auth credentials (can be combined with custom headers).",
   "settings.webdav.username.name": "Username",
   "settings.webdav.password.name": "Password",
-  "settings.webdav.password.desc":
-    "Stored in Obsidian SecretStorage.",
+  "settings.webdav.password.desc": "Stored in Obsidian SecretStorage.",
 
   // S3 fields
   "settings.s3.endpoint.name": "Endpoint URL",
@@ -221,8 +220,7 @@ export const en = {
   "settings.s3.accessKeyId.desc":
     "Requires list/read permissions (plus write/delete if uploads are enabled).",
   "settings.s3.secretAccessKey.name": "Secret access key",
-  "settings.s3.secretAccessKey.desc":
-    "Stored in Obsidian SecretStorage.",
+  "settings.s3.secretAccessKey.desc": "Stored in Obsidian SecretStorage.",
   "settings.s3.sessionToken.name": "Session token (optional)",
   "settings.s3.sessionToken.desc":
     "Optional STS token stored in Obsidian SecretStorage.",
@@ -265,8 +263,7 @@ export const en = {
     "Attachments on-demand: no enabled folder mapping rules.",
   "action.collisionRenamed":
     'Attachments On-Demand: "{oldName}" already exists on remote. Renamed local copy to "{newName}" and restored 0-byte placeholder. Click to open.',
-  "action.ruleDisabled":
-    'Attachments On-Demand ("{label}"): rule is disabled.',
+  "action.ruleDisabled": 'Attachments On-Demand ("{label}"): rule is disabled.',
   "action.refreshingRule":
     'Attachments On-Demand: refreshing placeholders for "{label}"...',
   "action.refreshInProgress":
@@ -315,8 +312,7 @@ export const en = {
     "Connected ({count} top-level object visible).",
   "action.testConnection.ok.other":
     "Connected ({count} top-level objects visible).",
-  "action.downloaded":
-    'Attachments On-Demand: downloaded "{name}".',
+  "action.downloaded": 'Attachments On-Demand: downloaded "{name}".',
   "action.downloadedFromRemote":
     'Attachments On-Demand: downloaded "{name}" from remote.',
   "action.downloadFailed":
@@ -329,8 +325,7 @@ export const en = {
   "action.noMatchingRule":
     "Attachments on-demand: no enabled rule matches this file.",
   "action.clipboardUnavailable": "Clipboard API unavailable",
-  "action.copiedUrl":
-    'Attachments On-Demand: copied remote URL for "{name}".',
+  "action.copiedUrl": 'Attachments On-Demand: copied remote URL for "{name}".',
   "action.copyUrlFailed":
     "Attachments On-Demand: failed to copy URL ({error}).",
   "action.upload.skippedPending": "{count} already queued or uploading",
@@ -396,8 +391,7 @@ export const en = {
   "action.delete.progress":
     "Attachments On-Demand: deleting {count} files from remote and local...",
   "action.delete.remoteFailure.one": "{count} remote failure (kept locally)",
-  "action.delete.remoteFailure.other":
-    "{count} remote failures (kept locally)",
+  "action.delete.remoteFailure.other": "{count} remote failures (kept locally)",
   "action.delete.localFailure.one": "{count} local failure",
   "action.delete.localFailure.other": "{count} local failures",
   "action.delete.done.one":

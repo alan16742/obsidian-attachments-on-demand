@@ -235,7 +235,8 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     expect(sentinel.startsWith("blob:")).toBe(true);
 
     await waitUntil(
-      () => hydrator.getStats().pending === 0 && hydrator.getStats().failed === 1,
+      () =>
+        hydrator.getStats().pending === 0 && hydrator.getStats().failed === 1,
     );
     expect(file.stat.size).toBe(0);
     expect(hydrator.isCandidate(file)).toBe(false);
@@ -648,7 +649,8 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     // Hydrating fresh.jpg triggers async eviction (old-managed 600K + fresh 600K = 1.2 MiB > 1 MiB).
     hydrator.interceptGetResourcePath(freshFile, orig);
     await waitUntil(
-      () => hydrator.getStats().pending === 0 && freshFile.stat.size === size600K,
+      () =>
+        hydrator.getStats().pending === 0 && freshFile.stat.size === size600K,
     );
     await hydrator.enforceCacheLimit(undefined, { respectGracePeriod: true });
 
@@ -710,7 +712,9 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     edited.stat.mtime += 500;
     hydrator.onFileModified(edited);
     expect(hydrator.getManagedEntries().has(edited.path)).toBe(true);
-    expect(hydrator.getBaseline(edited.path)?.mtime).not.toBe(edited.stat.mtime);
+    expect(hydrator.getBaseline(edited.path)?.mtime).not.toBe(
+      edited.stat.mtime,
+    );
 
     // 3. Offline deletion is pruned by startup reconcileManagedCache(); offline edit keeps baseline.
     tfiles.delete("_ignore/assets/deleted-offline.jpg");
@@ -725,9 +729,9 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     ).toBe(false);
     expect(hydrator.getManagedEntries().has(replaced.path)).toBe(true);
     expect(hydrator.getBaseline(replaced.path)?.size).toBe(size700K);
-    expect(hydrator.getManagedEntries().has("_ignore/assets/remapped.jpg")).toBe(
-      true,
-    );
+    expect(
+      hydrator.getManagedEntries().has("_ignore/assets/remapped.jpg"),
+    ).toBe(true);
 
     // 4. Changing the rule's remoteBaseUrl invalidates old managed entries on reconcile/eviction.
     hydrator.updateSettings({
@@ -1012,8 +1016,7 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
         };
       }
     ).workspace = {
-      iterateAllLeaves: (cb) =>
-        cb({ view: { containerEl: popoutDoc.body } }),
+      iterateAllLeaves: (cb) => cb({ view: { containerEl: popoutDoc.body } }),
     };
 
     const hydrator = new PlaceholderHydrator(
@@ -1139,8 +1142,12 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     // Anonymous WebDAV video (with or without customHeaders) resolves direct URL without downloading
     const anonVideo = tfiles.get("_ignore/assets/clip.mp4")!;
     const customVideo = tfiles.get("_ignore/custom/clip.mp4")!;
-    expect(hydrator.interceptGetResourcePath(anonVideo, orig).startsWith("blob:")).toBe(true);
-    expect(hydrator.interceptGetResourcePath(customVideo, orig).startsWith("blob:")).toBe(true);
+    expect(
+      hydrator.interceptGetResourcePath(anonVideo, orig).startsWith("blob:"),
+    ).toBe(true);
+    expect(
+      hydrator.interceptGetResourcePath(customVideo, orig).startsWith("blob:"),
+    ).toBe(true);
     await waitUntil(() => hydrator.getStats().pending === 0);
 
     expect(hydrator.interceptGetResourcePath(anonVideo, orig)).toBe(
@@ -1155,12 +1162,16 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
 
     // Unselected category (image) still downloads locally
     const anonImg = tfiles.get("_ignore/assets/pic.jpg")!;
-    expect(hydrator.interceptGetResourcePath(anonImg, orig).startsWith("blob:")).toBe(true);
+    expect(
+      hydrator.interceptGetResourcePath(anonImg, orig).startsWith("blob:"),
+    ).toBe(true);
     await waitUntil(() => anonImg.stat.size === 64);
 
     // Basic Auth WebDAV falls back to local download
     const privVideo = tfiles.get("_ignore/priv/clip.mp4")!;
-    expect(hydrator.interceptGetResourcePath(privVideo, orig).startsWith("blob:")).toBe(true);
+    expect(
+      hydrator.interceptGetResourcePath(privVideo, orig).startsWith("blob:"),
+    ).toBe(true);
     await waitUntil(() => privVideo.stat.size === 64);
 
     expect(requestedUrls).toEqual([
@@ -1185,7 +1196,12 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
         const json = {
           code: 200,
           message: "success",
-          data: { name: "demo.mp4", size: 512, is_dir: false, sign: "sig-abc:0" },
+          data: {
+            name: "demo.mp4",
+            size: 512,
+            is_dir: false,
+            sign: "sig-abc:0",
+          },
         };
         return {
           status: 200,
@@ -1235,7 +1251,9 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
       cb({ view: { containerEl: { ownerDocument: fakeDoc } } });
 
     const orig = (f: TFile) => `app://local/${f.path}?${f.stat.mtime}`;
-    (app.vault as unknown as { getResourcePath: (f: TFile) => string }).getResourcePath = orig;
+    (
+      app.vault as unknown as { getResourcePath: (f: TFile) => string }
+    ).getResourcePath = orig;
 
     const openListRule: FolderRule = {
       id: "ol-1",
@@ -1274,7 +1292,9 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     expect(apiGetCalls).toBe(1);
 
     // Cached lookup returns synchronously without calling /api/fs/get again
-    expect(hydrator.interceptGetResourcePath(videoFile, orig)).toBe(expectedDirect);
+    expect(hydrator.interceptGetResourcePath(videoFile, orig)).toBe(
+      expectedDirect,
+    );
     expect(apiGetCalls).toBe(1);
 
     // Manual download hydrates file to disk, invalidates direct URL cache, and updates live DOM
@@ -1282,7 +1302,9 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     expect(dl.ok).toBe(true);
     expect(videoFile.stat.size).toBe(512);
     expect(currentSrc).toBe(`${orig(videoFile)}#t=12`);
-    expect(hydrator.interceptGetResourcePath(videoFile, orig)).toBe(orig(videoFile));
+    expect(hydrator.interceptGetResourcePath(videoFile, orig)).toBe(
+      orig(videoFile),
+    );
 
     await hydrator.destroy();
   });
@@ -1342,22 +1364,34 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     const orig = (f: TFile) => `app://local/${f.path}`;
 
     const videoFile = tfiles.get("_ignore/s3/movie.mp4")!;
-    expect(hydrator.interceptGetResourcePath(videoFile, orig).startsWith("blob:")).toBe(true);
+    expect(
+      hydrator.interceptGetResourcePath(videoFile, orig).startsWith("blob:"),
+    ).toBe(true);
     await waitUntil(() => hydrator.getStats().pending === 0);
 
     const presignedVideo = hydrator.interceptGetResourcePath(videoFile, orig);
     const parsedVideo = new URL(presignedVideo);
     expect(parsedVideo.pathname).toBe("/media-bkt/vault/movie.mp4");
-    expect(parsedVideo.searchParams.get("X-Amz-Algorithm")).toBe("AWS4-HMAC-SHA256");
+    expect(parsedVideo.searchParams.get("X-Amz-Algorithm")).toBe(
+      "AWS4-HMAC-SHA256",
+    );
     expect(parsedVideo.searchParams.get("X-Amz-SignedHeaders")).toBe("host");
     expect(parsedVideo.searchParams.get("X-Amz-Expires")).toBe("86400");
-    expect(parsedVideo.searchParams.get("X-Amz-Signature")).toMatch(/^[0-9a-f]{64}$/);
+    expect(parsedVideo.searchParams.get("X-Amz-Signature")).toMatch(
+      /^[0-9a-f]{64}$/,
+    );
     expect(videoFile.stat.size).toBe(0);
 
     // PDF direct link caches URL and triggers one PDF view refresh
-    expect(hydrator.interceptGetResourcePath(pdfFile, orig).startsWith("blob:")).toBe(true);
-    await waitUntil(() => hydrator.getStats().pending === 0 && pdfReloads === 1);
-    expect(hydrator.interceptGetResourcePath(pdfFile, orig)).toContain("X-Amz-Signature=");
+    expect(
+      hydrator.interceptGetResourcePath(pdfFile, orig).startsWith("blob:"),
+    ).toBe(true);
+    await waitUntil(
+      () => hydrator.getStats().pending === 0 && pdfReloads === 1,
+    );
+    expect(hydrator.interceptGetResourcePath(pdfFile, orig)).toContain(
+      "X-Amz-Signature=",
+    );
 
     await hydrator.destroy();
   });
@@ -1466,10 +1500,14 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     // Multi-file and folder menus show matching Download labels
     missingFile.stat.size = 0;
     const multiMenu = collectMenu([missingFile, readyFile]);
-    expect(multiMenu.some((e) => e.title === "AOD: Download 2 files")).toBe(true);
+    expect(multiMenu.some((e) => e.title === "AOD: Download 2 files")).toBe(
+      true,
+    );
 
     const folderMenu = collectMenu([new TFolder("_ignore/assets")]);
-    expect(folderMenu.some((e) => e.title === "AOD: Download folder")).toBe(true);
+    expect(folderMenu.some((e) => e.title === "AOD: Download folder")).toBe(
+      true,
+    );
 
     await hydrator.destroy();
   });

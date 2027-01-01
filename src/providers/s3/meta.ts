@@ -1,7 +1,4 @@
-import {
-  normalizeBaseUrl,
-  trimSlashes,
-} from "../../core/rules";
+import { normalizeBaseUrl, trimSlashes } from "../../core/rules";
 import type { S3Rule } from "../../core/types";
 import { t } from "../../i18n";
 import {

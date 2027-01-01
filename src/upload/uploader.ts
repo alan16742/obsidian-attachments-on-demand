@@ -427,7 +427,9 @@ export class AttachmentUploader {
 
   private updateStaleLinksOnRename(oldPath: string, newPath: string): void {
     let changed = false;
-    for (const [key, entry] of Array.from(this.staleRemoteCopies.map.entries())) {
+    for (const [key, entry] of Array.from(
+      this.staleRemoteCopies.map.entries(),
+    )) {
       if (entry.newPath !== oldPath) continue;
       if (entry.oldPath === newPath) {
         this.staleRemoteCopies.delete(key, false);
@@ -768,21 +770,26 @@ export class AttachmentUploader {
       if (this.destroyed) return "cancelled";
       await this.limiter.acquire();
       try {
-        const result = await executeUploadTask(this.taskContext, path, options, {
-          onActivePathAdded: (extraPath) => {
-            trackedPaths.add(extraPath);
-            this.uploadsProgress.finish(path);
-            this.uploadsProgress.start(extraPath);
-            if (!this.activeUploads.has(extraPath)) {
-              this.activeUploads.set(extraPath, task);
-            }
+        const result = await executeUploadTask(
+          this.taskContext,
+          path,
+          options,
+          {
+            onActivePathAdded: (extraPath) => {
+              trackedPaths.add(extraPath);
+              this.uploadsProgress.finish(path);
+              this.uploadsProgress.start(extraPath);
+              if (!this.activeUploads.has(extraPath)) {
+                this.activeUploads.set(extraPath, task);
+              }
+            },
+            onUploadProgress: (p, uploadedBytes, totalBytes) => {
+              if (!this.destroyed && uploadedBytes > 0) {
+                this.uploadsProgress.update(p, uploadedBytes, totalBytes);
+              }
+            },
           },
-          onUploadProgress: (p, uploadedBytes, totalBytes) => {
-            if (!this.destroyed && uploadedBytes > 0) {
-              this.uploadsProgress.update(p, uploadedBytes, totalBytes);
-            }
-          },
-        });
+        );
         if (result.resolvedConflictPath) {
           this.clearConflict(result.resolvedConflictPath);
         }

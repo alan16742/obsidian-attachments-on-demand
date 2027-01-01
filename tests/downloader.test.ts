@@ -5,7 +5,10 @@ import { cleanupTempDir, downloadAndHydrateFile } from "../src/download";
 import { getTempDirForFile } from "../src/download/downloader";
 import { createMapSecretResolver } from "../src/core/secrets";
 import { DEFAULT_SETTINGS } from "../src/core/settings";
-import type { AttachmentsOnDemandSettings, FolderRule } from "../src/core/types";
+import type {
+  AttachmentsOnDemandSettings,
+  FolderRule,
+} from "../src/core/types";
 
 const testSecrets = createMapSecretResolver({
   "webdav-pass": "secret",
@@ -327,7 +330,11 @@ describe("downloadAndHydrateFile", () => {
       testRule,
       {
         vault,
-        settings: { ...DEFAULT_SETTINGS, chunkSizeMB: 0.25, chunkConcurrency: 2 },
+        settings: {
+          ...DEFAULT_SETTINGS,
+          chunkSizeMB: 0.25,
+          chunkConcurrency: 2,
+        },
         isCancelled: () => false,
         log: () => {},
         onProgress: (p) => progressEvents.push(p.downloadedBytes),
@@ -429,7 +436,11 @@ describe("downloadAndHydrateFile", () => {
       testRule,
       {
         vault,
-        settings: { ...DEFAULT_SETTINGS, chunkSizeMB: 0.25, chunkConcurrency: 1 },
+        settings: {
+          ...DEFAULT_SETTINGS,
+          chunkSizeMB: 0.25,
+          chunkConcurrency: 1,
+        },
         isCancelled: () => false,
         log: () => {},
         requestFn: server,
@@ -509,7 +520,11 @@ describe("downloadAndHydrateFile", () => {
         testRule,
         {
           vault,
-          settings: { ...DEFAULT_SETTINGS, chunkSizeMB: 0.25, chunkConcurrency: 2 },
+          settings: {
+            ...DEFAULT_SETTINGS,
+            chunkSizeMB: 0.25,
+            chunkConcurrency: 2,
+          },
           isCancelled: () => false,
           log: () => {},
           requestFn: badRangeServer,

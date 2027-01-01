@@ -6,11 +6,7 @@ import {
   TransferCancelledError,
   type ObjectTransferContext,
 } from "../providers";
-import {
-  baseName,
-  buildRemoteVersion,
-  errorMessage,
-} from "../core/rules";
+import { baseName, buildRemoteVersion, errorMessage } from "../core/rules";
 import type { SecretResolver } from "../core/secrets";
 import type { LruManagedEntry, UploadQueueStore } from "../storage";
 import type { AttachmentsOnDemandSettings } from "../core/types";
@@ -21,7 +17,11 @@ import {
   resolveLocalCollisionRename,
 } from "./conflict";
 import type { RemoteExistenceResolver } from "./remote-existence";
-import type { ConflictRecord, PendingUploadRecord, UploadStatus } from "./types";
+import type {
+  ConflictRecord,
+  PendingUploadRecord,
+  UploadStatus,
+} from "./types";
 
 export interface UploadedFileMetadata {
   path: string;

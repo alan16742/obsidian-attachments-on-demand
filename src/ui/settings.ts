@@ -68,7 +68,10 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
         searchable: false,
         render: (setting: Setting) => {
           setting.settingEl.empty();
-          setting.settingEl.addClass("aod-setting-def-host", "aod-warning-host");
+          setting.settingEl.addClass(
+            "aod-setting-def-host",
+            "aod-warning-host",
+          );
           setting.settingEl
             .createDiv({ cls: "aod-warning-box" })
             .setText(t("settings.syncWarning"));
@@ -114,8 +117,13 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           .setButtonText(t("settings.addRule"))
           .setCta()
           .onClick(async () => {
-            const usedIds = new Set(this.plugin.settings.rules.map((r) => r.id));
-            const newRule = createDefaultRule("webdav", generateRuleId(usedIds));
+            const usedIds = new Set(
+              this.plugin.settings.rules.map((r) => r.id),
+            );
+            const newRule = createDefaultRule(
+              "webdav",
+              generateRuleId(usedIds),
+            );
             this.plugin.settings.rules.push(newRule);
             this.ruleSettings.expandRule(newRule.id);
             await this.plugin.saveSettings();
@@ -177,9 +185,10 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           const next = new Set(this.plugin.settings.directLinkCategories);
           if (checkbox.checked) next.add(category.id);
           else next.delete(category.id);
-          this.plugin.settings.directLinkCategories = DIRECT_LINK_CATEGORIES.map(
-            (c) => c.id,
-          ).filter((id) => next.has(id));
+          this.plugin.settings.directLinkCategories =
+            DIRECT_LINK_CATEGORIES.map((c) => c.id).filter((id) =>
+              next.has(id),
+            );
           void this.plugin.saveSettings();
         });
       }
@@ -231,7 +240,13 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
       });
     }
 
-    this.configureNumericInput(setting, spec.name(), desc, key, spec.emptyValue);
+    this.configureNumericInput(
+      setting,
+      spec.name(),
+      desc,
+      key,
+      spec.emptyValue,
+    );
     if (key === "maxLocalCacheMB") {
       setting.addButton((btn) =>
         btn.setButtonText(t("settings.maxCache.trimNow")).onClick(async () => {

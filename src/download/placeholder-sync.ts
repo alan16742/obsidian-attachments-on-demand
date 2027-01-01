@@ -9,10 +9,7 @@ import {
   parseRuleFolder,
 } from "../core/rules";
 import { removeVaultItem } from "../core/vault";
-import {
-  EMPTY_SECRET_RESOLVER,
-  type SecretResolver,
-} from "../core/secrets";
+import { EMPTY_SECRET_RESOLVER, type SecretResolver } from "../core/secrets";
 import type { FolderRule, SyncRuleSummary } from "../core/types";
 import {
   withOptionalSuppression,

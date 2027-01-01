@@ -198,7 +198,8 @@ function buildCollisionRenameTarget(
     ts = nowMs;
   } else {
     const rawNow = Date.now();
-    ts = rawNow > lastCollisionTimestampMs ? rawNow : lastCollisionTimestampMs + 1;
+    ts =
+      rawNow > lastCollisionTimestampMs ? rawNow : lastCollisionTimestampMs + 1;
     lastCollisionTimestampMs = ts;
   }
 
@@ -311,7 +312,8 @@ export async function resolveLocalCollisionRename(
   }
 
   const movedAbstract = ctx.app.vault.getAbstractFileByPath(newPath);
-  const movedFile = movedAbstract instanceof TFile ? movedAbstract : currentFile;
+  const movedFile =
+    movedAbstract instanceof TFile ? movedAbstract : currentFile;
 
   ctx.log(
     `Resolved remote name collision: renamed "${oldPath}" -> "${newPath}" and restored 0-byte placeholder`,

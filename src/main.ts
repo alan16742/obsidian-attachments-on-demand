@@ -188,7 +188,8 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
   }
 
   private async loadSettings(): Promise<void> {
-    const loaded = (await this.loadData()) as Partial<AttachmentsOnDemandSettings> | null;
+    const loaded =
+      (await this.loadData()) as Partial<AttachmentsOnDemandSettings> | null;
     this.settings = sanitizeSettings(loaded);
   }
 
@@ -221,7 +222,9 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
 
   private forEachConflictsView(fn: (view: ConflictsView) => void): void {
     if (this.unloading) return;
-    for (const leaf of this.app.workspace.getLeavesOfType(CONFLICTS_VIEW_TYPE)) {
+    for (const leaf of this.app.workspace.getLeavesOfType(
+      CONFLICTS_VIEW_TYPE,
+    )) {
       if (leaf.view instanceof ConflictsView) fn(leaf.view);
     }
   }

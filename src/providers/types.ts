@@ -54,7 +54,12 @@ export interface RemoteListResult {
 }
 
 export type RemoteObjectStat =
-  | { exists: true; contentLength?: number; etag?: string; lastModified?: string }
+  | {
+      exists: true;
+      contentLength?: number;
+      etag?: string;
+      lastModified?: string;
+    }
   | { exists: false };
 
 export interface ObjectTransferContext {
@@ -82,7 +87,10 @@ export interface PutObjectOptions extends ObjectTransferContext {
    */
   multipart?: MultipartUploadConfig;
   /** Optional progress callback invoked as multipart chunks complete. */
-  onProgress?: (progress: { uploadedBytes: number; totalBytes: number }) => void;
+  onProgress?: (progress: {
+    uploadedBytes: number;
+    totalBytes: number;
+  }) => void;
 }
 
 export interface DirectoryListContext extends ObjectTransferContext {

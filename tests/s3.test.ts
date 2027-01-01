@@ -190,9 +190,7 @@ describe("S3 URL building & key helpers", () => {
     expect(buildS3BucketBaseUrl(baseS3Rule)).toBe(
       "http://127.0.0.1:9000/my-bucket",
     );
-    expect(
-      buildS3ObjectUrl(baseS3Rule, "pics/12月 (1) + a!b'c*d.jpg"),
-    ).toBe(
+    expect(buildS3ObjectUrl(baseS3Rule, "pics/12月 (1) + a!b'c*d.jpg")).toBe(
       "http://127.0.0.1:9000/my-bucket/vault/assets/pics/12%E6%9C%88%20%281%29%20%2B%20a%21b%27c%2Ad.jpg",
     );
     expect(buildS3ListUrl(baseS3Rule, { continuationToken: "tok/1+2=" })).toBe(
@@ -225,9 +223,7 @@ describe("S3 URL building & key helpers", () => {
       "https://storage.example.com/s3-gateway/my-bucket",
     );
 
-    expect(encodeS3PathSegments("a/b #1?2/c.jpg")).toBe(
-      "a/b%20%231%3F2/c.jpg",
-    );
+    expect(encodeS3PathSegments("a/b #1?2/c.jpg")).toBe("a/b%20%231%3F2/c.jpg");
   });
 
   it("extracts safe relative paths and rejects folder markers, out-of-prefix keys, and traversal", () => {
@@ -244,7 +240,10 @@ describe("S3 URL building & key helpers", () => {
       extractRelativePathFromS3Key("vault/assets_other/1.jpg", "vault/assets"),
     ).toBeNull();
     expect(
-      extractRelativePathFromS3Key("vault/assets/../secret.jpg", "vault/assets"),
+      extractRelativePathFromS3Key(
+        "vault/assets/../secret.jpg",
+        "vault/assets",
+      ),
     ).toBeNull();
     expect(
       extractRelativePathFromS3Key("vault/assets/a\\b.jpg", "vault/assets"),
@@ -428,9 +427,9 @@ describe("S3 ListObjectsV2 XML parsing", () => {
 
   it("throws on malformed XML, empty body, HTML pages, and S3 Error responses", () => {
     expect(() => parseListObjectsV2Xml("")).toThrow(/Empty/);
-    expect(() => parseListObjectsV2Xml("<html><body>502</body></html>")).toThrow(
-      /Invalid/,
-    );
+    expect(() =>
+      parseListObjectsV2Xml("<html><body>502</body></html>"),
+    ).toThrow(/Invalid/);
     expect(() =>
       parseListObjectsV2Xml("<ListBucketResult><Contents><Key>a.jpg</Key>"),
     ).toThrow(/Invalid/);
@@ -475,7 +474,8 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       req: RequestUrlParam,
     ): Promise<RequestUrlResponse> => {
       expect(req.headers?.Authorization).toMatch(/^AWS4-HMAC-SHA256 /);
-      const token = new URL(req.url).searchParams.get("continuation-token") ?? "";
+      const token =
+        new URL(req.url).searchParams.get("continuation-token") ?? "";
       return {
         status: 200,
         headers: { "content-type": "application/xml" },
@@ -567,13 +567,18 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       json: null,
     });
 
-    const s1 = await syncPlaceholdersForRule(vault, baseS3Rule, ["jpg", "png"], {
-      requestFn: missingTokenFn,
-      secrets: baseS3Secrets,
-      onLocalOnlyFile: () => {
-        throw new Error("should not report local-only on incomplete list");
+    const s1 = await syncPlaceholdersForRule(
+      vault,
+      baseS3Rule,
+      ["jpg", "png"],
+      {
+        requestFn: missingTokenFn,
+        secrets: baseS3Secrets,
+        onLocalOnlyFile: () => {
+          throw new Error("should not report local-only on incomplete list");
+        },
       },
-    });
+    );
     expect(s1.errors.length).toBe(1);
     expect(s1.removedPlaceholders).toBe(0);
     expect(s1.localOnlyFiles).toBe(0);
@@ -602,14 +607,19 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       };
     };
 
-    const s2 = await syncPlaceholdersForRule(vault, baseS3Rule, ["jpg", "png"], {
-      requestFn: failPage2Fn,
-      secrets: baseS3Secrets,
-      retryDelayBaseMs: 0,
-      onLocalOnlyFile: () => {
-        throw new Error("should not report local-only on page 2 failure");
+    const s2 = await syncPlaceholdersForRule(
+      vault,
+      baseS3Rule,
+      ["jpg", "png"],
+      {
+        requestFn: failPage2Fn,
+        secrets: baseS3Secrets,
+        retryDelayBaseMs: 0,
+        onLocalOnlyFile: () => {
+          throw new Error("should not report local-only on page 2 failure");
+        },
       },
-    });
+    );
     expect(s2.errors.length).toBe(1);
     expect(s2.removedPlaceholders).toBe(0);
     expect(s2.localOnlyFiles).toBe(0);
@@ -637,8 +647,7 @@ describe("S3Provider pagination, sync safety & credential redaction", () => {
       {
         requestFn: throwingRequestFn,
         secrets: baseS3Secrets,
-        log: (msg, ...args) =>
-          logs.push([msg, ...args.map(String)].join(" ")),
+        log: (msg, ...args) => logs.push([msg, ...args.map(String)].join(" ")),
       },
     );
 
@@ -672,7 +681,9 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
       seenRanges.push(range);
 
       // Verify SigV4 SignedHeaders includes range, host, x-amz-content-sha256, x-amz-date
-      expect(auth).toContain("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date");
+      expect(auth).toContain(
+        "SignedHeaders=host;range;x-amz-content-sha256;x-amz-date",
+      );
       expect(req.headers?.["X-Amz-Content-Sha256"]).toBe(EMPTY_PAYLOAD_SHA256);
 
       const m = /^bytes=(\d+)-(\d+)$/.exec(range);
@@ -810,17 +821,20 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
     const seenUrls: string[] = [];
 
     // 1. Exact key match (ignores neighbor prefix key like photo.jpg.bak)
-    const neighborOnly = await s3Provider.statObject(baseS3Rule, "pics/photo.jpg", {
-      secrets: baseS3Secrets,
-      retryDelayBaseMs: 0,
-      requestFn: async (req): Promise<RequestUrlResponse> => {
-        seenUrls.push(req.url);
-        expect(req.method).toBe("GET");
-        expect(req.headers?.Authorization).toMatch(/^AWS4-HMAC-SHA256 /);
-        return {
-          status: 200,
-          headers: {},
-          text: `<?xml version="1.0" encoding="UTF-8"?>
+    const neighborOnly = await s3Provider.statObject(
+      baseS3Rule,
+      "pics/photo.jpg",
+      {
+        secrets: baseS3Secrets,
+        retryDelayBaseMs: 0,
+        requestFn: async (req): Promise<RequestUrlResponse> => {
+          seenUrls.push(req.url);
+          expect(req.method).toBe("GET");
+          expect(req.headers?.Authorization).toMatch(/^AWS4-HMAC-SHA256 /);
+          return {
+            status: 200,
+            headers: {},
+            text: `<?xml version="1.0" encoding="UTF-8"?>
             <ListBucketResult>
               <IsTruncated>false</IsTruncated>
               <Contents>
@@ -829,25 +843,31 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
                 <ETag>"other"</ETag>
               </Contents>
             </ListBucketResult>`,
-          arrayBuffer: new ArrayBuffer(0),
-          json: null,
-        };
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        },
       },
-    });
+    );
     expect(neighborOnly).toEqual({ exists: false });
     const parsedUrl = new URL(seenUrls[0]);
     expect(parsedUrl.searchParams.get("list-type")).toBe("2");
-    expect(parsedUrl.searchParams.get("prefix")).toBe("vault/assets/pics/photo.jpg");
+    expect(parsedUrl.searchParams.get("prefix")).toBe(
+      "vault/assets/pics/photo.jpg",
+    );
     expect(parsedUrl.searchParams.get("max-keys")).toBe("1");
 
     // 2. Exact match including 0-byte object
-    const exactMatch = await s3Provider.statObject(baseS3Rule, "pics/zero.jpg", {
-      secrets: baseS3Secrets,
-      retryDelayBaseMs: 0,
-      requestFn: async () => ({
-        status: 200,
-        headers: {},
-        text: `<?xml version="1.0" encoding="UTF-8"?>
+    const exactMatch = await s3Provider.statObject(
+      baseS3Rule,
+      "pics/zero.jpg",
+      {
+        secrets: baseS3Secrets,
+        retryDelayBaseMs: 0,
+        requestFn: async () => ({
+          status: 200,
+          headers: {},
+          text: `<?xml version="1.0" encoding="UTF-8"?>
           <ListBucketResult>
             <IsTruncated>false</IsTruncated>
             <Contents>
@@ -856,10 +876,11 @@ describe("S3 Range chunked downloads via downloadAndHydrateFile", () => {
               <ETag>"d41d8cd98f00b204e9800998ecf8427e"</ETag>
             </Contents>
           </ListBucketResult>`,
-        arrayBuffer: new ArrayBuffer(0),
-        json: null,
-      }),
-    });
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        }),
+      },
+    );
     expect(exactMatch).toEqual({
       exists: true,
       contentLength: 0,
@@ -1006,19 +1027,24 @@ describe("S3 multipart upload (s3Provider.putObject with ctx.multipart)", () => 
 
   it("uses single PUT when ctx.multipart is not provided", async () => {
     const calls: string[] = [];
-    const res = await s3Provider.putObject(rule, "small.bin", makeBuffer(1024), {
-      secrets,
-      requestFn: async (req) => {
-        calls.push(`${req.method ?? "GET"} ${req.url}`);
-        return {
-          status: 200,
-          headers: { etag: '"single-etag"' },
-          text: "",
-          arrayBuffer: new ArrayBuffer(0),
-          json: null,
-        };
+    const res = await s3Provider.putObject(
+      rule,
+      "small.bin",
+      makeBuffer(1024),
+      {
+        secrets,
+        requestFn: async (req) => {
+          calls.push(`${req.method ?? "GET"} ${req.url}`);
+          return {
+            status: 200,
+            headers: { etag: '"single-etag"' },
+            text: "",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        },
       },
-    });
+    );
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatch(/^PUT /);
     expect(calls[0]).not.toContain("uploadId=");
@@ -1068,7 +1094,10 @@ describe("S3 multipart upload (s3Provider.putObject with ctx.multipart)", () => 
             json: null,
           };
         }
-        if (method === "POST" && url.searchParams.get("uploadId") === "upload-123") {
+        if (
+          method === "POST" &&
+          url.searchParams.get("uploadId") === "upload-123"
+        ) {
           completeCalls++;
           completeXml = new TextDecoder().decode(req.body as ArrayBuffer);
           return {
@@ -1082,7 +1111,10 @@ describe("S3 multipart upload (s3Provider.putObject with ctx.multipart)", () => 
             json: null,
           };
         }
-        if (method === "DELETE" && url.searchParams.get("uploadId") === "upload-123") {
+        if (
+          method === "DELETE" &&
+          url.searchParams.get("uploadId") === "upload-123"
+        ) {
           abortCalls++;
         }
         throw new Error(`Unexpected request: ${method} ${req.url}`);
@@ -1141,7 +1173,10 @@ describe("S3 multipart upload (s3Provider.putObject with ctx.multipart)", () => 
               json: null,
             };
           }
-          if (method === "DELETE" && url.searchParams.get("uploadId") === "abort-me") {
+          if (
+            method === "DELETE" &&
+            url.searchParams.get("uploadId") === "abort-me"
+          ) {
             aborted = true;
             return {
               status: 204,
@@ -1186,7 +1221,10 @@ describe("S3 multipart upload (s3Provider.putObject with ctx.multipart)", () => 
               json: null,
             };
           }
-          if (method === "POST" && url.searchParams.get("uploadId") === "err-200") {
+          if (
+            method === "POST" &&
+            url.searchParams.get("uploadId") === "err-200"
+          ) {
             return {
               status: 200,
               headers: {},
@@ -1195,7 +1233,10 @@ describe("S3 multipart upload (s3Provider.putObject with ctx.multipart)", () => 
               json: null,
             };
           }
-          if (method === "DELETE" && url.searchParams.get("uploadId") === "err-200") {
+          if (
+            method === "DELETE" &&
+            url.searchParams.get("uploadId") === "err-200"
+          ) {
             aborted = true;
             return {
               status: 204,

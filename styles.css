@@ -182,18 +182,30 @@
   flex-wrap: wrap;
 }
 
-.is-phone .modal .setting-item.aod-header-row .setting-item-control input.aod-header-name {
+.is-phone
+  .modal
+  .setting-item.aod-header-row
+  .setting-item-control
+  input.aod-header-name {
   order: 1;
   width: auto;
   flex: 1 1 0;
   min-width: 0;
 }
 
-.is-phone .modal .setting-item.aod-header-row .setting-item-control .clickable-icon {
+.is-phone
+  .modal
+  .setting-item.aod-header-row
+  .setting-item-control
+  .clickable-icon {
   order: 2;
 }
 
-.is-phone .modal .setting-item.aod-header-row .setting-item-control input.aod-header-value {
+.is-phone
+  .modal
+  .setting-item.aod-header-row
+  .setting-item-control
+  input.aod-header-value {
   order: 3;
   flex: 1 0 100%;
   width: 100%;
@@ -204,8 +216,16 @@
   flex-wrap: wrap;
 }
 
-.is-phone .modal .setting-item.aod-rule-footer .setting-item-control button:not(.clickable-icon),
-.is-phone .modal .setting-item.aod-global-actions .setting-item-control button:not(.clickable-icon) {
+.is-phone
+  .modal
+  .setting-item.aod-rule-footer
+  .setting-item-control
+  button:not(.clickable-icon),
+.is-phone
+  .modal
+  .setting-item.aod-global-actions
+  .setting-item-control
+  button:not(.clickable-icon) {
   width: auto;
   flex: 1 1 auto;
 }

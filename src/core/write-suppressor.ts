@@ -114,7 +114,8 @@ export class InternalWriteSuppressor {
     path: string,
     fn: () => Promise<T>,
     cooldownMs = this.defaultCooldownMs,
-    expectedStat?: ExpectedFileStat | ((result: T) => ExpectedFileStat | undefined),
+    expectedStat?:
+      ExpectedFileStat | ((result: T) => ExpectedFileStat | undefined),
   ): Promise<T> {
     this.begin(path);
     let resolvedExpected: ExpectedFileStat | undefined;
@@ -139,7 +140,8 @@ export function withOptionalSuppression<T>(
   suppressor: InternalWriteSuppressor | undefined,
   path: string,
   fn: () => Promise<T>,
-  expectedStat?: ExpectedFileStat | ((result: T) => ExpectedFileStat | undefined),
+  expectedStat?:
+    ExpectedFileStat | ((result: T) => ExpectedFileStat | undefined),
 ): Promise<T> {
   return suppressor
     ? suppressor.withSuppression(path, fn, undefined, expectedStat)

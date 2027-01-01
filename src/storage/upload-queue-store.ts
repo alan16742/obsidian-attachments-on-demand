@@ -110,7 +110,9 @@ export class UploadQueueStore {
   list(): PendingUploadRecord[] {
     return Array.from(this.store.items.values())
       .map((r) => ({ ...r }))
-      .sort((a, b) => a.createdAt - b.createdAt || a.path.localeCompare(b.path));
+      .sort(
+        (a, b) => a.createdAt - b.createdAt || a.path.localeCompare(b.path),
+      );
   }
 
   upsert(record: PendingUploadRecord): void {

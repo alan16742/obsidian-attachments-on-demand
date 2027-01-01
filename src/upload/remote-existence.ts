@@ -27,7 +27,9 @@ const BATCH_LIST_PAGE_MULTIPLIER = 2;
  * to a single shallow `listDirectory`. Uses a conservative 200-item/page estimate
  * (accounting for OneDrive-backed WebDAV internal pagination and larger XML payloads).
  */
-export function computeBatchListThreshold(existingLocalFilesInDir: number): number {
+export function computeBatchListThreshold(
+  existingLocalFilesInDir: number,
+): number {
   const safeExisting = Math.max(0, existingLocalFilesInDir);
   if (safeExisting === 0) return BATCH_LIST_MIN_FILES;
   return Math.max(
@@ -88,7 +90,9 @@ export class RemoteExistenceResolver {
     meta?: { etag?: string; lastModified?: string },
   ): void {
     const parentDir = getParentRelativeDir(relativePath);
-    const snap = this.dirSnapshots.get(this.getDirSnapshotKey(ruleId, parentDir));
+    const snap = this.dirSnapshots.get(
+      this.getDirSnapshotKey(ruleId, parentDir),
+    );
     if (snap && snap.entries && Date.now() <= snap.expiresAt) {
       snap.entries.set(relativePath, {
         exists: true,
@@ -184,7 +188,10 @@ export class RemoteExistenceResolver {
           maxPages,
         })
         .catch((err) => {
-          if (err instanceof TransferCancelledError || this.deps.isDestroyed()) {
+          if (
+            err instanceof TransferCancelledError ||
+            this.deps.isDestroyed()
+          ) {
             throw err;
           }
           this.deps.log(

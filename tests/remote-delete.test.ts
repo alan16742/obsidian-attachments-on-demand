@@ -372,13 +372,21 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
 
     // Rule root itself and ancestor are rejected
     expect(findStrictSubfolderRule("_ignore", settings.rules)).toBeNull();
-    expect(findStrictSubfolderRule("_ignore/assets", settings.rules)).toBeNull();
+    expect(
+      findStrictSubfolderRule("_ignore/assets", settings.rules),
+    ).toBeNull();
     // Subfolder containing a nested rule (even disabled!) is rejected
-    expect(findStrictSubfolderRule("_ignore/assets/sub", settings.rules)).toBeNull();
+    expect(
+      findStrictSubfolderRule("_ignore/assets/sub", settings.rules),
+    ).toBeNull();
     // Temp directory is rejected
-    expect(findStrictSubfolderRule("_ignore/assets/.aod-tmp", settings.rules)).toBeNull();
+    expect(
+      findStrictSubfolderRule("_ignore/assets/.aod-tmp", settings.rules),
+    ).toBeNull();
     // Clean strict subfolder is accepted
-    expect(findStrictSubfolderRule("_ignore/assets/trip", settings.rules)).toEqual({
+    expect(
+      findStrictSubfolderRule("_ignore/assets/trip", settings.rules),
+    ).toEqual({
       rule: webDavRule,
       relativePath: "trip",
     });
@@ -426,7 +434,9 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
 
     // Parent note folders are rejected
     expect(findStrictSubfolderRule("projects", settings.rules)).toBeNull();
-    expect(findStrictSubfolderRule("projects/alpha", settings.rules)).toBeNull();
+    expect(
+      findStrictSubfolderRule("projects/alpha", settings.rules),
+    ).toBeNull();
     // Matched subfolder containing a nested fixed rule (even disabled) is rejected
     expect(
       findStrictSubfolderRule("projects/alpha/assets", settings.rules),
@@ -535,7 +545,11 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
     } as unknown as App;
 
     const settings = makeSettings();
-    const sel = resolveRemoteDeleteSelection([tripFolder], app.vault, settings)!;
+    const sel = resolveRemoteDeleteSelection(
+      [tripFolder],
+      app.vault,
+      settings,
+    )!;
 
     // 1. Partial remote failure -> locked.png stays locally, folder NOT deleted
     const partialRes = await executeRemoteDelete(sel, {
@@ -566,7 +580,11 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
     expect(tfiles.has("_ignore/s3/trip")).toBe(true);
 
     // 2. Delete the remaining file inside tripFolder -> folder becomes empty and is removed
-    const sel2 = resolveRemoteDeleteSelection([tripFolder], app.vault, settings)!;
+    const sel2 = resolveRemoteDeleteSelection(
+      [tripFolder],
+      app.vault,
+      settings,
+    )!;
     const finalRes = await executeRemoteDelete(sel2, {
       app,
       settings,
@@ -709,7 +727,9 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
       adapter: {
         async stat(p: string) {
           const size = diskSizes.get(p);
-          return size === undefined ? null : { type: "file" as const, ctime: 1, mtime: 1, size };
+          return size === undefined
+            ? null
+            : { type: "file" as const, ctime: 1, mtime: 1, size };
         },
         async exists(p: string) {
           return tfiles.has(p);
@@ -717,7 +737,9 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
         async list(dir: string) {
           const prefix = `${dir}/`;
           return {
-            files: Array.from(tfiles.keys()).filter((p) => p.startsWith(prefix)),
+            files: Array.from(tfiles.keys()).filter((p) =>
+              p.startsWith(prefix),
+            ),
             folders: [],
           };
         },
@@ -727,7 +749,9 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
         tfiles.delete(f.path);
       },
       getFiles: () =>
-        Array.from(tfiles.values()).filter((f): f is TFile => f instanceof TFile),
+        Array.from(tfiles.values()).filter(
+          (f): f is TFile => f instanceof TFile,
+        ),
       getAbstractFileByPath: (p: string) => tfiles.get(p) ?? null,
     } as unknown as Vault;
 
@@ -766,7 +790,11 @@ describe("Selection resolution, backlinks, and remote-first local delete", () =>
     } as unknown as App;
 
     const settings = makeSettings();
-    const sel = resolveRemoteDeleteSelection([staleZero, refusedTrash], vault, settings)!;
+    const sel = resolveRemoteDeleteSelection(
+      [staleZero, refusedTrash],
+      vault,
+      settings,
+    )!;
     const delRes = await executeRemoteDelete(sel, {
       app,
       settings,

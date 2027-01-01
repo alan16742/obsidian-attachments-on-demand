@@ -1,10 +1,7 @@
 import { AwsV4Signer } from "aws4fetch";
 import type { SecretResolver } from "../../core/secrets";
 import type { S3Rule } from "../../core/types";
-import {
-  resolveRequiredRuleSecret,
-  resolveRuleSecret,
-} from "../descriptors";
+import { resolveRequiredRuleSecret, resolveRuleSecret } from "../descriptors";
 import {
   applyHeaders,
   getHeaderIgnoreCase,

@@ -4,10 +4,10 @@ import { bytesToBase64 } from "./http";
 // used exclusively to compute the Content-MD5 header required by S3 DeleteObjects (POST ?delete).
 
 const S = [
-  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5,
+  9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11,
+  16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15,
+  21,
 ];
 
 const K = new Uint32Array(64);
@@ -17,14 +17,18 @@ for (let i = 0; i < 64; i++) {
 
 function computeMd5Bytes(input: Uint8Array): Uint8Array {
   const bitLen = input.length * 8;
-  const padLen = ((56 - ((input.length + 1) % 64)) + 64) % 64;
+  const padLen = (56 - ((input.length + 1) % 64) + 64) % 64;
   const padded = new Uint8Array(input.length + 1 + padLen + 8);
   padded.set(input);
   padded[input.length] = 0x80;
 
   const view = new DataView(padded.buffer);
   view.setUint32(padded.length - 8, bitLen >>> 0, true);
-  view.setUint32(padded.length - 4, Math.floor(bitLen / 0x100000000) >>> 0, true);
+  view.setUint32(
+    padded.length - 4,
+    Math.floor(bitLen / 0x100000000) >>> 0,
+    true,
+  );
 
   let a0 = 0x67452301;
   let b0 = 0xefcdab89;

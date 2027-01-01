@@ -3,12 +3,13 @@ import {
   type RequestUrlParam,
   type RequestUrlResponse,
 } from "obsidian";
-import { buildRemoteVersion, errorMessage, trimSlashes } from "../../core/rules";
-import { ConcurrencyLimiter } from "../../core/concurrency-limiter";
 import {
-  EMPTY_SECRET_RESOLVER,
-  type SecretResolver,
-} from "../../core/secrets";
+  buildRemoteVersion,
+  errorMessage,
+  trimSlashes,
+} from "../../core/rules";
+import { ConcurrencyLimiter } from "../../core/concurrency-limiter";
+import { EMPTY_SECRET_RESOLVER, type SecretResolver } from "../../core/secrets";
 import type { FolderRule, WebDavRule } from "../../core/types";
 import { redactRuleSecrets, resolveRuleSecret } from "../descriptors";
 import type {
@@ -213,7 +214,10 @@ export async function requestWithRetry(
     if (isCancelled()) throw new TransferCancelledError();
     try {
       const res = await doRequest(param);
-      if (!RETRYABLE_HTTP_STATUSES.has(res.status) || attempt === MAX_ATTEMPTS) {
+      if (
+        !RETRYABLE_HTTP_STATUSES.has(res.status) ||
+        attempt === MAX_ATTEMPTS
+      ) {
         return res;
       }
       log(
@@ -344,7 +348,9 @@ export async function sendDeleteObject<TRule extends FolderRule>(
 }
 
 export function dedupeRelativePaths(relativePaths: string[]): string[] {
-  return Array.from(new Set(relativePaths.filter((p) => Boolean(trimSlashes(p)))));
+  return Array.from(
+    new Set(relativePaths.filter((p) => Boolean(trimSlashes(p)))),
+  );
 }
 
 export function failAllDeletes(

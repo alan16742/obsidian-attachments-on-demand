@@ -2,11 +2,7 @@ import { errorMessage } from "../../core/rules";
 import type { SecretResolver } from "../../core/secrets";
 import type { FolderRule } from "../../core/types";
 import { redactRuleSecrets } from "../descriptors";
-import type {
-  PutObjectResult,
-  RemoteEntry,
-  RemoteListResult,
-} from "../types";
+import type { PutObjectResult, RemoteEntry, RemoteListResult } from "../types";
 import { TransferCancelledError } from "./http";
 
 interface CrawlDirectoryTreeOptions {
@@ -101,7 +97,10 @@ interface RunMultipartUploadOptions<TPart> {
   partCount?: number;
   isCancelled?: () => boolean;
   log?: (msg: string, ...args: unknown[]) => void;
-  onProgress?: (progress: { uploadedBytes: number; totalBytes: number }) => void;
+  onProgress?: (progress: {
+    uploadedBytes: number;
+    totalBytes: number;
+  }) => void;
   rule: FolderRule;
   secrets?: SecretResolver;
   abortErrorLabel: string;

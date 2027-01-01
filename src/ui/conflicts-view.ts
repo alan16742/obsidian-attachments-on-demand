@@ -8,10 +8,7 @@ import type { AttachmentUploader, ConflictKind } from "../upload";
 export const CONFLICTS_VIEW_TYPE = "aod-conflicts-view";
 
 export type PanelFocusSection =
-  | "transfers"
-  | "conflicts"
-  | "local-only"
-  | "stale-copies";
+  "transfers" | "conflicts" | "local-only" | "stale-copies";
 
 const DEFAULT_OPTIONAL_SECTION_LIMIT = 50;
 
@@ -202,7 +199,8 @@ export class ConflictsView extends ItemView {
       text: t("common.refresh"),
       busy: this.batchBusy,
       disabled: this.batchBusy,
-      onClick: () => this.runBatchAction(() => actions.refreshAllPlaceholders()),
+      onClick: () =>
+        this.runBatchAction(() => actions.refreshAllPlaceholders()),
     });
     this.addButton(topBar, {
       text: t("common.upload"),

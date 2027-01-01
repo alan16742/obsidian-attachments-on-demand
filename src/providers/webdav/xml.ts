@@ -45,7 +45,9 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
   try {
     parsedRoot = parseXmlRoot(xmlText, { namespaceFilter: isDavNamespace });
   } catch (err) {
-    throw new Error(`Invalid WebDAV PROPFIND XML response: ${errorMessage(err)}`);
+    throw new Error(
+      `Invalid WebDAV PROPFIND XML response: ${errorMessage(err)}`,
+    );
   }
 
   if (
@@ -93,7 +95,10 @@ export function parsePropfindXml(xmlText: string): PropfindEntry[] {
 
       if ("resourcetype" in prop) {
         hasResourceType = true;
-        if (isXmlRecord(prop.resourcetype) && "collection" in prop.resourcetype) {
+        if (
+          isXmlRecord(prop.resourcetype) &&
+          "collection" in prop.resourcetype
+        ) {
           isCollection = true;
         }
       }

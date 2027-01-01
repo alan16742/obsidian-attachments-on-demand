@@ -87,9 +87,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
 
   it("extracts safe relative paths from relative or absolute WebDAV hrefs", () => {
     const base = "https://example.com/dav/assets";
-    expect(
-      extractRelativePathFromHref("/dav/assets/", base),
-    ).toBe("");
+    expect(extractRelativePathFromHref("/dav/assets/", base)).toBe("");
     expect(
       extractRelativePathFromHref(
         "/dav/assets/recordings/12%E6%9C%8815%E6%97%A5%20test.m4a",
@@ -130,7 +128,11 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
         new TFile("_ignore/assets/pics/existing.jpg", 5000),
       ],
     ]);
-    const folders = new Set<string>(["_ignore", "_ignore/assets", "_ignore/assets/pics"]);
+    const folders = new Set<string>([
+      "_ignore",
+      "_ignore/assets",
+      "_ignore/assets/pics",
+    ]);
 
     const vault = {
       adapter: {
@@ -395,10 +397,7 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
         "_ignore/assets/hydrating.png",
         new TFile("_ignore/assets/hydrating.png", 0),
       ],
-      [
-        "_ignore/assets/notes.md",
-        new TFile("_ignore/assets/notes.md", 512),
-      ],
+      ["_ignore/assets/notes.md", new TFile("_ignore/assets/notes.md", 512)],
       [
         "_ignore/assets/private/secret.png",
         new TFile("_ignore/assets/private/secret.png", 0),
@@ -492,16 +491,17 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
         "projects/alpha/assets/stale.png",
         new TFile("projects/alpha/assets/stale.png", 0),
       ],
-      [
-        "same-folder/unmanaged.png",
-        new TFile("same-folder/unmanaged.png", 0),
-      ],
+      ["same-folder/unmanaged.png", new TFile("same-folder/unmanaged.png", 0)],
       [
         "_ignore/assets/owned-by-fixed.png",
         new TFile("_ignore/assets/owned-by-fixed.png", 0),
       ],
     ]);
-    const folders = new Set<string>(["projects", "projects/alpha", "projects/alpha/assets"]);
+    const folders = new Set<string>([
+      "projects",
+      "projects/alpha",
+      "projects/alpha/assets",
+    ]);
     const deletedPaths: string[] = [];
 
     const vault = {
@@ -569,7 +569,9 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
         </D:multistatus>`,
     };
 
-    const requestFn = async (req: { url: string }): Promise<RequestUrlResponse> => ({
+    const requestFn = async (req: {
+      url: string;
+    }): Promise<RequestUrlResponse> => ({
       status: 207,
       headers: {},
       text: responses[req.url] ?? "",
@@ -755,10 +757,15 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       },
     } as unknown as Vault;
 
-    const preview = previewDehydrateFiles(vault.getFiles(), [sampleRule], ["jpg"], {
-      isProtected: (p) => p === pendingFile.path,
-      managedEntries,
-    });
+    const preview = previewDehydrateFiles(
+      vault.getFiles(),
+      [sampleRule],
+      ["jpg"],
+      {
+        isProtected: (p) => p === pendingFile.path,
+        managedEntries,
+      },
+    );
     expect(preview).toEqual({
       managedFiles: 1,
       managedBytes: 4000,
@@ -945,7 +952,10 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
   });
 
   it("never deletes local placeholders or files when WebDAV PROPFIND returns malformed XML or HTML", async () => {
-    const stalePlaceholder = new TFile("_ignore/assets/keep-placeholder.png", 0);
+    const stalePlaceholder = new TFile(
+      "_ignore/assets/keep-placeholder.png",
+      0,
+    );
     const localFile = new TFile("_ignore/assets/keep-local.jpg", 2048);
     const tfiles = new Map<string, TFile>([
       [stalePlaceholder.path, stalePlaceholder],
@@ -1005,21 +1015,25 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
   });
 
   it("queries single object via PROPFIND Depth: 0 and shallow-lists directory via Depth: 1", async () => {
-    const missing = await webDavProvider.statObject(sampleRule, "pics/new.jpg", {
-      secrets: sampleSecrets,
-      retryDelayBaseMs: 0,
-      requestFn: async (req) => {
-        expect(req.method).toBe("PROPFIND");
-        expect(req.headers?.Depth).toBe("0");
-        return {
-          status: 404,
-          headers: {},
-          text: "Not Found",
-          arrayBuffer: new ArrayBuffer(0),
-          json: null,
-        };
+    const missing = await webDavProvider.statObject(
+      sampleRule,
+      "pics/new.jpg",
+      {
+        secrets: sampleSecrets,
+        retryDelayBaseMs: 0,
+        requestFn: async (req) => {
+          expect(req.method).toBe("PROPFIND");
+          expect(req.headers?.Depth).toBe("0");
+          return {
+            status: 404,
+            headers: {},
+            text: "Not Found",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        },
       },
-    });
+    );
     expect(missing).toEqual({ exists: false });
 
     const existing = await webDavProvider.statObject(sampleRule, "pics/a.jpg", {
@@ -1071,21 +1085,25 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       }),
     ).rejects.toThrow(/404/);
 
-    const missingDir = await webDavProvider.listDirectory(sampleRule, "pics/new-sub", {
-      secrets: sampleSecrets,
-      retryDelayBaseMs: 0,
-      requestFn: async (req) => {
-        expect(req.method).toBe("PROPFIND");
-        expect(req.headers?.Depth).toBe("1");
-        return {
-          status: 404,
-          headers: {},
-          text: "Not Found",
-          arrayBuffer: new ArrayBuffer(0),
-          json: null,
-        };
+    const missingDir = await webDavProvider.listDirectory(
+      sampleRule,
+      "pics/new-sub",
+      {
+        secrets: sampleSecrets,
+        retryDelayBaseMs: 0,
+        requestFn: async (req) => {
+          expect(req.method).toBe("PROPFIND");
+          expect(req.headers?.Depth).toBe("1");
+          return {
+            status: 404,
+            headers: {},
+            text: "Not Found",
+            arrayBuffer: new ArrayBuffer(0),
+            json: null,
+          };
+        },
       },
-    });
+    );
     expect(missingDir.size).toBe(0);
 
     // listDirectory: returns only direct non-collection children

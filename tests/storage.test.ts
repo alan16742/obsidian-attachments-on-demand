@@ -25,9 +25,9 @@ describe("getObsidianAppId / getObsidianDbName", () => {
     expect(() => getObsidianAppId({} as unknown as App)).toThrow(
       "Obsidian vault appId is unavailable",
     );
-    expect(() =>
-      getObsidianAppId({ appId: "   " } as unknown as App),
-    ).toThrow("Obsidian vault appId is unavailable");
+    expect(() => getObsidianAppId({ appId: "   " } as unknown as App)).toThrow(
+      "Obsidian vault appId is unavailable",
+    );
   });
 });
 
@@ -279,15 +279,23 @@ describe("UploadQueueStore", () => {
     store2.patch("_ignore/assets/pic.png", { inFlight: true, attempts: 1 });
     await store2.whenPersisted();
     expect(batches).toHaveLength(1);
-    expect(batches[0].puts?.map(([k]) => k)).toEqual(["_ignore/assets/pic.png"]);
+    expect(batches[0].puts?.map(([k]) => k)).toEqual([
+      "_ignore/assets/pic.png",
+    ]);
 
     // Rename writes 1 delete + 1 put in a single atomic batch.
     batches.length = 0;
-    store2.rename("_ignore/assets/pic.png", "_ignore/assets/pic_1.png", "rule-2");
+    store2.rename(
+      "_ignore/assets/pic.png",
+      "_ignore/assets/pic_1.png",
+      "rule-2",
+    );
     await store2.whenPersisted();
     expect(batches).toHaveLength(1);
     expect(batches[0].deletes).toEqual(["_ignore/assets/pic.png"]);
-    expect(batches[0].puts?.map(([k]) => k)).toEqual(["_ignore/assets/pic_1.png"]);
+    expect(batches[0].puts?.map(([k]) => k)).toEqual([
+      "_ignore/assets/pic_1.png",
+    ]);
 
     const store3 = new UploadQueueStore(tracked);
     await store3.load();

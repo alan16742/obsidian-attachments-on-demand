@@ -17,10 +17,7 @@ import {
   isSupportedProviderId,
   PROVIDER_DESCRIPTORS,
 } from "../providers/descriptors";
-import {
-  readString,
-  type RuleFieldSpec,
-} from "../providers/shared/descriptor";
+import { readString, type RuleFieldSpec } from "../providers/shared/descriptor";
 import { confirmDialog } from "./confirm-modal";
 
 interface RuleUiRefs {
@@ -77,12 +74,7 @@ export class RuleSettingsController {
 
   private cleanupRuleUiIfEmpty(ruleId: string): void {
     const refs = this.ruleUi.get(ruleId);
-    if (
-      refs &&
-      !refs.warning &&
-      !refs.headerWarn &&
-      refs.checkers.size === 0
-    ) {
+    if (refs && !refs.warning && !refs.headerWarn && refs.checkers.size === 0) {
       this.ruleUi.delete(ruleId);
     }
   }
@@ -118,7 +110,8 @@ export class RuleSettingsController {
       refs.warning.host.toggleClass("aod-hidden", !text);
     }
     if (refs.headerWarn) {
-      const showHeaderWarn = Boolean(text) && !this.expandedRuleIds.has(rule.id);
+      const showHeaderWarn =
+        Boolean(text) && !this.expandedRuleIds.has(rule.id);
       refs.headerWarn.toggleClass("aod-hidden", !showHeaderWarn);
       if (showHeaderWarn) {
         refs.headerWarn.setAttribute("aria-label", text);
@@ -308,7 +301,8 @@ export class RuleSettingsController {
         setting.nameEl.empty();
 
         const toggleRule = (): void => {
-          if (this.expandedRuleIds.has(ruleId)) this.expandedRuleIds.delete(ruleId);
+          if (this.expandedRuleIds.has(ruleId))
+            this.expandedRuleIds.delete(ruleId);
           else this.expandedRuleIds.add(ruleId);
           this.onUpdate();
         };
@@ -371,9 +365,7 @@ export class RuleSettingsController {
               .setIcon(delta < 0 ? "arrow-up" : "arrow-down")
               .setTooltip(
                 t(
-                  delta < 0
-                    ? "settings.rule.moveUp"
-                    : "settings.rule.moveDown",
+                  delta < 0 ? "settings.rule.moveUp" : "settings.rule.moveDown",
                 ),
               )
               .setDisabled(!enabled)
@@ -556,7 +548,11 @@ export class RuleSettingsController {
         id: `${ruleId}-enabled`,
         name: enabledSpec.name(),
         render: (s) =>
-          this.renderRuleField(s, this.getLiveRule(ruleId) ?? rule, enabledSpec),
+          this.renderRuleField(
+            s,
+            this.getLiveRule(ruleId) ?? rule,
+            enabledSpec,
+          ),
       },
       {
         id: `${ruleId}-warning`,
@@ -652,7 +648,8 @@ export class RuleSettingsController {
                 btn.setDisabled(true);
                 setting.setDesc(t("settings.rule.testingConnection"));
                 try {
-                  const res = await this.plugin.actions.testRuleConnection(live);
+                  const res =
+                    await this.plugin.actions.testRuleConnection(live);
                   setting.setDesc(`${res.ok ? "✓" : "✗"} ${res.message}`);
                 } finally {
                   btn.setDisabled(false);
@@ -665,7 +662,8 @@ export class RuleSettingsController {
               .setDestructive()
               .onClick(async () => {
                 const current = this.getLiveRule(ruleId) ?? rule;
-                const pending = this.plugin.uploader.countPendingForRule(ruleId);
+                const pending =
+                  this.plugin.uploader.countPendingForRule(ruleId);
                 if (pending > 0) {
                   const confirmed = await confirmDialog(this.app, {
                     title: t("settings.rule.remove"),

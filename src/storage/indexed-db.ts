@@ -124,10 +124,7 @@ function runIdbTransaction<TResult>(
   storeName: string,
   mode: IDBTransactionMode,
   opLabel: string,
-  work: (
-    store: IDBObjectStore,
-    reject: (err: Error) => void,
-  ) => TResult,
+  work: (store: IDBObjectStore, reject: (err: Error) => void) => TResult,
 ): Promise<TResult> {
   return new Promise((resolve, reject) => {
     let tx: IDBTransaction;
@@ -155,12 +152,16 @@ function runIdbTransaction<TResult>(
     tx.onerror = () =>
       reject(
         tx.error ??
-          new Error(`IndexedDB ${opLabel} transaction failed on "${storeName}"`),
+          new Error(
+            `IndexedDB ${opLabel} transaction failed on "${storeName}"`,
+          ),
       );
     tx.onabort = () =>
       reject(
         tx.error ??
-          new Error(`IndexedDB ${opLabel} transaction aborted on "${storeName}"`),
+          new Error(
+            `IndexedDB ${opLabel} transaction aborted on "${storeName}"`,
+          ),
       );
   });
 }
@@ -171,25 +172,31 @@ function createIndexedDbTable<T>(
 ): KeyValueTable<T> {
   return {
     getAll(): Promise<Array<[string, T]>> {
-      return runIdbTransaction(db, storeName, "readonly", "read", (store, reject) => {
-        const entries: Array<[string, T]> = [];
-        const cursorReq = store.openCursor();
-        cursorReq.onsuccess = () => {
-          const cursor = cursorReq.result;
-          if (!cursor) return;
-          if (typeof cursor.key === "string") {
-            entries.push([cursor.key, cursor.value as T]);
-          }
-          cursor.continue();
-        };
-        cursorReq.onerror = () => {
-          reject(
-            cursorReq.error ??
-              new Error(`Failed to read IndexedDB store "${storeName}"`),
-          );
-        };
-        return entries;
-      });
+      return runIdbTransaction(
+        db,
+        storeName,
+        "readonly",
+        "read",
+        (store, reject) => {
+          const entries: Array<[string, T]> = [];
+          const cursorReq = store.openCursor();
+          cursorReq.onsuccess = () => {
+            const cursor = cursorReq.result;
+            if (!cursor) return;
+            if (typeof cursor.key === "string") {
+              entries.push([cursor.key, cursor.value as T]);
+            }
+            cursor.continue();
+          };
+          cursorReq.onerror = () => {
+            reject(
+              cursorReq.error ??
+                new Error(`Failed to read IndexedDB store "${storeName}"`),
+            );
+          };
+          return entries;
+        },
+      );
     },
 
     applyBatch(ops: TableBatchOps<T>): Promise<void> {

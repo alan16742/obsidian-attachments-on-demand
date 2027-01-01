@@ -14,8 +14,8 @@ Keep binary attachments in remote storage instead of syncing full files across d
 
 Opening a note with a 0-byte placeholder fetches the file automatically and hands it back to Obsidian's native renderer:
 
-| 1. Loading placeholder | 2. Native render after download |
-| :---: | :---: |
+|                 1. Loading placeholder                 |           2. Native render after download           |
+| :----------------------------------------------------: | :-------------------------------------------------: |
 | ![0-byte placeholder loading](assets/demo-loading.png) | ![Hydrated native render](assets/demo-hydrated.png) |
 
 ## Boundaries

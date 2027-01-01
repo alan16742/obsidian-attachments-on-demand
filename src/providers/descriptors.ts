@@ -18,7 +18,9 @@ export const PROVIDER_DESCRIPTORS: {
   openlist: openListMeta,
 };
 
-export function isSupportedProviderId(value: unknown): value is RemoteProviderId {
+export function isSupportedProviderId(
+  value: unknown,
+): value is RemoteProviderId {
   return (
     typeof value === "string" &&
     Object.prototype.hasOwnProperty.call(PROVIDER_DESCRIPTORS, value)
@@ -85,7 +87,9 @@ export function resolveRequiredRuleSecret<R extends FolderRule>(
 ): string {
   const value = resolveRuleSecret(rule, key, secrets);
   if (value === undefined) {
-    throw new Error(`Missing ${getSecretSpec(rule, key)?.label ?? key} secret ID`);
+    throw new Error(
+      `Missing ${getSecretSpec(rule, key)?.label ?? key} secret ID`,
+    );
   }
   return value;
 }

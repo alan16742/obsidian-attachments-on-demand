@@ -20,16 +20,10 @@ export interface PendingUploadRecord {
 }
 
 export type UploadStatus =
-  | "uploaded"
-  | "skipped"
-  | "failed"
-  | "cancelled"
-  | "conflict";
+  "uploaded" | "skipped" | "failed" | "cancelled" | "conflict";
 
 export type ConflictKind =
-  | "both_modified"
-  | "unknown_remote"
-  | "weak_remote_version";
+  "both_modified" | "unknown_remote" | "weak_remote_version";
 
 export interface ConflictRecord {
   /** Vault-relative file path currently in conflict. */

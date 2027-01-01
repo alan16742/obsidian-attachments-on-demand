@@ -30,10 +30,10 @@ export function isLruManagedMatch(
 ): boolean {
   return Boolean(
     entry &&
-      stat.size > 0 &&
-      isSameFileStat(entry, stat) &&
-      remoteUrl &&
-      entry.remoteUrl === remoteUrl,
+    stat.size > 0 &&
+    isSameFileStat(entry, stat) &&
+    remoteUrl &&
+    entry.remoteUrl === remoteUrl,
   );
 }
 

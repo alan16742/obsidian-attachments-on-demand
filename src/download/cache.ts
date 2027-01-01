@@ -200,7 +200,13 @@ export function getCacheUsage(
   isExcluded?: (path: string) => boolean,
   managedEntries?: ReadonlyMap<string, LruManagedEntry>,
 ): CacheUsageStats {
-  const items = collectCacheFiles(vault, rules, extensions, isExcluded, managedEntries);
+  const items = collectCacheFiles(
+    vault,
+    rules,
+    extensions,
+    isExcluded,
+    managedEntries,
+  );
   let totalBytes = 0;
   for (const item of items) totalBytes += item.file.stat.size;
   return { hydratedFiles: items.length, totalBytes };
@@ -264,7 +270,12 @@ export async function enforceLocalCacheLimit(
     ) {
       continue;
     }
-    const freed = await dehydrateOne(vault, file, dehydrateOpts, " during cache eviction");
+    const freed = await dehydrateOne(
+      vault,
+      file,
+      dehydrateOpts,
+      " during cache eviction",
+    );
     if (freed > 0) {
       totalBytes -= freed;
       reclaimedBytes += freed;

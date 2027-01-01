@@ -29,8 +29,7 @@ export const zhCN: Record<TranslationKey, string> = {
   "statusBar.pausedTitle":
     "Attachments On-Demand：上传已暂停。点击打开 AOD Sync 面板。",
   "statusBar.failed": "↑ {pending}（{failed} 失败）",
-  "statusBar.defaultTitle":
-    "Attachments On-Demand：点击打开 AOD Sync 面板。",
+  "statusBar.defaultTitle": "Attachments On-Demand：点击打开 AOD Sync 面板。",
   "statusBar.uploadingTitle":
     "Attachments On-Demand：正在上传附件。点击打开 AOD Sync 面板。",
   "statusBar.queuedTitle":
@@ -147,12 +146,12 @@ export const zhCN: Record<TranslationKey, string> = {
   "settings.showErrorNotices.desc":
     "在下载、上传或静默刷新占位符失败时显示通知。",
   "settings.debugLogging.name": "调试日志",
-  "settings.debugLogging.desc":
-    "向开发者控制台输出下载、上传和远程扫描详情。",
+  "settings.debugLogging.desc": "向开发者控制台输出下载、上传和远程扫描详情。",
   "settings.retryFailed.name": "重试失败的下载",
   "settings.retryFailed.desc": "清除失败冷却记录，使失败的占位符可以立即重试。",
   "settings.retryFailed.button": "清除失败冷却",
-  "settings.retryFailed.clearedNotice.one": "已清除 {count} 条下载失败冷却记录。",
+  "settings.retryFailed.clearedNotice.one":
+    "已清除 {count} 条下载失败冷却记录。",
   "settings.retryFailed.clearedNotice.other":
     "已清除 {count} 条下载失败冷却记录。",
   "settings.retryFailed.noneNotice": "没有需要清除的下载失败记录。",
@@ -200,24 +199,20 @@ export const zhCN: Record<TranslationKey, string> = {
     "发送 HTTP Basic Auth 凭据（可与自定义请求头同时使用）。",
   "settings.webdav.username.name": "用户名",
   "settings.webdav.password.name": "密码",
-  "settings.webdav.password.desc":
-    "保存在 Obsidian SecretStorage 中。",
+  "settings.webdav.password.desc": "保存在 Obsidian SecretStorage 中。",
 
   // S3 fields
   "settings.s3.endpoint.name": "Endpoint URL",
   "settings.s3.region.name": "区域（Region）",
-  "settings.s3.region.desc":
-    "存储服务商要求的区域（例如 us-east-1 或 auto）。",
+  "settings.s3.region.desc": "存储服务商要求的区域（例如 us-east-1 或 auto）。",
   "settings.s3.bucket.name": "存储桶（Bucket）",
   "settings.s3.prefix.name": "前缀（可选）",
-  "settings.s3.prefix.desc":
-    "存储桶内的可选路径前缀（留空表示根目录）。",
+  "settings.s3.prefix.desc": "存储桶内的可选路径前缀（留空表示根目录）。",
   "settings.s3.accessKeyId.name": "Access Key ID",
   "settings.s3.accessKeyId.desc":
     "需要列表与读取权限；开启上传时还需写入与删除权限。",
   "settings.s3.secretAccessKey.name": "Secret Access Key",
-  "settings.s3.secretAccessKey.desc":
-    "保存在 Obsidian SecretStorage 中。",
+  "settings.s3.secretAccessKey.desc": "保存在 Obsidian SecretStorage 中。",
   "settings.s3.sessionToken.name": "Session Token（可选）",
   "settings.s3.sessionToken.desc":
     "可选的临时 STS 令牌，保存在 Obsidian SecretStorage 中。",
@@ -284,8 +279,7 @@ export const zhCN: Record<TranslationKey, string> = {
     "Attachments On-Demand：没有可脱水的受管缓存文件（保留了 {count} 个未受管的本地文件）。",
   "action.dehydrate.noneUnmanaged.other":
     "Attachments On-Demand：没有可脱水的受管缓存文件（保留了 {count} 个未受管的本地文件）。",
-  "action.dehydrate.none":
-    "Attachments On-Demand：没有可脱水的已下载文件。",
+  "action.dehydrate.none": "Attachments On-Demand：没有可脱水的已下载文件。",
   "action.dehydrate.title": "脱水 {label}",
   "action.dehydrate.titleAll": "脱水所有文件夹",
   "action.dehydrate.selectedFiles.one": "1 个已选文件",
@@ -346,7 +340,8 @@ export const zhCN: Record<TranslationKey, string> = {
     "确定清空 {count} 条待上传记录吗？本地文件不会被删除。排队中的任务将从队列移除；正在进行的上传可能仍会完成。",
   "action.queue.clearMessage.other":
     "确定清空 {count} 条待上传记录吗？本地文件不会被删除。排队中的任务将从队列移除；正在进行的上传可能仍会完成。",
-  "action.queue.cleared.one": "Attachments On-Demand：已清空 {count} 条待上传记录。",
+  "action.queue.cleared.one":
+    "Attachments On-Demand：已清空 {count} 条待上传记录。",
   "action.queue.cleared.other":
     "Attachments On-Demand：已清空 {count} 条待上传记录。",
   "action.delete.tooMany":

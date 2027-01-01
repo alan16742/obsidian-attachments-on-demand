@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type {
-  App,
-  RequestUrlParam,
-  RequestUrlResponse,
-  Vault,
-} from "obsidian";
+import type { App, RequestUrlParam, RequestUrlResponse, Vault } from "obsidian";
 import { TFile } from "./mocks/obsidian";
 import {
   dehydrateFiles,
@@ -243,8 +238,15 @@ describe("AttachmentUploader", () => {
     const kv = createMemoryTable<PendingUploadRecord>();
     const queueStore = new UploadQueueStore(kv);
 
-    const existingDirs = new Set<string>(["https://dav.example.com/root/2026/"]);
-    const calls: Array<{ method: string; url: string; contentType?: string; bodyLen?: number }> = [];
+    const existingDirs = new Set<string>([
+      "https://dav.example.com/root/2026/",
+    ]);
+    const calls: Array<{
+      method: string;
+      url: string;
+      contentType?: string;
+      bodyLen?: number;
+    }> = [];
     const requestFn = async (
       req: RequestUrlParam,
     ): Promise<RequestUrlResponse> => {
@@ -257,28 +259,73 @@ describe("AttachmentUploader", () => {
         bodyLen,
       });
       if (req.method === "PROPFIND") {
-        return { status: 404, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 404,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
       if (req.method === "MKCOL") {
         if (existingDirs.has(req.url)) {
-          return { status: 405, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+          return {
+            status: 405,
+            headers: {},
+            text: "",
+            json: null,
+            arrayBuffer: new ArrayBuffer(0),
+          };
         }
         // Check immediate parent exists (e.g. /root/2026/04/ requires /root/2026/).
         const parentUrl = req.url.replace(/[^/]+\/$/, "");
-        if (parentUrl !== "https://dav.example.com/root/" && !existingDirs.has(parentUrl)) {
-          return { status: 409, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        if (
+          parentUrl !== "https://dav.example.com/root/" &&
+          !existingDirs.has(parentUrl)
+        ) {
+          return {
+            status: 409,
+            headers: {},
+            text: "",
+            json: null,
+            arrayBuffer: new ArrayBuffer(0),
+          };
         }
         existingDirs.add(req.url);
-        return { status: 201, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 201,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
       if (req.method === "PUT") {
         const parentUrl = req.url.replace(/[^/]+$/, "");
         if (!existingDirs.has(parentUrl)) {
-          return { status: 409, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+          return {
+            status: 409,
+            headers: {},
+            text: "",
+            json: null,
+            arrayBuffer: new ArrayBuffer(0),
+          };
         }
-        return { status: 201, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 201,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
-      return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+      return {
+        status: 500,
+        headers: {},
+        text: "",
+        json: null,
+        arrayBuffer: new ArrayBuffer(0),
+      };
     };
 
     const uploader = new AttachmentUploader(
@@ -291,7 +338,9 @@ describe("AttachmentUploader", () => {
     // Case 1: /root/2026/ exists, /root/2026/04/ is missing -> optimistic PUT hits 409 ->
     // bottom-up MKCOL creates ONLY /root/2026/04/ (does NOT waste RTT on /root/2026/) -> retry PUT succeeds!
     uploader.onFileCreated(env.tfiles.get("_ignore/assets/2026/04/photo.png")!);
-    await waitUntil(() => !uploader.isPathPending("_ignore/assets/2026/04/photo.png"));
+    await waitUntil(
+      () => !uploader.isPathPending("_ignore/assets/2026/04/photo.png"),
+    );
 
     expect(calls).toEqual([
       {
@@ -323,8 +372,12 @@ describe("AttachmentUploader", () => {
     // Case 2: /root/2026/05/ already exists -> optimistic PUT succeeds with ZERO MKCOL requests!
     existingDirs.add("https://dav.example.com/root/2026/05/");
     calls.length = 0;
-    uploader.onFileCreated(env.tfiles.get("_ignore/assets/2026/05/second.png")!);
-    await waitUntil(() => !uploader.isPathPending("_ignore/assets/2026/05/second.png"));
+    uploader.onFileCreated(
+      env.tfiles.get("_ignore/assets/2026/05/second.png")!,
+    );
+    await waitUntil(
+      () => !uploader.isPathPending("_ignore/assets/2026/05/second.png"),
+    );
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "PROPFIND https://dav.example.com/root/2026/05/second.png",
@@ -332,7 +385,9 @@ describe("AttachmentUploader", () => {
     ]);
 
     // Local file remains intact as hydrated cache and queue is empty.
-    expect(env.storage.get("_ignore/assets/2026/04/photo.png")?.byteLength).toBe(256);
+    expect(
+      env.storage.get("_ignore/assets/2026/04/photo.png")?.byteLength,
+    ).toBe(256);
     expect(queueStore.size()).toBe(0);
   });
 
@@ -366,13 +421,31 @@ describe("AttachmentUploader", () => {
               json: null,
               arrayBuffer: new ArrayBuffer(0),
             }
-          : { status: 404, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+          : {
+              status: 404,
+              headers: {},
+              text: "",
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
       }
       if (req.method === "PUT" && req.body instanceof ArrayBuffer) {
         remoteFiles.set(req.url, new Uint8Array(req.body));
-        return { status: 201, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 201,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
-      return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+      return {
+        status: 500,
+        headers: {},
+        text: "",
+        json: null,
+        arrayBuffer: new ArrayBuffer(0),
+      };
     };
 
     const uploader = new AttachmentUploader(
@@ -384,7 +457,9 @@ describe("AttachmentUploader", () => {
 
     uploader.onFileCreated(env.tfiles.get("_ignore/assets/photo.png")!);
 
-    await waitUntil(() => queueStore.size() === 0 && uploader.getStats().active === 0);
+    await waitUntil(
+      () => queueStore.size() === 0 && uploader.getStats().active === 0,
+    );
 
     // Only 1 PROPFIND Depth: 0 (on original path) + 1 PUT (on timestamped path) — zero extra candidate probes!
     expect(calls).toEqual([
@@ -401,9 +476,12 @@ describe("AttachmentUploader", () => {
     // Original path restored as 0-byte placeholder representing existing remote photo.png.
     expect(env.storage.get("_ignore/assets/photo.png")?.byteLength).toBe(0);
     // New renamed file uploaded cleanly and kept locally.
-    expect(env.storage.get(`_ignore/assets/photo_${ts0}.png`)?.byteLength).toBe(300);
+    expect(env.storage.get(`_ignore/assets/photo_${ts0}.png`)?.byteLength).toBe(
+      300,
+    );
     expect(
-      remoteFiles.get(`https://dav.example.com/root/photo_${ts0}.png`)?.byteLength,
+      remoteFiles.get(`https://dav.example.com/root/photo_${ts0}.png`)
+        ?.byteLength,
     ).toBe(300);
     // Original remote object untouched.
     expect(
@@ -483,9 +561,21 @@ describe("AttachmentUploader", () => {
     ): Promise<RequestUrlResponse> => {
       methods.push(req.method ?? "GET");
       if (req.method === "PROPFIND") {
-        return { status: 207, headers: {}, text: propfindXml, json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 207,
+          headers: {},
+          text: propfindXml,
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
-      return { status: 200, headers: { ETag: '"v2"' }, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+      return {
+        status: 200,
+        headers: { ETag: '"v2"' },
+        text: "",
+        json: null,
+        arrayBuffer: new ArrayBuffer(0),
+      };
     };
 
     const uploader = new AttachmentUploader(
@@ -510,7 +600,9 @@ describe("AttachmentUploader", () => {
     );
 
     uploader.onFileModified(env.tfiles.get("_ignore/assets/over.png")!);
-    await waitUntil(() => queueStore.size() === 0 && uploader.getStats().active === 0);
+    await waitUntil(
+      () => queueStore.size() === 0 && uploader.getStats().active === 0,
+    );
 
     expect(methods).toEqual(["PROPFIND", "PUT"]);
     expect(uploader.getConflicts()).toHaveLength(0);
@@ -533,7 +625,13 @@ describe("AttachmentUploader", () => {
       {
         requestFn: async () => {
           requestCount++;
-          return { status: 200, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+          return {
+            status: 200,
+            headers: {},
+            text: "",
+            json: null,
+            arrayBuffer: new ArrayBuffer(0),
+          };
         },
         settleDelayMs: 0,
         retryDelayBaseMs: 0,
@@ -541,7 +639,10 @@ describe("AttachmentUploader", () => {
     );
 
     uploader.onFileCreated(env.tfiles.get("_ignore/assets/huge.mp4")!);
-    await waitUntil(() => uploader.getStats().blocked === 1 && uploader.getStats().active === 0);
+    await waitUntil(
+      () =>
+        uploader.getStats().blocked === 1 && uploader.getStats().active === 0,
+    );
 
     expect(requestCount).toBe(0);
     expect(uploader.isPathPending("_ignore/assets/huge.mp4")).toBe(true);
@@ -565,13 +666,31 @@ describe("AttachmentUploader", () => {
       req: RequestUrlParam,
     ): Promise<RequestUrlResponse> => {
       if (req.method === "PROPFIND") {
-        return { status: 404, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 404,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
       if (req.method === "PUT") {
         uploadedUrls.push(req.url);
-        return { status: 201, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 201,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
-      return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+      return {
+        status: 500,
+        headers: {},
+        text: "",
+        json: null,
+        arrayBuffer: new ArrayBuffer(0),
+      };
     };
 
     const uploader = new AttachmentUploader(
@@ -637,16 +756,38 @@ describe("AttachmentUploader", () => {
     ): Promise<RequestUrlResponse> => {
       methods.push(req.method ?? "GET");
       if (req.method === "PROPFIND") {
-        return { status: 207, headers: {}, text: propfindXml, json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 207,
+          headers: {},
+          text: propfindXml,
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
       if (req.method === "PUT") {
         putUrls.push(req.url);
-        return { status: 201, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 201,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
-      return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+      return {
+        status: 500,
+        headers: {},
+        text: "",
+        json: null,
+        arrayBuffer: new ArrayBuffer(0),
+      };
     };
 
-    const adopted: Array<{ path: string; size: number; remoteVersion?: string }> = [];
+    const adopted: Array<{
+      path: string;
+      size: number;
+      remoteVersion?: string;
+    }> = [];
     const uploader = new AttachmentUploader(
       env.app,
       { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] },
@@ -656,7 +797,11 @@ describe("AttachmentUploader", () => {
         settleDelayMs: 0,
         retryDelayBaseMs: 0,
         onAdoptBaseline: (path, meta) => {
-          adopted.push({ path, size: meta.size, remoteVersion: meta.remoteVersion });
+          adopted.push({
+            path,
+            size: meta.size,
+            remoteVersion: meta.remoteVersion,
+          });
         },
       },
     );
@@ -811,13 +956,31 @@ describe("AttachmentUploader", () => {
       {
         requestFn: async (req): Promise<RequestUrlResponse> => {
           if (req.method === "PROPFIND") {
-            return { status: 207, headers: {}, text: propfindXml, json: null, arrayBuffer: new ArrayBuffer(0) };
+            return {
+              status: 207,
+              headers: {},
+              text: propfindXml,
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
           }
           if (req.method === "PUT") {
             putUrls.push(req.url);
-            return { status: 200, headers: { ETag: '"v2"' }, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+            return {
+              status: 200,
+              headers: { ETag: '"v2"' },
+              text: "",
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
           }
-          return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+          return {
+            status: 500,
+            headers: {},
+            text: "",
+            json: null,
+            arrayBuffer: new ArrayBuffer(0),
+          };
         },
         getBaseline: (p) => baselines.get(p),
         onRemoteUpdatedFile: async (f) => {
@@ -848,7 +1011,9 @@ describe("AttachmentUploader", () => {
     ]);
 
     // Explicit user override resolves conflict by force-overwriting remote.
-    const overrideStatus = await uploader.resolveConflictByUpload(bothFile.path);
+    const overrideStatus = await uploader.resolveConflictByUpload(
+      bothFile.path,
+    );
     expect(overrideStatus).toBe("uploaded");
     expect(putUrls).toEqual([
       "https://dav.example.com/root/ff.png",
@@ -910,8 +1075,12 @@ describe("Protection & persistent LRU integration", () => {
       "_ignore/assets/remote-deleted-cache.png",
     ]);
     expect(env.storage.has("_ignore/assets/stale-placeholder.png")).toBe(false);
-    expect(env.storage.get("_ignore/assets/remote-deleted-cache.png")?.byteLength).toBe(100);
-    expect(env.storage.get("_ignore/assets/just-pasted.png")?.byteLength).toBe(500);
+    expect(
+      env.storage.get("_ignore/assets/remote-deleted-cache.png")?.byteLength,
+    ).toBe(100);
+    expect(env.storage.get("_ignore/assets/just-pasted.png")?.byteLength).toBe(
+      500,
+    );
   });
 
   it("protects pending upload files from dehydrate and excludes them from LRU cache cap accounting", async () => {
@@ -931,12 +1100,20 @@ describe("Protection & persistent LRU integration", () => {
       { isProtected: (p) => pending.has(p) },
     );
     expect(dSummary.dehydratedFiles).toBe(2);
-    expect(env.storage.get("_ignore/assets/pending-upload.png")?.byteLength).toBe(900);
+    expect(
+      env.storage.get("_ignore/assets/pending-upload.png")?.byteLength,
+    ).toBe(900);
 
     // 2. Restore cached files and test LRU cap = 800 bytes:
     // pending-upload (900 B) is excluded from usage accounting, so cached-old (400) + cached-new (400) = 800 <= 800 -> zero evictions!
-    const cachedOld = env.setFile("_ignore/assets/cached-old.png", makeBytes(400, 2));
-    const cachedNew = env.setFile("_ignore/assets/cached-new.png", makeBytes(400, 3));
+    const cachedOld = env.setFile(
+      "_ignore/assets/cached-old.png",
+      makeBytes(400, 2),
+    );
+    const cachedNew = env.setFile(
+      "_ignore/assets/cached-new.png",
+      makeBytes(400, 3),
+    );
     const managedMap = new Map<string, LruManagedEntry>([
       [
         cachedOld.path,
@@ -984,9 +1161,15 @@ describe("Protection & persistent LRU integration", () => {
       { isExcludedFromUsage: (p) => pending.has(p) },
     );
     expect(evictOne.dehydratedFiles).toBe(1);
-    expect(env.storage.get("_ignore/assets/cached-old.png")?.byteLength).toBe(0);
-    expect(env.storage.get("_ignore/assets/cached-new.png")?.byteLength).toBe(400);
-    expect(env.storage.get("_ignore/assets/pending-upload.png")?.byteLength).toBe(900);
+    expect(env.storage.get("_ignore/assets/cached-old.png")?.byteLength).toBe(
+      0,
+    );
+    expect(env.storage.get("_ignore/assets/cached-new.png")?.byteLength).toBe(
+      400,
+    );
+    expect(
+      env.storage.get("_ignore/assets/pending-upload.png")?.byteLength,
+    ).toBe(900);
   });
 
   it("persists true LRU access timestamps across PlaceholderHydrator restarts", async () => {
@@ -1051,9 +1234,9 @@ describe("Protection & persistent LRU integration", () => {
     expect(
       env.storage.get("_ignore/assets/old-mtime-frequent.png")?.byteLength,
     ).toBe(600 * 1024);
-    expect(env.storage.get("_ignore/assets/new-mtime-rare.png")?.byteLength).toBe(
-      0,
-    );
+    expect(
+      env.storage.get("_ignore/assets/new-mtime-rare.png")?.byteLength,
+    ).toBe(0);
     await hydrator2.destroy();
   });
 
@@ -1260,14 +1443,32 @@ describe("Protection & persistent LRU integration", () => {
       req: RequestUrlParam,
     ): Promise<RequestUrlResponse> => {
       if (req.method === "PROPFIND") {
-        return { status: 404, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 404,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
       if (req.method === "PUT") {
         markEntered();
         await gate;
-        return { status: 201, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 201,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
-      return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+      return {
+        status: 500,
+        headers: {},
+        text: "",
+        json: null,
+        arrayBuffer: new ArrayBuffer(0),
+      };
     };
 
     const uploader = new AttachmentUploader(
@@ -1341,23 +1542,46 @@ describe("Protection & persistent LRU integration", () => {
       }
       if (req.method === "PUT") {
         putUrls.push(req.url);
-        return { status: 201, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+        return {
+          status: 201,
+          headers: {},
+          text: "",
+          json: null,
+          arrayBuffer: new ArrayBuffer(0),
+        };
       }
-      return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+      return {
+        status: 500,
+        headers: {},
+        text: "",
+        json: null,
+        arrayBuffer: new ArrayBuffer(0),
+      };
     };
 
     const uploader = new AttachmentUploader(
       env.app,
-      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule], maxConcurrentFiles: 4 },
+      {
+        ...UPLOAD_ENABLED_SETTINGS,
+        rules: [webDavRule],
+        maxConcurrentFiles: 4,
+      },
       queueStore,
-      { requestFn, settleDelayMs: 20, retryDelayBaseMs: 0, now: () => fixedNow },
+      {
+        requestFn,
+        settleDelayMs: 20,
+        retryDelayBaseMs: 0,
+        now: () => fixedNow,
+      },
     );
 
     for (const name of ["a.png", "b.png", "c.png", "d.png", "dup.png"]) {
       uploader.onFileCreated(env.tfiles.get(`_ignore/assets/pics/${name}`)!);
     }
 
-    await waitUntil(() => queueStore.size() === 0 && uploader.getStats().active === 0);
+    await waitUntil(
+      () => queueStore.size() === 0 && uploader.getStats().active === 0,
+    );
 
     // Exactly ONE PROPFIND Depth: 1 for all 5 files, ZERO Depth: 0 probes!
     expect(propfindCalls).toEqual([
@@ -1392,7 +1616,9 @@ describe("Protection & persistent LRU integration", () => {
     for (const n of ["b1.png", "b2.png", "b3.png"]) {
       uploader.onFileCreated(env.tfiles.get(`_ignore/assets/pics/${n}`)!);
     }
-    await waitUntil(() => queueStore.size() === 1 && uploader.getStats().active === 0);
+    await waitUntil(
+      () => queueStore.size() === 1 && uploader.getStats().active === 0,
+    );
     expect(propfindCalls).toEqual([
       { depth: "1", url: "https://dav.example.com/root/pics/" },
     ]);
@@ -1400,8 +1626,12 @@ describe("Protection & persistent LRU integration", () => {
     // Now drop 1 single file -> must issue a fresh Depth: 0 probe instead of reusing the batch snapshot!
     propfindCalls.length = 0;
     env.setFile("_ignore/assets/pics/solo-after.png", makeBytes(20, 7));
-    uploader.onFileCreated(env.tfiles.get("_ignore/assets/pics/solo-after.png")!);
-    await waitUntil(() => queueStore.size() === 1 && uploader.getStats().active === 0);
+    uploader.onFileCreated(
+      env.tfiles.get("_ignore/assets/pics/solo-after.png")!,
+    );
+    await waitUntil(
+      () => queueStore.size() === 1 && uploader.getStats().active === 0,
+    );
     expect(propfindCalls).toEqual([
       { depth: "0", url: "https://dav.example.com/root/pics/solo-after.png" },
     ]);
@@ -1433,7 +1663,9 @@ describe("Protection & persistent LRU integration", () => {
       "_ignore/s3/pics/3.jpg": makeBytes(70, 3),
       "_ignore/s3/pics/4.jpg": makeBytes(80, 4),
     });
-    const queueA = new UploadQueueStore(createMemoryTable<PendingUploadRecord>());
+    const queueA = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
     const dirListCallsA: string[] = [];
     const singleProbeCallsA: string[] = [];
     const putCountA: string[] = [];
@@ -1465,9 +1697,21 @@ describe("Protection & persistent LRU integration", () => {
           }
           if (req.method === "PUT") {
             putCountA.push(req.url);
-            return { status: 200, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+            return {
+              status: 200,
+              headers: {},
+              text: "",
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
           }
-          return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+          return {
+            status: 500,
+            headers: {},
+            text: "",
+            json: null,
+            arrayBuffer: new ArrayBuffer(0),
+          };
         },
       },
     );
@@ -1475,7 +1719,9 @@ describe("Protection & persistent LRU integration", () => {
     for (const n of ["1.jpg", "2.jpg", "3.jpg", "4.jpg"]) {
       uploaderA.onFileCreated(envA.tfiles.get(`_ignore/s3/pics/${n}`)!);
     }
-    await waitUntil(() => queueA.size() === 0 && uploaderA.getStats().active === 0);
+    await waitUntil(
+      () => queueA.size() === 0 && uploaderA.getStats().active === 0,
+    );
     expect(dirListCallsA).toEqual(["vault/pics/"]);
     expect(singleProbeCallsA).toEqual([]);
     expect(putCountA).toHaveLength(4);
@@ -1486,7 +1732,9 @@ describe("Protection & persistent LRU integration", () => {
       "_ignore/s3/huge/2.jpg": makeBytes(60, 2),
       "_ignore/s3/huge/3.jpg": makeBytes(70, 3),
     });
-    const queueB = new UploadQueueStore(createMemoryTable<PendingUploadRecord>());
+    const queueB = new UploadQueueStore(
+      createMemoryTable<PendingUploadRecord>(),
+    );
     let dirListCallsB = 0;
     const singleProbeCallsB: string[] = [];
     let putCountB = 0;
@@ -1523,9 +1771,21 @@ describe("Protection & persistent LRU integration", () => {
           }
           if (req.method === "PUT") {
             putCountB++;
-            return { status: 200, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+            return {
+              status: 200,
+              headers: {},
+              text: "",
+              json: null,
+              arrayBuffer: new ArrayBuffer(0),
+            };
           }
-          return { status: 500, headers: {}, text: "", json: null, arrayBuffer: new ArrayBuffer(0) };
+          return {
+            status: 500,
+            headers: {},
+            text: "",
+            json: null,
+            arrayBuffer: new ArrayBuffer(0),
+          };
         },
       },
     );
@@ -1533,7 +1793,9 @@ describe("Protection & persistent LRU integration", () => {
     for (const n of ["1.jpg", "2.jpg", "3.jpg"]) {
       uploaderB.onFileCreated(envB.tfiles.get(`_ignore/s3/huge/${n}`)!);
     }
-    await waitUntil(() => queueB.size() === 0 && uploaderB.getStats().active === 0);
+    await waitUntil(
+      () => queueB.size() === 0 && uploaderB.getStats().active === 0,
+    );
     // Only 1 aborted dir list (maxPages = floor(3/3) = 1), NOT 3 repeated dir lists!
     expect(dirListCallsB).toBe(1);
     expect(singleProbeCallsB.sort()).toEqual([
@@ -1654,7 +1916,9 @@ describe("Protection & persistent LRU integration", () => {
 
     // 2. Normal upload marks uploaded-1.png as managed.
     uploader.onFileCreated(env.tfiles.get("_ignore/assets/uploaded-1.png")!);
-    await waitUntil(() => !uploader.isPathPending("_ignore/assets/uploaded-1.png"));
+    await waitUntil(
+      () => !uploader.isPathPending("_ignore/assets/uploaded-1.png"),
+    );
     expect(
       hydrator.getManagedEntries().has("_ignore/assets/uploaded-1.png"),
     ).toBe(true);
@@ -1667,7 +1931,9 @@ describe("Protection & persistent LRU integration", () => {
     env.setFile("_ignore/assets/uploaded-2.png", makeBytes(newSize, 9));
     uploader.onFileModified(env.tfiles.get("_ignore/assets/uploaded-2.png")!);
     releaseSecondPut();
-    await waitUntil(() => !uploader.isPathPending("_ignore/assets/uploaded-2.png"));
+    await waitUntil(
+      () => !uploader.isPathPending("_ignore/assets/uploaded-2.png"),
+    );
 
     expect(uploadedEvents).toEqual([
       `_ignore/assets/crash-recovered.png:${size600K}`,
@@ -1682,9 +1948,9 @@ describe("Protection & persistent LRU integration", () => {
     //    while offline-local.png stays untouched!
     const trim = await hydrator.enforceCacheLimit();
     expect(trim.dehydratedFiles).toBe(2);
-    expect(env.storage.get("_ignore/assets/offline-local.png")?.byteLength).toBe(
-      size600K,
-    );
+    expect(
+      env.storage.get("_ignore/assets/offline-local.png")?.byteLength,
+    ).toBe(size600K);
     expect(env.storage.get("_ignore/assets/uploaded-2.png")?.byteLength).toBe(
       newSize,
     );
@@ -1742,7 +2008,11 @@ describe("Protection & persistent LRU integration", () => {
     const putUrls: string[] = [];
     const uploader = new AttachmentUploader(
       env.app,
-      { ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule], showErrorNotices: false },
+      {
+        ...UPLOAD_ENABLED_SETTINGS,
+        rules: [webDavRule],
+        showErrorNotices: false,
+      },
       queueStore,
       {
         settleDelayMs: 0,
@@ -1772,7 +2042,10 @@ describe("Protection & persistent LRU integration", () => {
     );
 
     uploader.onFileCreated(env.tfiles.get("_ignore/assets/pic.png")!);
-    await waitUntil(() => uploader.getStats().active === 0 && uploader.getStats().failed === 1);
+    await waitUntil(
+      () =>
+        uploader.getStats().active === 0 && uploader.getStats().failed === 1,
+    );
 
     // Rolled back cleanly to original path; occupied target's blocked record untouched.
     expect(queueStore.has("_ignore/assets/pic.png")).toBe(true);
@@ -1914,7 +2187,10 @@ describe("Protection & persistent LRU integration", () => {
     ).toBe(350);
 
     // 3. Re-enabling allowUpload resumes the paused queued file automatically!
-    uploader.updateSettings({ ...UPLOAD_ENABLED_SETTINGS, rules: [webDavRule] });
+    uploader.updateSettings({
+      ...UPLOAD_ENABLED_SETTINGS,
+      rules: [webDavRule],
+    });
     await waitUntil(
       () => !uploader.isPathPending("_ignore/assets/renamed-paused.png"),
     );
@@ -2413,7 +2689,10 @@ describe("Stale remote copy tracking on file move", () => {
     uploader.enqueueFile(env.tfiles.get("_ignore/a/clash.png")!, {
       immediate: true,
     });
-    await waitUntil(() => !uploader.isPathPending("_ignore/a/clash.png") && putUrls.length === 1);
+    await waitUntil(
+      () =>
+        !uploader.isPathPending("_ignore/a/clash.png") && putUrls.length === 1,
+    );
     expect(collisions).toHaveLength(1);
     expect(collisions[0][0]).toBe("_ignore/a/clash.png");
     expect(collisions[0][1]).toMatch(/^_ignore\/a\/clash_\d{17}\.png$/);

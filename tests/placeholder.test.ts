@@ -190,10 +190,7 @@ describe("folder rule mapping & validation", () => {
     ).toBe("projects/alpha/assets");
 
     // Multi-segment ./media/files and wildcard ./*.assets
-    const mMulti = resolveRemoteTarget(
-      "docs/media/files/spec.pdf",
-      ordered,
-    );
+    const mMulti = resolveRemoteTarget("docs/media/files/spec.pdf", ordered);
     expect(mMulti?.rule.id).toBe("sub-multi");
     expect(mMulti?.remoteUrl).toBe(
       "https://multi.example.com/vault/docs/media/files/spec.pdf",
@@ -211,15 +208,17 @@ describe("folder rule mapping & validation", () => {
       "https://typora.example.com/vault/projects/Project-A.assets/banner.png",
     );
     expect(
-      resolveRuleFile(
-        "projects/Project-A.assets/banner.png",
-        wildcardRule,
-      )?.folderRoot,
+      resolveRuleFile("projects/Project-A.assets/banner.png", wildcardRule)
+        ?.folderRoot,
     ).toBe("projects/Project-A.assets");
 
     // Non-matching paths (filename named assets.png, sibling folder fixed-assets, root file, attachments)
-    expect(resolveRemoteTarget("projects/alpha/assets.png", ordered)).toBeNull();
-    expect(resolveRemoteTarget("_ignore/fixed-assets/pic.png", ordered)).toBeNull();
+    expect(
+      resolveRemoteTarget("projects/alpha/assets.png", ordered),
+    ).toBeNull();
+    expect(
+      resolveRemoteTarget("_ignore/fixed-assets/pic.png", ordered),
+    ).toBeNull();
     expect(resolveRemoteTarget("root-inline-image.png", ordered)).toBeNull();
     expect(
       resolveRemoteTarget("projects/beta/attachments/pic.png", ordered),
@@ -234,9 +233,9 @@ describe("folder rule mapping & validation", () => {
     ).toBeNull();
 
     // isMatchedSubfolderRoot aligns with resolveRuleFile(...).folderRoot (only root, not nested or same-name descendants)
-    expect(
-      isMatchedSubfolderRoot("projects/alpha/assets", subfolderRule),
-    ).toBe(true);
+    expect(isMatchedSubfolderRoot("projects/alpha/assets", subfolderRule)).toBe(
+      true,
+    );
     expect(
       isMatchedSubfolderRoot("projects/alpha/assets/sub", subfolderRule),
     ).toBe(false);
@@ -257,19 +256,27 @@ describe("folder rule mapping & validation", () => {
     ).toEqual(["projects/alpha/assets/sub.png"]);
     expect(
       Array.from(
-        iterRuleFiles(files, subfolderRule, ["png"], [
-          { ...fixedRule, enabled: false },
+        iterRuleFiles(
+          files,
           subfolderRule,
-        ]),
+          ["png"],
+          [{ ...fixedRule, enabled: false }, subfolderRule],
+        ),
       ).map((x) => x.file.path),
     ).toEqual(["_ignore/assets/fixed.png", "projects/alpha/assets/sub.png"]);
 
     // Shadowing detection
     expect(doesRuleShadow(fixedRule, subfolderRule)).toBe(false);
     expect(doesRuleShadow(subfolderRule, fixedRule)).toBe(true);
-    expect(doesRuleShadow(wildcardRule, { localFolder: "Projects/Note.assets" })).toBe(true);
-    expect(doesRuleShadow(subfolderRule, { localFolder: "./media/assets" })).toBe(true);
-    expect(doesRuleShadow({ localFolder: "./media/assets" }, subfolderRule)).toBe(false);
+    expect(
+      doesRuleShadow(wildcardRule, { localFolder: "Projects/Note.assets" }),
+    ).toBe(true);
+    expect(
+      doesRuleShadow(subfolderRule, { localFolder: "./media/assets" }),
+    ).toBe(true);
+    expect(
+      doesRuleShadow({ localFolder: "./media/assets" }, subfolderRule),
+    ).toBe(false);
 
     expect(findShadowingRule(fixedRule, [fixedRule, subfolderRule])).toBeNull();
     expect(findShadowingRule(fixedRule, [subfolderRule, fixedRule])?.id).toBe(
@@ -407,19 +414,19 @@ describe("folder rule mapping & validation", () => {
       resolveS3Credentials(s3PathRule, createMapSecretResolver({})),
     ).toThrow(/s3-secret/);
 
-    const t1 = resolveRemoteTarget(
-      "_ignore/s3/pics/photo (1) + 12月.jpg",
-      [s3VhostRule, s3PathRule],
-    );
+    const t1 = resolveRemoteTarget("_ignore/s3/pics/photo (1) + 12月.jpg", [
+      s3VhostRule,
+      s3PathRule,
+    ]);
     expect(t1?.rule.id).toBe("s3-path");
     expect(t1?.remoteUrl).toBe(
       "http://127.0.0.1:9000/media/vault/assets/pics/photo%20%281%29%20%2B%2012%E6%9C%88.jpg",
     );
 
-    const t2 = resolveRemoteTarget(
-      "_ignore/s3/sub/doc.pdf",
-      [s3VhostRule, s3PathRule],
-    );
+    const t2 = resolveRemoteTarget("_ignore/s3/sub/doc.pdf", [
+      s3VhostRule,
+      s3PathRule,
+    ]);
     expect(t2?.rule.id).toBe("s3-vhost");
     expect(t2?.remoteUrl).toBe(
       "https://my-bucket.s3.us-west-2.amazonaws.com/doc.pdf",

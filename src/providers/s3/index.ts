@@ -91,11 +91,12 @@ export function extractRelativePathFromS3Key(
 
 function buildS3FullKey(rule: S3Rule, relativePath: string): string {
   const cleanRel = trimSlashes(relativePath);
+  if (!cleanRel) return "";
   const prefix = normalizeS3Prefix(rule.prefix);
   return prefix ? `${prefix}/${cleanRel}` : cleanRel;
 }
 
-export interface BuildS3ListUrlOptions {
+interface BuildS3ListUrlOptions {
   continuationToken?: string;
   maxKeys?: number;
   /** Exact S3 prefix override (used verbatim without appending a trailing slash). */
@@ -140,7 +141,7 @@ export function buildS3ListUrl(
   return url.toString();
 }
 
-export class S3Provider implements RemoteProvider<S3Rule> {
+class S3Provider implements RemoteProvider<S3Rule> {
   buildObjectUrl(rule: S3Rule, relativePath: string): string {
     return buildS3ObjectUrl(rule, relativePath);
   }
@@ -228,7 +229,12 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     pageLabel: (pageNum: number, maxPages: number) => string,
     errorPrefix: (pageNum: number) => string,
     onObject: (obj: ListObjectsV2Page["objects"][number]) => void,
-  ): Promise<{ scannedPages: number; complete: boolean; error?: string }> {
+  ): Promise<{
+    scannedPages: number;
+    complete: boolean;
+    exceededMaxPages?: boolean;
+    error?: string;
+  }> {
     const maxPages = Math.max(1, ctx.maxPages ?? DEFAULT_MAX_PAGES);
     const seenTokens = new Set<string>();
     let continuationToken: string | undefined;
@@ -239,6 +245,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
         return {
           scannedPages,
           complete: false,
+          exceededMaxPages: true,
           error: `S3 ListObjectsV2 exceeded max page limit (${maxPages})`,
         };
       }
@@ -277,8 +284,8 @@ export class S3Provider implements RemoteProvider<S3Rule> {
 
   /**
    * Shallowly lists direct objects inside `relativeDir` via `ListObjectsV2(prefix=<dir/>, delimiter=/)`.
-   * Returns null if pagination exceeds `ctx.maxPages` (or pagination metadata is invalid) so the caller
-   * can fall back cleanly to per-file `statObject`.
+   * Returns null only if pagination exceeds `ctx.maxPages` so the caller can fall back cleanly
+   * to per-file `statObject`. Throws on cancellation or malformed pagination metadata.
    */
   async listDirectory(
     rule: S3Rule,
@@ -309,12 +316,23 @@ export class S3Provider implements RemoteProvider<S3Rule> {
         });
       },
     );
-    if (!res.complete && res.error?.includes("max page limit")) {
+    if (res.exceededMaxPages) {
       ctx.log?.(
-        `S3 batch dir "${cleanDir || "/"}" exceeded maxPages budget (${Math.max(1, ctx.maxPages ?? DEFAULT_MAX_PAGES)}); falling back to per-file probe`,
+        `S3 batch dir "${cleanDir || "/"}" exceeded maxPages budget (${res.scannedPages}); falling back to per-file probe`,
+      );
+      return null;
+    }
+    if (ctx.isCancelled?.()) {
+      throw new TransferCancelledError();
+    }
+    if (!res.complete) {
+      throw formatProviderError(
+        res.error ?? "S3 directory list failed",
+        rule,
+        ctx.secrets,
       );
     }
-    return res.complete ? entries : null;
+    return entries;
   }
 
   async putObject(
@@ -326,7 +344,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     const url = this.buildObjectUrl(rule, relativePath);
     if (!url) throw new Error(S3_URL_ERROR);
 
-    if (ctx.multipart) {
+    if (ctx.multipart && body.byteLength > 0) {
       return this.putObjectMultipart(
         rule,
         url,
@@ -434,9 +452,14 @@ export class S3Provider implements RemoteProvider<S3Rule> {
         });
         assertOkStatus(completeRes.status, `HTTP ${completeRes.status} while completing multipart upload for ${relativePath}`, rule, ctx.secrets);
 
-        const parsed = completeRes.text?.trim()
-          ? parseCompleteMultipartUploadResult(completeRes.text)
-          : {};
+        let parsed: { etag?: string; error?: string };
+        try {
+          parsed = completeRes.text?.trim()
+            ? parseCompleteMultipartUploadResult(completeRes.text)
+            : {};
+        } catch (err) {
+          throw formatProviderError(errorMessage(err), rule, ctx.secrets);
+        }
         if (parsed.error) {
           throw formatProviderError(
             `S3 CompleteMultipartUpload failed for ${relativePath}: ${parsed.error}`,
@@ -555,25 +578,31 @@ export class S3Provider implements RemoteProvider<S3Rule> {
 
         const parsed = parseDeleteObjectsXml(res.text);
         const errorByRel = new Map<string, string>();
+        let unmatchedError: string | null = null;
         for (const errItem of parsed.errors) {
+          const detail =
+            errItem.message && errItem.message !== errItem.code
+              ? `${errItem.code}: ${errItem.message}`
+              : errItem.code;
+          const safeDetail = redactRuleSecrets(detail, rule, ctx.secrets);
           const rel = keyToRel.get(errItem.key);
           if (rel) {
-            const detail =
-              errItem.message && errItem.message !== errItem.code
-                ? `${errItem.code}: ${errItem.message}`
-                : errItem.code;
-            errorByRel.set(
-              rel,
-              redactRuleSecrets(detail, rule, ctx.secrets),
-            );
+            errorByRel.set(rel, safeDetail);
+          } else if (!unmatchedError) {
+            unmatchedError = safeDetail;
           }
         }
 
+        const confirmedDeleted = unmatchedError
+          ? new Set(parsed.deletedKeys)
+          : null;
         for (const key of keys) {
           const rel = keyToRel.get(key)!;
           const errMsg = errorByRel.get(rel);
           if (errMsg) {
             failed.push({ relativePath: rel, error: errMsg });
+          } else if (unmatchedError && !confirmedDeleted!.has(key)) {
+            failed.push({ relativePath: rel, error: unmatchedError });
           } else {
             deleted.push(rel);
           }

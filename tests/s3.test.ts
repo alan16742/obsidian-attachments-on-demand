@@ -394,7 +394,8 @@ describe("S3 ListObjectsV2 XML parsing", () => {
 
     const urlEncodedXml = `<s3:ListBucketResult xmlns:s3="http://s3.amazonaws.com/doc/2006-03-01/">
       <s3:EncodingType>url</s3:EncodingType>
-      <s3:IsTruncated>false</s3:IsTruncated>
+      <s3:IsTruncated>true</s3:IsTruncated>
+      <s3:NextContinuationToken>1ueGcxLPRx1Tr/XYExHnhbY+abc==</s3:NextContinuationToken>
       <s3:Contents>
         <s3:Key>vault/assets/12%E6%9C%88+pic%2B1.png</s3:Key>
         <s3:Size>42</s3:Size>
@@ -402,7 +403,9 @@ describe("S3 ListObjectsV2 XML parsing", () => {
     </s3:ListBucketResult>`;
     const page2 = parseListObjectsV2Xml(urlEncodedXml);
     expect(page2.objects[0].key).toBe("vault/assets/12月 pic+1.png");
-    expect(page2.isTruncated).toBe(false);
+    expect(page2.isTruncated).toBe(true);
+    // EncodingType=url must not corrupt '+' inside base64 NextContinuationToken.
+    expect(page2.nextContinuationToken).toBe("1ueGcxLPRx1Tr/XYExHnhbY+abc==");
 
     // Preserves leading/trailing spaces inside S3 keys and handles CDATA/comments.
     const spacesXml = `<ListBucketResult>

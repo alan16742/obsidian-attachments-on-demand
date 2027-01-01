@@ -4,7 +4,7 @@ import { getDirectLinkCategory } from "../core/settings";
 
 const HTML_EXTENSIONS = new Set(["html", "htm", "xhtml"]);
 
-export interface PayloadValidationResult {
+interface PayloadValidationResult {
   ok: boolean;
   reason?: string;
 }

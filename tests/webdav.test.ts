@@ -1056,7 +1056,21 @@ describe("WebDAV PROPFIND scanner & dehydrator", () => {
       etag: '"abc-123"',
     });
 
-    // listDirectory: 404 -> empty Map
+    // listDirectory: missing root throws loudly, missing subdir returns empty Map
+    await expect(
+      webDavProvider.listDirectory(sampleRule, "", {
+        secrets: sampleSecrets,
+        retryDelayBaseMs: 0,
+        requestFn: async () => ({
+          status: 404,
+          headers: {},
+          text: "Not Found",
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+        }),
+      }),
+    ).rejects.toThrow(/404/);
+
     const missingDir = await webDavProvider.listDirectory(sampleRule, "pics/new-sub", {
       secrets: sampleSecrets,
       retryDelayBaseMs: 0,

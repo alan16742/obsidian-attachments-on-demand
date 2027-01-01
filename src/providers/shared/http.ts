@@ -3,7 +3,7 @@ import {
   type RequestUrlParam,
   type RequestUrlResponse,
 } from "obsidian";
-import { buildRemoteVersion, errorMessage } from "../../core/rules";
+import { buildRemoteVersion, errorMessage, trimSlashes } from "../../core/rules";
 import { ConcurrencyLimiter } from "../../core/concurrency-limiter";
 import {
   EMPTY_SECRET_RESOLVER,
@@ -138,7 +138,7 @@ export function buildRuleAuthHeaders(
   return applyHeaders(headers, rule.customHeaders, { skipEmptyValue: true });
 }
 
-export interface ContentRangeInfo {
+interface ContentRangeInfo {
   start: number;
   end: number;
   total: number;
@@ -177,7 +177,7 @@ export class TransferCancelledError extends Error {
   }
 }
 
-export interface RequestWithRetryOptions {
+interface RequestWithRetryOptions {
   doRequest: RequestUrlFn;
   buildParam: () => Promise<RequestUrlParam>;
   rule: FolderRule;
@@ -186,7 +186,6 @@ export interface RequestWithRetryOptions {
   log: (msg: string, ...args: unknown[]) => void;
   label: string;
   retryDelayBaseMs?: number;
-  createCancelError?: () => Error;
 }
 
 /**
@@ -205,14 +204,13 @@ export async function requestWithRetry(
     log,
     label,
     retryDelayBaseMs = DEFAULT_RETRY_DELAY_BASE_MS,
-    createCancelError = () => new TransferCancelledError(),
   } = options;
 
   for (let attempt = 1; ; attempt++) {
-    if (isCancelled()) throw createCancelError();
+    if (isCancelled()) throw new TransferCancelledError();
     // Let local request-building errors (e.g. missing credentials/secrets) fail immediately without retrying.
     const param = await buildParam();
-    if (isCancelled()) throw createCancelError();
+    if (isCancelled()) throw new TransferCancelledError();
     try {
       const res = await doRequest(param);
       if (!RETRYABLE_HTTP_STATUSES.has(res.status) || attempt === MAX_ATTEMPTS) {
@@ -223,7 +221,7 @@ export async function requestWithRetry(
       );
     } catch (err) {
       if (err instanceof TransferCancelledError || isCancelled()) {
-        throw createCancelError();
+        throw new TransferCancelledError();
       }
       const safeErr = formatProviderError(errorMessage(err), rule, secrets);
       if (attempt === MAX_ATTEMPTS) throw safeErr;
@@ -255,6 +253,13 @@ function toArrayBufferBody(
   if (body instanceof ArrayBuffer) return body;
   const bytes =
     typeof body === "string" ? new TextEncoder().encode(body) : body;
+  if (
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes.buffer;
+  }
   return bytes.buffer.slice(
     bytes.byteOffset,
     bytes.byteOffset + bytes.byteLength,
@@ -339,7 +344,7 @@ export async function sendDeleteObject<TRule extends FolderRule>(
 }
 
 export function dedupeRelativePaths(relativePaths: string[]): string[] {
-  return Array.from(new Set(relativePaths.filter(Boolean)));
+  return Array.from(new Set(relativePaths.filter((p) => Boolean(trimSlashes(p)))));
 }
 
 export function failAllDeletes(

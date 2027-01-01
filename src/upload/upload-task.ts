@@ -5,7 +5,6 @@ import {
   resolveRemoteTarget,
   TransferCancelledError,
   type ObjectTransferContext,
-  type RequestUrlFn,
 } from "../providers";
 import {
   baseName,
@@ -37,32 +36,33 @@ export interface UploadTaskContext {
   getSettings: () => AttachmentsOnDemandSettings;
   queueStore: UploadQueueStore;
   suppressor: InternalWriteSuppressor;
-  secrets: SecretResolver;
   existenceResolver: RemoteExistenceResolver;
   activeUploads: ReadonlyMap<string, unknown>;
-  requestFn?: RequestUrlFn;
-  getProviderCacheScope: () => object;
-  retryDelayBaseMs?: number;
+  getTransferContext: () => ObjectTransferContext & { secrets: SecretResolver };
   now?: () => number;
   isDestroyed: () => boolean;
   log: (msg: string, ...args: unknown[]) => void;
   getBaseline?: (path: string) => LruManagedEntry | undefined;
   onFileRenamed?: (oldPath: string, newPath: string) => void;
   onCollisionRenamed?: (oldPath: string, newPath: string) => void;
-  onFileUploaded?: (info: UploadedFileMetadata) => void;
-  onConflict?: (conflict: ConflictRecord) => void;
-  onConflictResolved?: (path: string) => void;
-  onErrorNotice: (fileName: string, reason: string) => void;
 }
 
-export interface UploadTaskHooks {
+interface UploadTaskHooks {
   onActivePathAdded: (extraPath: string) => void;
-  requestRequeue: (nextPath: string) => void;
   onUploadProgress?: (
     path: string,
     uploadedBytes: number,
     totalBytes: number,
   ) => void;
+}
+
+interface UploadTaskResult {
+  status: UploadStatus;
+  uploaded?: UploadedFileMetadata;
+  resolvedConflictPath?: string;
+  conflict?: ConflictRecord;
+  requeuePath?: string;
+  errorNotice?: { fileName: string; reason: string };
 }
 
 function blockForSizeLimit(
@@ -72,7 +72,7 @@ function blockForSizeLimit(
   byteSize: number,
   record: PendingUploadRecord,
   mtime?: number,
-): UploadStatus {
+): UploadTaskResult {
   const maxUploadSizeMB = ctx.getSettings().maxUploadSizeMB;
   const msg = `File (${(byteSize / 1024 / 1024).toFixed(1)} MiB) exceeds Max upload file size (${maxUploadSizeMB} MiB)`;
   ctx.queueStore.patch(path, {
@@ -82,8 +82,7 @@ function blockForSizeLimit(
     lastError: msg,
     blocked: true,
   });
-  ctx.onErrorNotice(fileName, msg);
-  return "failed";
+  return { status: "failed", errorNotice: { fileName, reason: msg } };
 }
 
 function reconcilePostUpload(
@@ -97,8 +96,7 @@ function reconcilePostUpload(
     uploadedRemoteUrl: string;
     uploadedRemoteVersion?: string;
   },
-  hooks: UploadTaskHooks,
-): void {
+): UploadTaskResult {
   const {
     currentPath,
     renamedFrom,
@@ -131,6 +129,7 @@ function reconcilePostUpload(
   const suffix = renamedFrom ? `, renamed from ${renamedFrom}` : "";
 
   if (fileChangedDuringUpload || recordMovedForward) {
+    let requeuePath: string | undefined;
     if (latestRecord) {
       ctx.queueStore.patch(currentPath, {
         size:
@@ -146,36 +145,35 @@ function reconcilePostUpload(
         blocked: undefined,
       });
       if (!ctx.isDestroyed()) {
-        hooks.requestRequeue(currentPath);
+        requeuePath = currentPath;
       }
     }
     ctx.log(
       `Uploaded ${currentPath} (${uploadedBytes} bytes${suffix}); newer local changes detected, re-queued`,
     );
-    return;
+    return { status: "uploaded", requeuePath };
   }
 
   // Snapshot matches both local file and queue record; safe to clear pending mark.
   if (latestRecord) {
     ctx.queueStore.delete(currentPath);
   }
-  ctx.onConflictResolved?.(currentPath);
-  if (
+  const uploaded =
     latestFile !== null &&
     latestFile.stat.size > 0 &&
     latestFile.stat.size === uploadedBytes &&
     latestFile.stat.mtime === snapshotMtime &&
     uploadedRemoteUrl
-  ) {
-    ctx.onFileUploaded?.({
-      path: currentPath,
-      size: latestFile.stat.size,
-      mtime: latestFile.stat.mtime,
-      remoteUrl: uploadedRemoteUrl,
-      remoteVersion: uploadedRemoteVersion,
-    });
-  }
+      ? {
+          path: currentPath,
+          size: latestFile.stat.size,
+          mtime: latestFile.stat.mtime,
+          remoteUrl: uploadedRemoteUrl,
+          remoteVersion: uploadedRemoteVersion,
+        }
+      : undefined;
   ctx.log(`Uploaded ${currentPath} (${uploadedBytes} bytes${suffix})`);
+  return { status: "uploaded", resolvedConflictPath: currentPath, uploaded };
 }
 
 /**
@@ -189,28 +187,29 @@ export async function executeUploadTask(
   initialPath: string,
   options: { skipRemoteCheck?: boolean; forceOverwrite?: boolean },
   hooks: UploadTaskHooks,
-): Promise<UploadStatus> {
+): Promise<UploadTaskResult> {
   let currentPath = initialPath;
   let renamedFrom: string | undefined;
+  const transferCtx = ctx.getTransferContext();
 
   try {
-    if (ctx.isDestroyed()) return "cancelled";
+    if (ctx.isDestroyed()) return { status: "cancelled" };
     const settings = ctx.getSettings();
-    if (!settings.allowUpload) return "skipped";
+    if (!settings.allowUpload) return { status: "skipped" };
 
     let record = ctx.queueStore.get(currentPath);
-    if (!record) return "skipped";
+    if (!record) return { status: "skipped" };
 
     const abstract = ctx.app.vault.getAbstractFileByPath(currentPath);
     if (!(abstract instanceof TFile)) {
       ctx.queueStore.delete(currentPath);
-      return "skipped";
+      return { status: "skipped" };
     }
     let currentFile = abstract;
 
     if (currentFile.stat.size <= 0) {
       ctx.queueStore.delete(currentPath);
-      return "skipped";
+      return { status: "skipped" };
     }
 
     const resolved = resolveRemoteTarget(currentPath, settings.rules);
@@ -220,7 +219,7 @@ export async function executeUploadTask(
         lastError: "Matching rule is disabled or incomplete",
         blocked: true,
       });
-      return "failed";
+      return { status: "failed" };
     }
 
     const rule = resolved.rule;
@@ -235,7 +234,7 @@ export async function executeUploadTask(
           lastError: `Rule changed (${prevRuleId} -> ${rule.id}); please clear queue if intentional`,
           blocked: true,
         });
-        return "failed";
+        return { status: "failed" };
       }
       // Previous rule was deleted and replaced for the same folder: adopt the new rule ID cleanly.
       record =
@@ -259,15 +258,6 @@ export async function executeUploadTask(
     }
 
     const provider = getProviderForRule(rule);
-    const transferCtx: ObjectTransferContext = {
-      requestFn: ctx.requestFn,
-      secrets: ctx.secrets,
-      isCancelled: ctx.isDestroyed,
-      log: ctx.log,
-      cacheScope: ctx.getProviderCacheScope(),
-      retryDelayBaseMs: ctx.retryDelayBaseMs,
-    };
-
     let targetRelativePath = resolved.relativePath;
     let uploadedRemoteUrl = resolved.remoteUrl;
 
@@ -294,22 +284,24 @@ export async function executeUploadTask(
           )
         ) {
           ctx.queueStore.delete(currentPath);
-          ctx.onConflictResolved?.(currentPath);
-          ctx.onFileUploaded?.({
-            path: currentPath,
-            size: currentFile.stat.size,
-            mtime: currentFile.stat.mtime,
-            remoteUrl: uploadedRemoteUrl,
-            remoteVersion,
-          });
           ctx.log(
             "Crash recovery: remote object already matches uploaded size, clearing pending mark:",
             currentPath,
           );
-          return "uploaded";
+          return {
+            status: "uploaded",
+            resolvedConflictPath: currentPath,
+            uploaded: {
+              path: currentPath,
+              size: currentFile.stat.size,
+              mtime: currentFile.stat.mtime,
+              remoteUrl: uploadedRemoteUrl,
+              remoteVersion,
+            },
+          };
         }
 
-        if (!ctx.getSettings().allowUpload) return "skipped";
+        if (!ctx.getSettings().allowUpload) return { status: "skipped" };
 
         const baseline = ctx.getBaseline?.(currentPath);
         const hasMatchingBaseline = Boolean(
@@ -331,25 +323,18 @@ export async function executeUploadTask(
             );
           } else {
             ctx.queueStore.delete(currentPath);
-            ctx.onConflict?.(decision.conflict);
             ctx.log(
               `Upload paused due to ${decision.conflict.kind === "weak_remote_version" ? "weak remote version" : "conflict"}:`,
               currentPath,
             );
-            return "conflict";
+            return { status: "conflict", conflict: decision.conflict };
           }
         } else {
           // New file colliding with an existing remote object (no baseline):
           // Scheme A: rename local file with timestamp, update note links, restore 0-byte placeholder.
           const renamed = await resolveLocalCollisionRename(currentFile, rule, {
-            app: ctx.app,
-            queueStore: ctx.queueStore,
-            suppressor: ctx.suppressor,
-            activeUploads: ctx.activeUploads,
-            now: ctx.now,
-            log: ctx.log,
+            ...ctx,
             onActivePathAdded: hooks.onActivePathAdded,
-            onFileRenamed: ctx.onFileRenamed,
           });
 
           renamedFrom = renamed.oldPath;
@@ -369,7 +354,7 @@ export async function executeUploadTask(
     const bytes = await ctx.app.vault.readBinary(currentFile);
     if (bytes.byteLength === 0) {
       ctx.queueStore.delete(currentPath);
-      return "skipped";
+      return { status: "skipped" };
     }
     if (bytes.byteLength > maxUploadBytes) {
       return blockForSizeLimit(
@@ -388,22 +373,16 @@ export async function executeUploadTask(
     });
     // Ensure inFlight=true hits IndexedDB before dispatching PUT for crash recovery.
     await ctx.queueStore.whenPersisted();
-    if (ctx.isDestroyed()) return "cancelled";
+    if (ctx.isDestroyed()) return { status: "cancelled" };
     if (!ctx.getSettings().allowUpload) {
       ctx.queueStore.patch(currentPath, { inFlight: false });
-      return "skipped";
+      return { status: "skipped" };
     }
 
-    ctx.log(
-      "Uploading attachment:",
-      currentPath,
-      "->",
-      provider.buildObjectUrl(rule, targetRelativePath),
-    );
+    ctx.log("Uploading attachment:", currentPath, "->", uploadedRemoteUrl);
     const uploadSettings = ctx.getSettings();
     const chunkSizeBytes = uploadSettings.chunkSizeMB * 1024 * 1024;
     const useMultipart = bytes.byteLength > chunkSizeBytes;
-    hooks.onUploadProgress?.(currentPath, 0, bytes.byteLength);
     const putResult = await provider.putObject(
       rule,
       targetRelativePath,
@@ -431,30 +410,24 @@ export async function executeUploadTask(
       { etag: putResult.etag, lastModified: putResult.lastModified },
     );
 
-    reconcilePostUpload(
-      ctx,
-      {
-        currentPath,
-        renamedFrom,
-        snapshotSize,
-        snapshotMtime,
-        uploadedBytes: bytes.byteLength,
-        uploadedRemoteUrl,
-        uploadedRemoteVersion: putResult.remoteVersion,
-      },
-      hooks,
-    );
-
-    return "uploaded";
+    return reconcilePostUpload(ctx, {
+      currentPath,
+      renamedFrom,
+      snapshotSize,
+      snapshotMtime,
+      uploadedBytes: bytes.byteLength,
+      uploadedRemoteUrl,
+      uploadedRemoteVersion: putResult.remoteVersion,
+    });
   } catch (err) {
     if (err instanceof TransferCancelledError || ctx.isDestroyed()) {
-      return "cancelled";
+      return { status: "cancelled" };
     }
 
     const matched = resolveRemoteTarget(currentPath, ctx.getSettings().rules);
     const rawReason = errorMessage(err);
     const safeReason = matched
-      ? redactRuleSecrets(rawReason, matched.rule, ctx.secrets)
+      ? redactRuleSecrets(rawReason, matched.rule, transferCtx.secrets)
       : rawReason;
 
     const cur = ctx.queueStore.get(currentPath);
@@ -470,7 +443,9 @@ export async function executeUploadTask(
       currentPath,
       safeReason,
     );
-    ctx.onErrorNotice(baseName(currentPath), safeReason);
-    return "failed";
+    return {
+      status: "failed",
+      errorNotice: { fileName: baseName(currentPath), reason: safeReason },
+    };
   }
 }

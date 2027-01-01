@@ -1,6 +1,5 @@
 import {
   normalizeBaseUrl,
-  normalizeFolder,
   trimSlashes,
 } from "../../core/rules";
 import type { S3Rule } from "../../core/types";
@@ -9,6 +8,7 @@ import {
   readString,
   readTrimmed,
   readUrl,
+  trimTrailingSlashes,
   type ProviderMeta,
 } from "../shared/descriptor";
 
@@ -30,7 +30,12 @@ function normalizeS3Bucket(bucket: string): string {
 }
 
 export function normalizeS3Prefix(prefix: string): string {
-  return normalizeFolder(prefix);
+  return trimSlashes(
+    prefix
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^(?:\.\/)+/, ""),
+  );
 }
 
 /**
@@ -65,8 +70,6 @@ export function buildS3ObjectUrl(rule: S3Rule, relativePath: string): string {
 }
 
 export const s3Meta: ProviderMeta<S3Rule> = {
-  id: "s3",
-  tag: "[S3]",
   label: () => "S3",
   secretFields: [
     {
@@ -79,7 +82,10 @@ export const s3Meta: ProviderMeta<S3Rule> = {
       label: "S3 Session Token",
     },
   ],
-  extraRedactValues: (rule) => (rule.accessKeyId ? [rule.accessKeyId] : []),
+  extraRedactValues: (rule) => {
+    const ak = rule.accessKeyId.trim();
+    return ak ? [ak] : [];
+  },
   createDefault: (common) => ({
     ...common,
     provider: "s3",
@@ -112,7 +118,7 @@ export const s3Meta: ProviderMeta<S3Rule> = {
       key: "endpoint",
       name: () => t("settings.s3.endpoint.name"),
       placeholder: "https://s3.us-east-1.amazonaws.com",
-      transform: (v) => v.trim().replace(/\/+$/, ""),
+      transform: trimTrailingSlashes,
       fullWidth: true,
       mappingField: true,
       required: true,

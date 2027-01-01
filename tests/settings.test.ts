@@ -51,6 +51,20 @@ describe("settings sanitization", () => {
     expect(sanitized.maxUploadSizeMB).toBe(100);
     expect(sanitized.allowUpload).toBe(false);
     expect(sanitizeSettings({ allowUpload: true }).allowUpload).toBe(true);
+    expect(
+      sanitizeSettings({ showErrorNotices: undefined }).showErrorNotices,
+    ).toBe(true);
+    expect(
+      sanitizeSettings({
+        chunkSizeMB: null as never,
+        failureCooldownSeconds: "" as never,
+        maxUploadSizeMB: false as never,
+      }),
+    ).toMatchObject({
+      chunkSizeMB: DEFAULT_SETTINGS.chunkSizeMB,
+      failureCooldownSeconds: DEFAULT_SETTINGS.failureCooldownSeconds,
+      maxUploadSizeMB: DEFAULT_SETTINGS.maxUploadSizeMB,
+    });
     expect(sanitizeSettings({ maxUploadSizeMB: 0 }).maxUploadSizeMB).toBe(1);
     expect(sanitizeSettings({ maxUploadSizeMB: 9999 }).maxUploadSizeMB).toBe(
       512,

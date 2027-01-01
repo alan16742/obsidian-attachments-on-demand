@@ -276,9 +276,11 @@ export class AttachmentsOnDemandSettingTab extends PluginSettingTab {
           .setValue(String(this.plugin.settings[key]))
           .onChange(async (value) => {
             const trimmed = value.trim();
-            if (trimmed === "" && emptyValue !== undefined) {
-              this.plugin.settings[key] = emptyValue;
-              await this.plugin.saveSettings();
+            if (trimmed === "") {
+              if (emptyValue !== undefined) {
+                this.plugin.settings[key] = emptyValue;
+                await this.plugin.saveSettings();
+              }
               return;
             }
             const parsed = Number(trimmed);

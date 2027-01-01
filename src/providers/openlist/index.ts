@@ -20,6 +20,7 @@ import {
   normalizeOpenListPath,
 } from "./meta";
 import {
+  formatOpenListFailure,
   tryOpenListMultipartUpload,
   type OpenListEnvelope,
 } from "./multipart";
@@ -78,7 +79,6 @@ interface OpenListFsEntry {
   size?: number;
   is_dir?: boolean;
   modified?: string;
-  raw_url?: string;
   sign?: string;
 }
 
@@ -174,10 +174,6 @@ function resolveFolderPassword(
     : "";
 }
 
-function formatOpenListFailure(label: string, code: number, message: string): string {
-  return `${label} failed (${code}): ${message || "unknown error"}`;
-}
-
 function splitParentAndName(fullPath: string): { dir: string; name: string } {
   const clean = normalizeOpenListPath(fullPath);
   const slash = clean.lastIndexOf("/");
@@ -187,7 +183,7 @@ function splitParentAndName(fullPath: string): { dir: string; name: string } {
   return { dir: clean.slice(0, slash), name: clean.slice(slash + 1) };
 }
 
-export class OpenListProvider implements RemoteProvider<OpenListRule> {
+class OpenListProvider implements RemoteProvider<OpenListRule> {
   buildObjectUrl(rule: OpenListRule, relativePath: string): string {
     return buildOpenListObjectUrl(rule, relativePath);
   }
@@ -335,7 +331,6 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
     entries: OpenListFsEntry[];
     notFound: boolean;
     exceededMaxPages: boolean;
-    scannedPages: number;
   }> {
     const fullDir = buildOpenListFullPath(rule, relativeDir);
     const password = resolveFolderPassword(rule, ctx.secrets);
@@ -357,7 +352,6 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
       entries,
       notFound: false,
       exceededMaxPages: false,
-      scannedPages,
       ...overrides,
     });
 
@@ -434,7 +428,9 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
       );
       return null;
     }
-    if (ctx.isCancelled?.()) return null;
+    if (ctx.isCancelled?.()) {
+      throw new TransferCancelledError();
+    }
 
     const map = new Map<string, RemoteObjectStat>();
     for (const item of res.entries) {
@@ -554,7 +550,9 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
     relativePath: string,
     ctx: ObjectTransferContext = {},
   ): Promise<void> {
+    if (ctx.isCancelled?.()) throw new TransferCancelledError();
     const res = await this.deleteObjects(rule, [relativePath], ctx);
+    if (ctx.isCancelled?.()) throw new TransferCancelledError();
     if (res.failed.length > 0) {
       throw new Error(res.failed[0].error);
     }

@@ -273,7 +273,7 @@ export class RuleSettingsController {
           .setValue(readString(rec, secretKey))
           .onChange((val) => setFieldValue((val ?? "").trim())),
       );
-    if (field.required || secretSpec?.required) this.markRequired(setting);
+    if (secretSpec?.required) this.markRequired(setting);
     return this.registerFieldValidator(
       rule.id,
       setting.settingEl,
@@ -300,6 +300,10 @@ export class RuleSettingsController {
       name: `${providerLabel} ${titleText}`,
       render: (setting: Setting) => {
         const live = this.getLiveRule(ruleId) ?? rule;
+        const liveProviderLabel = getProviderDescriptor(live).label();
+        const liveTitleText =
+          live.localFolder ||
+          t("settings.rule.defaultTitle", { index: index + 1 });
         setting.setClass("aod-rule-header");
         setting.nameEl.empty();
 
@@ -333,13 +337,13 @@ export class RuleSettingsController {
           cls: live.enabled
             ? "aod-rule-title"
             : "aod-rule-title aod-rule-title-disabled",
-          text: titleText,
+          text: liveTitleText,
         });
         const subtitleEl = metaEl.createDiv({ cls: "aod-rule-subtitle" });
         subtitleEl.createSpan({
           text: live.enabled
-            ? providerLabel
-            : `${providerLabel} · ${t("settings.rule.disabledTag")}`,
+            ? liveProviderLabel
+            : `${liveProviderLabel} · ${t("settings.rule.disabledTag")}`,
         });
 
         const warnIconEl = subtitleEl.createSpan({
@@ -607,6 +611,7 @@ export class RuleSettingsController {
                     curr.id,
                     curr,
                   );
+                  this.editedMappingRuleIds.add(ruleId);
                   await this.plugin.saveSettings();
                   this.onUpdate();
                   this.syncAllRuleWarnings();

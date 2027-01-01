@@ -32,7 +32,15 @@ interface OpenListMultipartSession {
   error?: string;
 }
 
-export type OpenListRequestApiFn = <T = unknown>(
+export function formatOpenListFailure(
+  label: string,
+  code: number,
+  message: string,
+): string {
+  return `${label} failed (${code}): ${message || "unknown error"}`;
+}
+
+type OpenListRequestApiFn = <T = unknown>(
   apiPath: string,
   ctx: ObjectTransferContext,
   req: Omit<ProviderRequestOptions, "url"> & {
@@ -112,7 +120,11 @@ export async function tryOpenListMultipartUpload(
       return null;
     }
     throw formatProviderError(
-      `OpenList multipart/init ${relativePath} failed (${initEnv.code}): ${initEnv.message || "unknown error"}`,
+      formatOpenListFailure(
+        `OpenList multipart/init ${relativePath}`,
+        initEnv.code,
+        initEnv.message,
+      ),
       rule,
       ctx.secrets,
     );
@@ -195,6 +207,7 @@ export async function tryOpenListMultipartUpload(
         );
 
       let state = completeEnv?.data?.state;
+      let sessionError = completeEnv?.data?.error?.trim() || "";
       let polls = 0;
       while (
         state &&
@@ -224,17 +237,25 @@ export async function tryOpenListMultipartUpload(
         }
         if (statusEnv.code !== 200) {
           throw formatProviderError(
-            `OpenList multipart/status ${relativePath} failed (${statusEnv.code}): ${statusEnv.message || "unknown error"}`,
+            formatOpenListFailure(
+              `OpenList multipart/status ${relativePath}`,
+              statusEnv.code,
+              statusEnv.message,
+            ),
             rule,
             ctx.secrets,
           );
         }
         state = statusEnv.data?.state;
+        if (statusEnv.data?.error?.trim()) {
+          sessionError = statusEnv.data.error.trim();
+        }
       }
 
       if (state && state !== "completed") {
+        const detail = sessionError ? `: ${sessionError}` : "";
         throw formatProviderError(
-          `OpenList multipart upload ${relativePath} ended in state "${state}"`,
+          `OpenList multipart upload ${relativePath} ended in state "${state}"${detail}`,
           rule,
           ctx.secrets,
         );

@@ -28,21 +28,9 @@ export {
   toPutObjectResult,
   TransferCancelledError,
 } from "./shared/http";
-export {
-  getProviderDescriptor,
-  hasMissingRuleSecrets,
-  isRuleSecretMissing,
-  isSupportedProviderId,
-  PROVIDER_DESCRIPTORS,
-  redactRuleSecrets,
-  resolveRequiredRuleSecret,
-  resolveRuleSecret,
-} from "./descriptors";
+export { redactRuleSecrets } from "./descriptors";
 export type {
-  DeleteObjectsOptions,
-  DirectUrlResult,
   ObjectTransferContext,
-  RemoteDeleteBatchResult,
   RemoteObjectStat,
   RemoteProvider,
   RequestUrlFn,
@@ -91,7 +79,7 @@ export function resolveRemoteTarget(
   };
 }
 
-export interface OwnedRemoteListResult {
+interface OwnedRemoteListResult {
   entriesByPath: Map<string, RemoteEntry>;
   scannedDirs: number;
   complete: boolean;
@@ -163,13 +151,14 @@ export function collectRuleTargetsFromSelection(
   matchFolder: (
     folderPath: string,
   ) => { rule: FolderRule; relativePath: string } | null,
+  vaultFiles?: TFile[],
 ): {
   targets: SelectedRuleFileTarget[];
   expandedFolders: SelectedRuleFolderTarget[];
 } {
   const byPath = new Map<string, SelectedRuleFileTarget>();
   const expandedFolders: SelectedRuleFolderTarget[] = [];
-  let allVaultFiles: TFile[] | null = null;
+  let allVaultFiles: TFile[] | null = vaultFiles ?? null;
 
   for (const item of items) {
     if (item instanceof TFile) {
@@ -196,6 +185,7 @@ export function collectRuleTargetsFromSelection(
         settings.rules,
       )) {
         if (!file.path.startsWith(folderPrefix)) continue;
+        if (!buildRemoteUrlForRule(match.rule, relativePath)) continue;
         addedFromFolder++;
         if (!byPath.has(file.path)) {
           byPath.set(file.path, { file, rule: match.rule, relativePath });

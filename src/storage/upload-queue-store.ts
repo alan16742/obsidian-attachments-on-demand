@@ -29,7 +29,7 @@ function sanitizeRecord(raw: unknown): PendingUploadRecord | null {
   };
 }
 
-export interface UploadQueueStoreOptions {
+interface UploadQueueStoreOptions {
   onPersistError?: (error: Error) => void;
 }
 
@@ -55,18 +55,26 @@ export class UploadQueueStore {
   }
 
   async load(): Promise<void> {
-    await this.store.loadEntries((_, value) => {
+    let needsCleanup = false;
+    await this.store.loadEntries((key, value) => {
       const sanitized = sanitizeRecord(value);
-      if (sanitized) this.store.items.set(sanitized.path, sanitized);
+      if (sanitized) {
+        this.store.items.set(sanitized.path, sanitized);
+        if (key !== sanitized.path) {
+          this.store.stageDelete(key);
+          this.store.stagePut(sanitized.path, sanitized);
+          needsCleanup = true;
+        }
+      } else {
+        this.store.stageDelete(key);
+        needsCleanup = true;
+      }
     }, "Failed to load upload queue");
+    if (needsCleanup) this.store.scheduleFlush();
   }
 
   isDirty(): boolean {
     return this.store.isDirty();
-  }
-
-  hasPersistError(): boolean {
-    return this.store.getLastError() !== null;
   }
 
   getLastPersistError(): string | null {
@@ -108,9 +116,7 @@ export class UploadQueueStore {
   upsert(record: PendingUploadRecord): void {
     const sanitized = sanitizeRecord(record);
     if (!sanitized) return;
-    this.store.items.set(sanitized.path, sanitized);
-    this.store.stagePut(sanitized.path, sanitized);
-    this.store.scheduleFlush();
+    this.store.put(sanitized.path, sanitized);
   }
 
   patch(
@@ -124,17 +130,12 @@ export class UploadQueueStore {
       ...updates,
       path: existing.path,
     };
-    this.store.items.set(path, next);
-    this.store.stagePut(path, next);
-    this.store.scheduleFlush();
+    this.store.put(path, next);
     return { ...next };
   }
 
   delete(path: string): boolean {
-    if (!this.store.items.delete(path)) return false;
-    this.store.stageDelete(path);
-    this.store.scheduleFlush();
-    return true;
+    return this.store.delete(path);
   }
 
   rename(
@@ -164,11 +165,6 @@ export class UploadQueueStore {
   }
 
   clear(): number {
-    const count = this.store.items.size;
-    if (count === 0) return 0;
-    this.store.items.clear();
-    this.store.stageClear();
-    this.store.scheduleFlush();
-    return count;
+    return this.store.clear();
   }
 }

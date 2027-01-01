@@ -11,7 +11,7 @@ import type { FolderRule } from "../core/types";
 import type { InternalWriteSuppressor } from "../core/write-suppressor";
 import type { ConflictRecord, PendingUploadRecord } from "./types";
 
-export type RemoteSyncClassification =
+type RemoteSyncClassification =
   | { kind: "synced" }
   | { kind: "adopt_baseline"; remoteVersion?: string }
   | { kind: "remote_updated"; remoteVersion: string }
@@ -176,7 +176,7 @@ export function isCrashRecoveryMatch(
   );
 }
 
-export interface CollisionRenameTarget {
+interface CollisionRenameTarget {
   vaultPath: string;
   relativePath: string;
   remoteUrl: string;
@@ -216,7 +216,7 @@ function buildCollisionRenameTarget(
   return { vaultPath, relativePath, remoteUrl };
 }
 
-export interface LocalCollisionRenameContext {
+interface LocalCollisionRenameContext {
   app: App;
   queueStore: UploadQueueStore;
   suppressor: InternalWriteSuppressor;
@@ -227,7 +227,7 @@ export interface LocalCollisionRenameContext {
   onFileRenamed?: (oldPath: string, newPath: string) => void;
 }
 
-export interface LocalCollisionRenameResult {
+interface LocalCollisionRenameResult {
   oldPath: string;
   newPath: string;
   relativePath: string;

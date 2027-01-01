@@ -1,4 +1,4 @@
-export type XmlRecord = Record<string, unknown>;
+type XmlRecord = Record<string, unknown>;
 
 export function isXmlRecord(value: unknown): value is XmlRecord {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
@@ -13,7 +13,7 @@ export function asXmlText(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-export interface ParseXmlOptions {
+interface ParseXmlOptions {
   /**
    * Optional predicate for non-root element namespace URIs.
    * Elements whose namespace URI returns false (and their descendants) are skipped,
@@ -22,7 +22,7 @@ export interface ParseXmlOptions {
   namespaceFilter?: (uri: string) => boolean;
 }
 
-export interface ParsedXmlRoot {
+interface ParsedXmlRoot {
   rootName: string;
   rootUri: string;
   value: XmlRecord | string;

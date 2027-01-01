@@ -3,11 +3,15 @@ import { errorMessage } from "../core/rules";
 import type { PendingUploadRecord } from "../upload/types";
 import type { LruManagedEntry } from "./lru-store";
 
-export const UPLOAD_QUEUE_STORE_NAME = "upload_queue";
-export const LRU_ACCESS_STORE_NAME = "lru_access";
+const UPLOAD_QUEUE_STORE_NAME = "upload_queue";
+const LRU_ACCESS_STORE_NAME = "lru_access";
 
 const DB_NAME_SUFFIX = "-attachments-on-demand";
 const DB_VERSION = 1;
+
+function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(errorMessage(err));
+}
 
 export interface TableBatchOps<T> {
   puts?: Array<[string, T]>;
@@ -130,7 +134,7 @@ function runIdbTransaction<TResult>(
     try {
       tx = db.transaction(storeName, mode);
     } catch (err) {
-      reject(err instanceof Error ? err : new Error(String(err)));
+      reject(toError(err));
       return;
     }
 
@@ -143,7 +147,7 @@ function runIdbTransaction<TResult>(
       } catch {
         // Ignore abort error.
       }
-      reject(err instanceof Error ? err : new Error(String(err)));
+      reject(toError(err));
       return;
     }
 
@@ -206,7 +210,7 @@ function createIndexedDbTable<T>(
   };
 }
 
-export interface BufferedStoreOptions<T> {
+interface BufferedStoreOptions<T> {
   debounceMs?: number;
   resyncOnError?: boolean;
   cloneValue?: (value: T) => T;
@@ -255,7 +259,7 @@ export class BufferedKeyValueStore<T> {
         onEntry(key, value);
       }
     } catch (err) {
-      const error = err instanceof Error ? err : new Error(errorMessage(err));
+      const error = toError(err);
       this.lastError = error.message || fallbackLoadError;
       this.onError?.(error);
     }
@@ -274,6 +278,30 @@ export class BufferedKeyValueStore<T> {
     return this.lastError;
   }
 
+  put(key: string, value: T): void {
+    this.items.set(key, value);
+    this.stagePut(key, value);
+    this.scheduleFlush();
+  }
+
+  delete(key: string): boolean {
+    if (!this.items.delete(key)) return false;
+    this.stageDelete(key);
+    this.scheduleFlush();
+    return true;
+  }
+
+  clear(): number {
+    const count = this.items.size;
+    if (count === 0) return 0;
+    this.items.clear();
+    this.dirtyPuts.clear();
+    this.dirtyDeletes.clear();
+    this.dirtyClear = true;
+    this.scheduleFlush();
+    return count;
+  }
+
   stagePut(key: string, value: T): void {
     this.dirtyDeletes.delete(key);
     this.dirtyPuts.set(key, this.cloneValue(value));
@@ -282,12 +310,6 @@ export class BufferedKeyValueStore<T> {
   stageDelete(key: string): void {
     this.dirtyPuts.delete(key);
     this.dirtyDeletes.add(key);
-  }
-
-  stageClear(): void {
-    this.dirtyPuts.clear();
-    this.dirtyDeletes.clear();
-    this.dirtyClear = true;
   }
 
   scheduleFlush(): void {
@@ -302,59 +324,57 @@ export class BufferedKeyValueStore<T> {
     }, this.debounceMs);
   }
 
-  flush(): Promise<boolean> {
+  async flush(): Promise<boolean> {
     if (this.flushTimer !== null) {
       window.clearTimeout(this.flushTimer);
       this.flushTimer = null;
     }
 
-    let ok = true;
-    const run = this.writeChain.then(async () => {
+    const run = this.writeChain.then(async (): Promise<boolean> => {
       if (!this.isDirty()) {
-        ok = this.lastError === null;
-        return;
+        return this.lastError === null;
       }
 
       let ops: TableBatchOps<T>;
       if (this.needsFullResync) {
         this.needsFullResync = false;
-        this.dirtyClear = false;
-        this.dirtyPuts.clear();
-        this.dirtyDeletes.clear();
-        const puts: Array<[string, T]> = [];
-        for (const [key, val] of this.items) {
-          puts.push([key, this.cloneValue(val)]);
-        }
+        const puts = Array.from(this.items, ([key, val]): [string, T] => [
+          key,
+          this.cloneValue(val),
+        ]);
         ops = { clear: true, puts: puts.length > 0 ? puts : undefined };
       } else {
-        const clear = this.dirtyClear;
-        const puts = Array.from(this.dirtyPuts.entries());
-        const deletes = Array.from(this.dirtyDeletes);
-        this.dirtyClear = false;
-        this.dirtyPuts.clear();
-        this.dirtyDeletes.clear();
         ops = {
-          clear: clear || undefined,
-          puts: puts.length > 0 ? puts : undefined,
-          deletes: deletes.length > 0 ? deletes : undefined,
+          clear: this.dirtyClear || undefined,
+          puts:
+            this.dirtyPuts.size > 0
+              ? Array.from(this.dirtyPuts.entries())
+              : undefined,
+          deletes:
+            this.dirtyDeletes.size > 0
+              ? Array.from(this.dirtyDeletes)
+              : undefined,
         };
       }
+      this.dirtyClear = false;
+      this.dirtyPuts.clear();
+      this.dirtyDeletes.clear();
 
       try {
         await this.table.applyBatch(ops);
         this.lastError = null;
-        ok = true;
+        return true;
       } catch (err) {
-        const error = err instanceof Error ? err : new Error(errorMessage(err));
+        const error = toError(err);
         if (this.resyncOnError) this.needsFullResync = true;
         this.lastError = error.message || this.fallbackErrorMessage;
         this.onError?.(error);
-        ok = false;
+        return false;
       }
     });
 
-    this.writeChain = run;
-    return run.then(() => ok);
+    this.writeChain = run.then(() => undefined);
+    return await run;
   }
 
   async whenPersisted(): Promise<boolean> {
@@ -363,7 +383,7 @@ export class BufferedKeyValueStore<T> {
   }
 }
 
-export interface OpenLocalDbOptions {
+interface OpenLocalDbOptions {
   onOpenError?: (error: Error) => void;
 }
 
@@ -401,7 +421,7 @@ export async function openObsidianLocalDb(
       close: () => db.close(),
     };
   } catch (err) {
-    const error = err instanceof Error ? err : new Error(String(err));
+    const error = toError(err);
     options.onOpenError?.(error);
     return {
       uploadQueueTable: createFailingTable<PendingUploadRecord>(

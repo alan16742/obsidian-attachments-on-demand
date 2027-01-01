@@ -1,5 +1,5 @@
 import { normalizeBaseUrl } from "../../core/rules";
-import type { FolderRule, RemoteProviderId } from "../../core/types";
+import type { FolderRule } from "../../core/types";
 
 export interface BaseRuleFields {
   id: string;
@@ -47,7 +47,6 @@ export type RuleFieldSpec<R extends FolderRule> =
       key: StringKeyOf<R> & `${string}SecretId`;
       name: () => string;
       desc: () => string;
-      required?: boolean;
       isInvalid?: (rule: R) => boolean;
       when?: (rule: R) => boolean;
     }
@@ -66,8 +65,6 @@ export type RuleFieldSpec<R extends FolderRule> =
  * co-located inside `src/providers/<name>/meta.ts` without importing HTTP/SDK code.
  */
 export interface ProviderMeta<R extends FolderRule = FolderRule> {
-  id: R["provider"] & RemoteProviderId;
-  tag: string;
   label: () => string;
   secretFields: ReadonlyArray<RuleSecretFieldSpec<R>>;
   /** Optional non-SecretStorage values (e.g. S3 accessKeyId) to redact from logs/errors. */
@@ -76,6 +73,10 @@ export interface ProviderMeta<R extends FolderRule = FolderRule> {
   sanitize(raw: Record<string, unknown>, common: BaseRuleFields): R;
   isValid(rule: R): boolean;
   fields: ReadonlyArray<RuleFieldSpec<R>>;
+}
+
+export function trimTrailingSlashes(val: string): string {
+  return val.trim().replace(/\/+$/, "");
 }
 
 export function readString(raw: Record<string, unknown>, key: string): string {

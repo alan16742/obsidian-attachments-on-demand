@@ -1,10 +1,8 @@
-import type { DataAdapter } from "obsidian";
-
 export type RemoteProviderId = "webdav" | "s3" | "openlist";
 
 export type DirectLinkCategory = "image" | "audio" | "video" | "pdf";
 
-export interface BaseRule {
+interface BaseRule {
   id: string;
   provider: RemoteProviderId;
   /** Vault-relative folder path (e.g. "assets"). */
@@ -118,12 +116,4 @@ export interface ActiveTransferInfo {
   name: string;
   transferredBytes: number;
   totalBytes: number;
-}
-
-export interface ExtendedDataAdapter extends DataAdapter {
-  getFullPath?: (normalizedPath: string) => string;
-  reconcileInternalFile?: (normalizedPath: string) => Promise<void>;
-  fs?: {
-    rename?: (oldFullPath: string, newFullPath: string) => Promise<void>;
-  };
 }

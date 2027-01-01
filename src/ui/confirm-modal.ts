@@ -1,7 +1,7 @@
 import { App, Modal } from "obsidian";
 import { t } from "../i18n";
 
-export interface ConfirmDialogConfig {
+interface ConfirmDialogConfig {
   title: string;
   message: string;
   notice?: { text: string; danger?: boolean };

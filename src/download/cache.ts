@@ -8,7 +8,7 @@ import {
   type InternalWriteSuppressor,
 } from "../core/write-suppressor";
 
-export interface DehydrateRuleOptions {
+interface DehydrateRuleOptions {
   /** Live predicate checked right before dehydrating each file. */
   isProtected?: (path: string) => boolean;
   /** Optional internal write suppressor so dehydrate writes never trigger upload listeners. */
@@ -20,19 +20,19 @@ export interface DehydrateRuleOptions {
   log?: (msg: string, ...args: unknown[]) => void;
 }
 
-export interface DehydratePreview {
+interface DehydratePreview {
   managedFiles: number;
   managedBytes: number;
   unmanagedFiles: number;
   unmanagedBytes: number;
 }
 
-export interface CacheUsageStats {
+interface CacheUsageStats {
   hydratedFiles: number;
   totalBytes: number;
 }
 
-export interface EnforceCacheLimitOptions {
+interface EnforceCacheLimitOptions {
   /** Paths excluded from both eviction and cache-cap byte accounting (e.g. pending uploads). */
   isExcludedFromUsage?: (path: string) => boolean;
   /** Optional internal write suppressor so eviction writes never trigger upload listeners. */
@@ -140,13 +140,14 @@ export function previewDehydrateFiles(
     extensions,
     options.isProtected,
   )) {
-    if (
+    const isManaged =
+      !options.managedEntries ||
       isLruManagedMatch(
-        options.managedEntries?.get(file.path),
+        options.managedEntries.get(file.path),
         file.stat,
         remoteUrl,
-      )
-    ) {
+      );
+    if (isManaged) {
       preview.managedFiles++;
       preview.managedBytes += file.stat.size;
     } else {

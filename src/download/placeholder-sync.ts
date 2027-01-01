@@ -3,6 +3,7 @@ import { listOwnedRuleEntries, type RequestUrlFn } from "../providers";
 import type { RemoteEntry } from "../providers/types";
 import {
   errorMessage,
+  getParentRelativeDir,
   iterRuleFiles,
   normalizeFolder,
   parseRuleFolder,
@@ -36,7 +37,7 @@ async function ensureVaultFolderTree(
   }
 }
 
-export interface SyncRuleOptions {
+interface SyncRuleOptions {
   requestFn?: RequestUrlFn;
   maxKeysPerPage?: number;
   retryDelayBaseMs?: number;
@@ -131,8 +132,7 @@ export async function syncPlaceholdersForRule(
       continue;
     }
 
-    const lastSlash = localPath.lastIndexOf("/");
-    const parentDir = lastSlash > 0 ? localPath.slice(0, lastSlash) : "";
+    const parentDir = getParentRelativeDir(localPath);
     if (parentDir && !ensuredFolders.has(parentDir)) {
       await ensureVaultFolderTree(vault, parentDir);
       ensuredFolders.add(parentDir);

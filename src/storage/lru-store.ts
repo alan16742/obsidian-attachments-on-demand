@@ -37,27 +37,36 @@ export function isLruManagedMatch(
   );
 }
 
-function isValidEntry(raw: unknown): raw is LruManagedEntry {
-  if (!raw || typeof raw !== "object") return false;
+const isFiniteNum = (v: unknown): v is number =>
+  typeof v === "number" && Number.isFinite(v);
+const isNonEmptyStr = (v: unknown): v is string =>
+  typeof v === "string" && v.length > 0;
+
+function sanitizeEntry(raw: unknown): LruManagedEntry | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const e = raw as Record<string, unknown>;
-  return (
-    typeof e.accessedAt === "number" &&
-    Number.isFinite(e.accessedAt) &&
-    e.accessedAt > 0 &&
-    typeof e.size === "number" &&
-    Number.isFinite(e.size) &&
-    e.size > 0 &&
-    typeof e.mtime === "number" &&
-    Number.isFinite(e.mtime) &&
-    e.mtime >= 0 &&
-    typeof e.remoteUrl === "string" &&
-    e.remoteUrl.length > 0 &&
-    typeof e.remoteVersion === "string" &&
-    e.remoteVersion.length > 0
-  );
+  if (
+    !isFiniteNum(e.accessedAt) ||
+    e.accessedAt <= 0 ||
+    !isFiniteNum(e.size) ||
+    e.size <= 0 ||
+    !isFiniteNum(e.mtime) ||
+    e.mtime < 0 ||
+    !isNonEmptyStr(e.remoteUrl) ||
+    !isNonEmptyStr(e.remoteVersion)
+  ) {
+    return null;
+  }
+  return {
+    accessedAt: e.accessedAt,
+    size: e.size,
+    mtime: e.mtime,
+    remoteUrl: e.remoteUrl,
+    remoteVersion: e.remoteVersion,
+  };
 }
 
-export interface LruAccessStoreOptions {
+interface LruAccessStoreOptions {
   debounceMs?: number;
   log?: (msg: string, ...args: unknown[]) => void;
 }
@@ -88,14 +97,9 @@ export class LruAccessStore {
     let droppedInvalid = 0;
     await this.store.loadEntries((path, raw) => {
       if (typeof path !== "string" || !path) return;
-      if (isValidEntry(raw)) {
-        this.store.items.set(path, {
-          accessedAt: raw.accessedAt,
-          size: raw.size,
-          mtime: raw.mtime,
-          remoteUrl: raw.remoteUrl,
-          remoteVersion: raw.remoteVersion,
-        });
+      const entry = sanitizeEntry(raw);
+      if (entry) {
+        this.store.items.set(path, entry);
       } else {
         this.store.stageDelete(path);
         droppedInvalid++;
@@ -126,18 +130,17 @@ export class LruAccessStore {
       remoteVersion: meta.remoteVersion || `size:${meta.size}`,
     };
     const prev = this.store.items.get(path);
-    this.store.items.set(path, next);
     if (
-      !prev ||
-      prev.accessedAt !== next.accessedAt ||
-      prev.size !== next.size ||
-      prev.mtime !== next.mtime ||
-      prev.remoteUrl !== next.remoteUrl ||
-      prev.remoteVersion !== next.remoteVersion
+      prev &&
+      prev.accessedAt === next.accessedAt &&
+      prev.size === next.size &&
+      prev.mtime === next.mtime &&
+      prev.remoteUrl === next.remoteUrl &&
+      prev.remoteVersion === next.remoteVersion
     ) {
-      this.store.stagePut(path, next);
-      this.store.scheduleFlush();
+      return;
     }
+    this.store.put(path, next);
   }
 
   /** Updates `accessedAt` ONLY if `path` is already tracked as managed. */
@@ -145,18 +148,12 @@ export class LruAccessStore {
     const prev = this.store.items.get(path);
     if (!prev) return false;
     if (prev.accessedAt === now) return true;
-    const next: LruManagedEntry = { ...prev, accessedAt: now };
-    this.store.items.set(path, next);
-    this.store.stagePut(path, next);
-    this.store.scheduleFlush();
+    this.store.put(path, { ...prev, accessedAt: now });
     return true;
   }
 
   delete(path: string): boolean {
-    if (!this.store.items.delete(path)) return false;
-    this.store.stageDelete(path);
-    this.store.scheduleFlush();
-    return true;
+    return this.store.delete(path);
   }
 
   prune(shouldKeep: (path: string, entry: LruManagedEntry) => boolean): number {
@@ -178,9 +175,5 @@ export class LruAccessStore {
 
   async flush(): Promise<void> {
     await this.store.flush();
-  }
-
-  destroy(): Promise<void> {
-    return this.flush();
   }
 }

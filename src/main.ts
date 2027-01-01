@@ -1,6 +1,6 @@
 import { around } from "monkey-around";
 import { Notice, Plugin, type TFile, type Vault } from "obsidian";
-import { PluginActions, registerPluginCommands } from "./commands";
+import { PluginActions } from "./commands";
 import { PlaceholderHydrator } from "./download";
 import {
   createObsidianSecretResolver,
@@ -83,9 +83,9 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
         lruStore,
         suppressor: this.suppressor,
         isPendingUpload: (path) => this.uploader.isPathPending(path),
-        onDownloadsChange: (_downloads, listChanged) => {
-          this.renderStatusBar();
+        onDownloadsChange: (listChanged) => {
           if (listChanged) {
+            this.renderStatusBar();
             this.refreshConflictsViews();
           } else {
             this.updateConflictsViewProgress();
@@ -161,7 +161,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
 
     this.patchVaultResourcePath();
     this.registerVaultEvents();
-    registerPluginCommands(this, this.actions);
+    this.actions.registerCommands(this);
     this.addSettingTab(new AttachmentsOnDemandSettingTab(this.app, this));
     this.scheduleStartupTasks();
   }
@@ -187,7 +187,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     this.suppressor?.clear();
   }
 
-  async loadSettings(): Promise<void> {
+  private async loadSettings(): Promise<void> {
     const loaded = (await this.loadData()) as Partial<AttachmentsOnDemandSettings> | null;
     this.settings = sanitizeSettings(loaded);
   }
@@ -234,7 +234,9 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     this.forEachConflictsView((view) => view.render());
   }
 
-  async openConflictsPanel(focusSection?: PanelFocusSection): Promise<void> {
+  private async openConflictsPanel(
+    focusSection?: PanelFocusSection,
+  ): Promise<void> {
     if (this.unloading) return;
     await this.app.workspace.ensureSideLeaf(CONFLICTS_VIEW_TYPE, "right", {
       reveal: true,

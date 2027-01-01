@@ -1,7 +1,7 @@
 const DEFAULT_COOLDOWN_MS = 2_500;
 const DEFAULT_EXPECTED_STAT_TTL_MS = 15_000;
 
-export interface ExpectedFileStat {
+interface ExpectedFileStat {
   size: number;
   mtime?: number;
 }
@@ -55,16 +55,21 @@ export class InternalWriteSuppressor {
     path: string,
     stat: ExpectedFileStat,
     ttlMs = DEFAULT_EXPECTED_STAT_TTL_MS,
+    now = Date.now(),
   ): void {
     this.expectedStats.set(path, {
       size: stat.size,
       mtime: stat.mtime,
-      expiresAt: Date.now() + Math.max(0, ttlMs),
+      expiresAt: now + Math.max(0, ttlMs),
     });
   }
 
-  suppress(path: string, cooldownMs = this.defaultCooldownMs): void {
-    const expiresAt = Date.now() + Math.max(0, cooldownMs);
+  suppress(
+    path: string,
+    cooldownMs = this.defaultCooldownMs,
+    now = Date.now(),
+  ): void {
+    const expiresAt = now + Math.max(0, cooldownMs);
     const existing = this.cooldownUntil.get(path) ?? 0;
     if (expiresAt > existing) {
       this.cooldownUntil.set(path, expiresAt);

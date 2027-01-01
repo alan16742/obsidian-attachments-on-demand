@@ -22,20 +22,21 @@ export class ConcurrencyLimiter {
     await new Promise<void>((resolve) => {
       this.waitQueue.push(resolve);
     });
-    this.active++;
   }
 
   release(): void {
-    this.active = Math.max(0, this.active - 1);
-    const next = this.waitQueue.shift();
-    if (next) {
-      next();
+    if (this.waitQueue.length > 0 && this.active <= this.getLimit()) {
+      const next = this.waitQueue.shift();
+      next?.();
+      return;
     }
+    this.active = Math.max(0, this.active - 1);
   }
 
   drain(): void {
     while (this.waitQueue.length > 0) {
       const next = this.waitQueue.shift();
+      this.active++;
       next?.();
     }
   }
@@ -50,10 +51,7 @@ export class TransferProgressTracker {
   private readonly lastEmitAt = new Map<string, number>();
 
   constructor(
-    private readonly onChange?: (
-      items: ActiveTransferInfo[],
-      listChanged: boolean,
-    ) => void,
+    private readonly onChange?: (listChanged: boolean) => void,
     private readonly throttleMs = 150,
   ) {}
 
@@ -72,7 +70,7 @@ export class TransferProgressTracker {
       totalBytes,
     });
     this.lastEmitAt.set(path, Date.now());
-    this.onChange?.(this.list(), isNew);
+    this.onChange?.(isNew);
   }
 
   update(path: string, transferredBytes: number, totalBytes: number): void {
@@ -82,16 +80,19 @@ export class TransferProgressTracker {
     entry.totalBytes = totalBytes;
     const now = Date.now();
     const last = this.lastEmitAt.get(path) ?? 0;
-    if (transferredBytes >= totalBytes || now - last >= this.throttleMs) {
+    if (
+      (totalBytes > 0 && transferredBytes >= totalBytes) ||
+      now - last >= this.throttleMs
+    ) {
       this.lastEmitAt.set(path, now);
-      this.onChange?.(this.list(), false);
+      this.onChange?.(false);
     }
   }
 
   finish(path: string): void {
     this.lastEmitAt.delete(path);
     if (this.active.delete(path)) {
-      this.onChange?.(this.list(), true);
+      this.onChange?.(true);
     }
   }
 }

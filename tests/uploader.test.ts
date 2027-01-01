@@ -2493,7 +2493,7 @@ describe("Stale remote copy tracking on file move", () => {
         settleDelayMs: 0,
         retryDelayBaseMs: 0,
         now: () => 1_700_000_000_000,
-        onLocalOnlyFilesChange: () => {
+        onStateChange: () => {
           changeCount++;
         },
         onCollisionRenamed: (oldP, newP) => collisions.push([oldP, newP]),

@@ -15,7 +15,7 @@ export type PanelFocusSection =
 
 const DEFAULT_OPTIONAL_SECTION_LIMIT = 50;
 
-export interface ConflictsViewDeps {
+interface ConflictsViewDeps {
   hydrator: Pick<PlaceholderHydrator, "getActiveDownloads">;
   uploader: Pick<
     AttachmentUploader,
@@ -97,6 +97,7 @@ export class ConflictsView extends ItemView {
   private readonly collapsedSections = new Set<PanelFocusSection>();
   private readonly expandedLimits = new Set<PanelFocusSection>();
   private readonly sectionEls = new Map<PanelFocusSection, HTMLElement>();
+  private isOpen = false;
 
   constructor(leaf: WorkspaceLeaf, deps: ConflictsViewDeps) {
     super(leaf);
@@ -116,16 +117,19 @@ export class ConflictsView extends ItemView {
   }
 
   async onOpen(): Promise<void> {
+    this.isOpen = true;
     this.render();
   }
 
   async onClose(): Promise<void> {
+    this.isOpen = false;
     this.transferRows.clear();
     this.sectionEls.clear();
     this.contentEl.empty();
   }
 
   focusSection(section: PanelFocusSection): void {
+    if (!this.isOpen) return;
     this.collapsedSections.delete(section);
     this.render();
     const el = this.sectionEls.get(section);
@@ -135,6 +139,7 @@ export class ConflictsView extends ItemView {
   }
 
   updateTransferProgress(): void {
+    if (!this.isOpen) return;
     const downloads = this.deps.hydrator.getActiveDownloads();
     const uploads = this.deps.uploader.getActiveUploads();
     if (downloads.length + uploads.length !== this.transferRows.size) {
@@ -495,14 +500,12 @@ export class ConflictsView extends ItemView {
     parent: HTMLElement,
     title: string,
     headerButtons: CardButtonSpec[],
-    options: { sectionKey?: PanelFocusSection; collapsible?: boolean } = {},
+    options: { sectionKey: PanelFocusSection; collapsible?: boolean },
   ): HTMLElement {
     const section = parent.createDiv({ cls: "aod-panel-section" });
-    if (options.sectionKey) {
-      this.sectionEls.set(options.sectionKey, section);
-    }
+    this.sectionEls.set(options.sectionKey, section);
     const header = section.createDiv({ cls: "aod-panel-section-header" });
-    if (options.collapsible && options.sectionKey) {
+    if (options.collapsible) {
       const key = options.sectionKey;
       const collapsed = this.collapsedSections.has(key);
       const toggle = header.createEl("button", {
@@ -663,7 +666,7 @@ export class ConflictsView extends ItemView {
       await action();
     } finally {
       this.busyPaths.delete(path);
-      this.render();
+      if (this.isOpen) this.render();
     }
   }
 
@@ -675,7 +678,7 @@ export class ConflictsView extends ItemView {
       await action();
     } finally {
       this.batchBusy = false;
-      this.render();
+      if (this.isOpen) this.render();
     }
   }
 }

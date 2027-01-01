@@ -2,10 +2,10 @@ import { getLanguage } from "obsidian";
 import { en, type TranslationKey } from "./en";
 import { zhCN } from "./zh-cn";
 
-export type SupportedLocale = "en" | "zh-CN";
+type SupportedLocale = "en" | "zh-CN";
 export type { TranslationKey };
 
-export type TranslationVars = Record<string, string | number>;
+type TranslationVars = Record<string, string | number>;
 
 type ExtractPlaceholders<S extends string> =
   S extends `${string}{${infer Param}}${infer Rest}`
@@ -40,19 +40,22 @@ function getCurrentLocale(): SupportedLocale {
   return resolveLocale(raw);
 }
 
-export function t<K extends TranslationKey>(
-  key: K,
-  ...args: VarsForKey<K>
-): string {
+function formatMessage(key: TranslationKey, vars?: TranslationVars): string {
   const locale = getCurrentLocale();
   const template = MESSAGES[locale][key] ?? en[key] ?? key;
-  const vars = args[0] as TranslationVars | undefined;
   if (!vars) return template;
   return template.replace(/\{(\w+)\}/g, (match, name: string) =>
     Object.prototype.hasOwnProperty.call(vars, name)
       ? String(vars[name])
       : match,
   );
+}
+
+export function t<K extends TranslationKey>(
+  key: K,
+  ...args: VarsForKey<K>
+): string {
+  return formatMessage(key, args[0]);
 }
 
 type PluralBaseKey = {
@@ -81,12 +84,5 @@ export function tn<B extends PluralBaseKey>(
   const key = (
     count === 1 ? `${baseKey}.one` : `${baseKey}.other`
   ) as TranslationKey;
-  const locale = getCurrentLocale();
-  const template = MESSAGES[locale][key] ?? en[key] ?? key;
-  const vars: TranslationVars = { count, ...(args[0] ?? {}) };
-  return template.replace(/\{(\w+)\}/g, (match, name: string) =>
-    Object.prototype.hasOwnProperty.call(vars, name)
-      ? String(vars[name])
-      : match,
-  );
+  return formatMessage(key, { count, ...(args[0] ?? {}) });
 }

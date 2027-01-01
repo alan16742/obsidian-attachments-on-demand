@@ -1,4 +1,3 @@
-import { ConcurrencyLimiter } from "../../core/concurrency-limiter";
 import { errorMessage } from "../../core/rules";
 import type { SecretResolver } from "../../core/secrets";
 import type { FolderRule } from "../../core/types";
@@ -10,7 +9,7 @@ import type {
 } from "../types";
 import { TransferCancelledError } from "./http";
 
-export interface CrawlDirectoryTreeOptions {
+interface CrawlDirectoryTreeOptions {
   concurrency: number;
   isCancelled: () => boolean;
   scanDir: (
@@ -46,30 +45,29 @@ export async function crawlDirectoryTree(
 
   let inFlight = 0;
   await new Promise<void>((resolve) => {
+    const runDir = async (dir: string): Promise<void> => {
+      try {
+        if (await scanDir(dir, enqueueDir, entriesByPath, errors)) {
+          scannedDirs++;
+        }
+      } catch (err) {
+        if (!(err instanceof TransferCancelledError) && !isCancelled()) {
+          errors.push(formatError(dir, err));
+        }
+      } finally {
+        inFlight--;
+        pump();
+      }
+    };
+
     const pump = (): void => {
       if (isCancelled()) {
         if (inFlight === 0) resolve();
         return;
       }
       while (inFlight < maxConcurrency && dirQueue.length > 0) {
-        const nextDir = dirQueue.shift()!;
         inFlight++;
-        void scanDir(nextDir, enqueueDir, entriesByPath, errors)
-          .then((counted) => {
-            if (counted) scannedDirs++;
-          })
-          .catch((err) => {
-            if (err instanceof TransferCancelledError || isCancelled()) return;
-            errors.push(formatError(nextDir, err));
-          })
-          .finally(() => {
-            inFlight--;
-            if (dirQueue.length === 0 && inFlight === 0) {
-              resolve();
-            } else {
-              pump();
-            }
-          });
+        void runDir(dirQueue.shift()!);
       }
       if (dirQueue.length === 0 && inFlight === 0) {
         resolve();
@@ -90,25 +88,20 @@ export async function crawlDirectoryTree(
   };
 }
 
-export interface MultipartPartSlice {
+interface MultipartPartSlice {
   index: number;
   partNumber: number;
   body: ArrayBuffer;
 }
 
-export interface MultipartUploadProgress {
-  uploadedBytes: number;
-  totalBytes: number;
-}
-
-export interface RunMultipartUploadOptions<TPart> {
+interface RunMultipartUploadOptions<TPart> {
   body: ArrayBuffer;
   chunkSizeBytes: number;
   chunkConcurrency?: number;
   partCount?: number;
   isCancelled?: () => boolean;
   log?: (msg: string, ...args: unknown[]) => void;
-  onProgress?: (progress: MultipartUploadProgress) => void;
+  onProgress?: (progress: { uploadedBytes: number; totalBytes: number }) => void;
   rule: FolderRule;
   secrets?: SecretResolver;
   abortErrorLabel: string;
@@ -119,7 +112,8 @@ export interface RunMultipartUploadOptions<TPart> {
 
 /**
  * Shared multipart upload orchestrator: slices `body`, uploads parts concurrently
- * with cancellation checks, finalizes in part order, and best-effort aborts on failure.
+ * via a fixed worker pool with immediate stop-on-error semantics, waits for in-flight
+ * parts before best-effort abort on failure, and finalizes in part order.
  */
 export async function runMultipartUpload<TPart>(
   options: RunMultipartUploadOptions<TPart>,
@@ -138,49 +132,67 @@ export async function runMultipartUpload<TPart>(
     abort,
   } = options;
   const effectiveChunkSize = Math.floor(chunkSizeBytes);
+  const requiredPartCount = Math.ceil(body.byteLength / effectiveChunkSize);
+  if (
+    options.partCount !== undefined &&
+    Math.floor(options.partCount) < requiredPartCount
+  ) {
+    throw new Error(
+      `Server multipart part count (${options.partCount}) is too small for ${body.byteLength} bytes`,
+    );
+  }
   const partCount =
     options.partCount && options.partCount > 0
       ? Math.floor(options.partCount)
-      : Math.ceil(body.byteLength / effectiveChunkSize);
+      : requiredPartCount;
   const concurrency = Math.max(1, Math.floor(chunkConcurrency ?? 3));
-  const limiter = new ConcurrencyLimiter(() => concurrency);
 
   try {
     let uploadedBytes = 0;
-    const partTasks: Array<Promise<TPart>> = [];
-    for (let i = 0; i < partCount; i++) {
-      const start = i * effectiveChunkSize;
-      const end = Math.min(body.byteLength, start + effectiveChunkSize);
-      if (start >= end) continue;
-      const partIndex = i;
-      const partNumber = i + 1;
-      partTasks.push(
-        (async () => {
-          await limiter.acquire();
-          try {
-            if (isCancelled?.()) throw new TransferCancelledError();
-            // Slice lazily inside the concurrency slot so at most `concurrency` chunk copies exist in memory at once.
-            const partBody = body.slice(start, end);
-            const result = await uploadPart({
-              index: partIndex,
-              partNumber,
-              body: partBody,
-            });
+    let nextIndex = 0;
+    let firstError: unknown = null;
+    const parts: TPart[] = [];
+
+    const worker = async (): Promise<void> => {
+      while (!firstError && !isCancelled?.()) {
+        const partIndex = nextIndex++;
+        if (partIndex >= partCount) break;
+        const start = partIndex * effectiveChunkSize;
+        const end = Math.min(body.byteLength, start + effectiveChunkSize);
+        if (start >= end) continue;
+
+        try {
+          // Slice lazily inside the worker so at most `concurrency` chunk copies exist in memory at once.
+          const partBody = body.slice(start, end);
+          const result = await uploadPart({
+            index: partIndex,
+            partNumber: partIndex + 1,
+            body: partBody,
+          });
+          parts[partIndex] = result;
+          if (!firstError && !isCancelled?.()) {
             uploadedBytes += partBody.byteLength;
             options.onProgress?.({
               uploadedBytes,
               totalBytes: body.byteLength,
             });
-            return result;
-          } finally {
-            limiter.release();
           }
-        })(),
-      );
-    }
+        } catch (err) {
+          if (!firstError) firstError = err;
+          break;
+        }
+      }
+    };
 
-    const parts = await Promise.all(partTasks);
+    const workerCount = Math.min(concurrency, Math.max(1, partCount));
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
     if (isCancelled?.()) throw new TransferCancelledError();
+    if (firstError) {
+      throw firstError instanceof Error
+        ? firstError
+        : new Error(errorMessage(firstError));
+    }
     return await finalize(parts);
   } catch (err) {
     try {

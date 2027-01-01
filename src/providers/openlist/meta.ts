@@ -1,7 +1,6 @@
 import {
   encodePathSegments,
   normalizeBaseUrl,
-  normalizeFolder,
   trimSlashes,
 } from "../../core/rules";
 import type { OpenListRule } from "../../core/types";
@@ -10,11 +9,17 @@ import {
   readString,
   readTrimmed,
   readUrl,
+  trimTrailingSlashes,
   type ProviderMeta,
 } from "../shared/descriptor";
 
 export function normalizeOpenListPath(remotePath: string): string {
-  const cleaned = normalizeFolder(remotePath);
+  const cleaned = trimSlashes(
+    remotePath
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^(?:\.\/)+/, ""),
+  );
   return cleaned ? `/${cleaned}` : "/";
 }
 
@@ -40,8 +45,6 @@ export function buildOpenListObjectUrl(
 }
 
 export const openListMeta: ProviderMeta<OpenListRule> = {
-  id: "openlist",
-  tag: "[OpenList]",
   label: () => "OpenList",
   secretFields: [
     {
@@ -79,7 +82,7 @@ export const openListMeta: ProviderMeta<OpenListRule> = {
       name: () => t("settings.openlist.baseUrl.name"),
       desc: () => t("settings.openlist.baseUrl.desc"),
       placeholder: "https://openlist.example.com",
-      transform: (v) => v.trim().replace(/\/+$/, ""),
+      transform: trimTrailingSlashes,
       fullWidth: true,
       mappingField: true,
       required: true,

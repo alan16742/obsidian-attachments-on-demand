@@ -48,7 +48,7 @@ function buildDirVaultPrefix(
   return "";
 }
 
-export interface RemoteExistenceResolverDeps {
+interface RemoteExistenceResolverDeps {
   vault: Vault;
   listPendingRecords: () => Iterable<Readonly<PendingUploadRecord>>;
   secrets: SecretResolver;

@@ -12,7 +12,7 @@ import {
 } from "../shared/http";
 import type { PreparedRequest, PrepareRequestInput } from "../types";
 
-export interface ResolvedS3Credentials {
+interface ResolvedS3Credentials {
   accessKeyId: string;
   secretAccessKey: string;
   sessionToken?: string;
@@ -77,7 +77,7 @@ const CANONICAL_S3_HEADERS: Record<string, string> = {
   range: "Range",
 };
 
-export interface SignS3RequestOptions {
+interface SignS3RequestOptions {
   /** Override signing timestamp in AWS ISO8601 basic format (YYYYMMDDTHHMMSSZ), e.g. for deterministic tests. */
   datetime?: string;
 }
@@ -154,7 +154,7 @@ export async function signS3Request(
   return { url: signed.url.toString(), headers: finalHeaders };
 }
 
-export interface PresignS3GetOptions extends SignS3RequestOptions {
+interface PresignS3GetOptions extends SignS3RequestOptions {
   /** Presigned URL validity in seconds (default: 86400 / 1 day). */
   expiresSeconds?: number;
 }

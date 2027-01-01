@@ -295,7 +295,8 @@ export const en = {
     "Attachments on-demand: no hydrated files to dehydrate.",
   "action.dehydrate.title": "Dehydrate {label}",
   "action.dehydrate.titleAll": "Dehydrate all folders",
-  "action.dehydrate.selectedFiles": "{count} selected files",
+  "action.dehydrate.selectedFiles.one": "1 selected file",
+  "action.dehydrate.selectedFiles.other": "{count} selected files",
   "action.dehydrate.message.one":
     "{count} managed cached file ({bytes}) will be truncated to 0-byte placeholders and can be re-downloaded on demand.",
   "action.dehydrate.message.other":

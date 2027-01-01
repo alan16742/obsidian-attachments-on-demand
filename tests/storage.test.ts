@@ -86,7 +86,7 @@ describe("LruAccessStore", () => {
     expect(batches).toHaveLength(0);
 
     // Flushing writes ONLY the 2 changed keys, not all 102 entries.
-    await store1.destroy();
+    await store1.flush();
     expect(batches).toHaveLength(1);
     expect(batches[0].puts?.sort(([a], [b]) => a.localeCompare(b))).toEqual([
       [
@@ -339,7 +339,6 @@ describe("UploadQueueStore", () => {
     expect(await queue.whenPersisted()).toBe(false);
     expect(queue.has("_ignore/assets/important.png")).toBe(true);
     expect(queue.isDirty()).toBe(true);
-    expect(queue.hasPersistError()).toBe(true);
     expect(queue.getLastPersistError()).toBe("IndexedDB write failed");
     expect(reportedErrors).toEqual(["IndexedDB write failed"]);
 
@@ -347,11 +346,33 @@ describe("UploadQueueStore", () => {
     failSaves = false;
     expect(await queue.flush()).toBe(true);
     expect(queue.isDirty()).toBe(false);
-    expect(queue.hasPersistError()).toBe(false);
     expect(queue.getLastPersistError()).toBeNull();
 
     const reloaded = new UploadQueueStore(backing);
     await reloaded.load();
     expect(reloaded.get("_ignore/assets/important.png")?.size).toBe(2048);
+
+    // Corrupted records in storage are pruned cleanly on load.
+    const dirtyTable = createMemoryTable<unknown>({
+      "bad-entry": { path: "../escape.png", ruleId: "r1" },
+      "good-key": {
+        path: "_ignore/assets/ok.png",
+        ruleId: "r1",
+        createdAt: 100,
+        size: 10,
+        mtime: 10,
+        inFlight: false,
+        attempts: 0,
+        lastError: null,
+      },
+    }) as KeyValueTable<PendingUploadRecord>;
+    const cleanedQueue = new UploadQueueStore(dirtyTable);
+    await cleanedQueue.load();
+    await cleanedQueue.whenPersisted();
+    expect(cleanedQueue.size()).toBe(1);
+    expect(cleanedQueue.has("_ignore/assets/ok.png")).toBe(true);
+    expect((await dirtyTable.getAll()).map(([k]) => k)).toEqual([
+      "_ignore/assets/ok.png",
+    ]);
   });
 });

@@ -17,6 +17,7 @@ import {
   normalizeFolder,
   parseRuleFolder,
 } from "./rules";
+import type { SecretResolver } from "./secrets";
 import type {
   AttachmentsOnDemandSettings,
   DirectLinkCategory,
@@ -85,7 +86,7 @@ export const NUMERIC_SETTINGS = {
 } as const;
 
 export type NumericSettingKey = keyof typeof NUMERIC_SETTINGS;
-export type BooleanSettingKey =
+type BooleanSettingKey =
   | "allowUpload"
   | "showErrorNotices"
   | "debugLogging";
@@ -256,6 +257,12 @@ export const DEFAULT_SETTINGS: AttachmentsOnDemandSettings = {
 
 function clampSetting(val: unknown, key: NumericSettingKey): number {
   const { default: fallback, min, max } = NUMERIC_SETTINGS[key];
+  if (
+    typeof val !== "number" &&
+    (typeof val !== "string" || val.trim() === "")
+  ) {
+    return fallback;
+  }
   const num = Number(val);
   if (!Number.isFinite(num)) return fallback;
   return Math.max(min, Math.min(max, Math.round(num)));
@@ -331,7 +338,13 @@ export function sanitizeSettings(
     | null
     | undefined,
 ): AttachmentsOnDemandSettings {
-  const merged = Object.assign({}, DEFAULT_SETTINGS, raw ?? {});
+  const rawObj = (raw ?? {}) as Record<string, unknown>;
+  const merged: Record<string, unknown> = { ...DEFAULT_SETTINGS };
+  for (const [key, value] of Object.entries(rawObj)) {
+    if (value !== undefined) {
+      merged[key] = value;
+    }
+  }
 
   const extensions = Array.isArray(merged.extensions)
     ? Array.from(
@@ -382,7 +395,7 @@ export function sanitizeSettings(
 
 export function getRuleConfigWarning(
   rule: FolderRule,
-  secrets: { getSecret(id: string): string | null },
+  secrets: SecretResolver,
   allRules?: FolderRule[],
 ): string | null {
   const valid =

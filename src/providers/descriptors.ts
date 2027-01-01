@@ -83,10 +83,9 @@ export function resolveRequiredRuleSecret<R extends FolderRule>(
   key: keyof R & `${string}SecretId`,
   secrets: SecretResolver,
 ): string {
-  const spec = getSecretSpec(rule, key);
   const value = resolveRuleSecret(rule, key, secrets);
-  if (value === undefined || (!spec?.allowEmptyValue && !value)) {
-    throw new Error(`Missing ${spec?.label ?? key} secret ID`);
+  if (value === undefined) {
+    throw new Error(`Missing ${getSecretSpec(rule, key)?.label ?? key} secret ID`);
   }
   return value;
 }

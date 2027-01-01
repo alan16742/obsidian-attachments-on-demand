@@ -7,7 +7,7 @@ import { t } from "../i18n";
 import {
   cleanupTempDir,
   downloadAndHydrateFile,
-  HydrationCancelledError,
+  getTempDirForFile,
 } from "./downloader";
 import {
   errorMessage,
@@ -35,7 +35,6 @@ import { SentinelRegistry } from "./sentinel";
 import { DomMediaReplacer } from "./dom-replacer";
 import {
   createMemoryTable,
-  isLruManagedMatch,
   LruAccessStore,
   type LruManagedEntry,
   type ManagedFileFingerprint,
@@ -51,16 +50,11 @@ import { enforceLocalCacheLimit } from "./cache";
 
 const RECENT_HYDRATION_GRACE_MS = 10_000;
 
-export type ActiveDownloadInfo = ActiveTransferInfo;
-
-export interface PlaceholderHydratorOptions {
+interface PlaceholderHydratorOptions {
   lruStore?: LruAccessStore;
   suppressor?: InternalWriteSuppressor;
   isPendingUpload?: (path: string) => boolean;
-  onDownloadsChange?: (
-    downloads: ActiveTransferInfo[],
-    listChanged: boolean,
-  ) => void;
+  onDownloadsChange?: (listChanged: boolean) => void;
 }
 
 export class PlaceholderHydrator {
@@ -215,6 +209,20 @@ export class PlaceholderHydrator {
     return cached.directUrl;
   }
 
+  private startPendingTask(
+    filePath: string,
+    run: (sentinel: string) => Promise<void>,
+  ): string {
+    const sentinel = this.sentinels.getOrCreateLoadingSentinel(filePath);
+    if (!this.pending.has(filePath)) {
+      const task = run(sentinel).finally(() => {
+        this.pending.delete(filePath);
+      });
+      this.pending.set(filePath, task);
+    }
+    return sentinel;
+  }
+
   /**
    * Intercepts app.vault.getResourcePath(file). Must remain synchronous.
    */
@@ -238,30 +246,14 @@ export class PlaceholderHydrator {
       if (cached) {
         return cached;
       }
-
-      const sentinel = this.sentinels.getOrCreateLoadingSentinel(file.path);
-      if (!this.pending.has(file.path)) {
-        const task = this.resolveDirectLink(
-          file,
-          target,
-          sentinel,
-          original,
-        ).finally(() => {
-          this.pending.delete(file.path);
-        });
-        this.pending.set(file.path, task);
-      }
-      return sentinel;
+      return this.startPendingTask(file.path, (sentinel) =>
+        this.resolveDirectLink(file, target, sentinel, original),
+      );
     }
 
-    const sentinel = this.sentinels.getOrCreateLoadingSentinel(file.path);
-    if (!this.pending.has(file.path)) {
-      const task = this.hydrate(file, target, sentinel, original).finally(() => {
-        this.pending.delete(file.path);
-      });
-      this.pending.set(file.path, task);
-    }
-    return sentinel;
+    return this.startPendingTask(file.path, (sentinel) =>
+      this.hydrate(file, target, sentinel, original),
+    );
   }
 
   retryFailed(): number {
@@ -313,8 +305,8 @@ export class PlaceholderHydrator {
           }
         } else if (abs instanceof TFile) {
           for (const rule of subfolderRules) {
-            const root = resolveRuleFile(abs.path, rule)?.folderRoot;
-            if (root) dirs.add(`${root}/${RULE_TMP_DIR_NAME}`);
+            const tmpDir = getTempDirForFile(abs.path, rule);
+            if (tmpDir) dirs.add(tmpDir);
           }
         }
       }
@@ -403,14 +395,11 @@ export class PlaceholderHydrator {
     if (this.suppressor?.isSuppressed(file.path, file.stat)) return;
     const entry = this.lruStore.get(file.path);
     if (!entry) return;
-    const target = isExtensionAllowed(file.path, this.settings.extensions)
-      ? resolveRemoteTarget(file.path, this.settings.rules)
-      : null;
-    if (!target || entry.remoteUrl !== target.remoteUrl || file.stat.size <= 0) {
+    if (!this.isBaselineEntryStillValid(file.path, file.stat, entry)) {
       this.unmarkManaged(file.path);
       return;
     }
-    if (!isLruManagedMatch(entry, file.stat, target.remoteUrl)) {
+    if (!isSameFileStat(entry, file.stat)) {
       this.recentlyHydratedAt.delete(file.path);
     }
   }
@@ -524,6 +513,7 @@ export class PlaceholderHydrator {
     remoteVersion?: string,
   ): Promise<TFile> {
     const latestFile = this.getCurrentFile(file);
+    if (this.destroyed) return latestFile;
 
     let managedSize = latestFile.stat.size;
     let managedMtime = diskMtime ?? latestFile.stat.mtime;
@@ -540,6 +530,7 @@ export class PlaceholderHydrator {
         // Fall back to latestFile.stat if adapter.stat is unavailable.
       }
     }
+    if (this.destroyed) return latestFile;
 
     const now = Date.now();
     this.failed.delete(latestFile.path);
@@ -612,7 +603,7 @@ export class PlaceholderHydrator {
    */
   async overwriteLocalFromRemote(
     file: TFile,
-  ): Promise<{ ok: boolean; error?: string; remoteVersion?: string }> {
+  ): Promise<{ ok: boolean; error?: string }> {
     if (this.destroyed) {
       return { ok: false, error: "Plugin is unloading" };
     }
@@ -624,34 +615,32 @@ export class PlaceholderHydrator {
       return { ok: false, error: "No enabled rule matches this file" };
     }
 
-    const run = async (): Promise<{
-      ok: boolean;
-      error?: string;
-      remoteVersion?: string;
-    }> => {
-      await this.limiter.acquire();
+    const run = async (): Promise<{ ok: boolean; error?: string }> => {
       try {
-        if (this.destroyed) return { ok: false, error: "Plugin is unloading" };
-        const currentFile = this.getCurrentFile(file);
-        const previousDirectUrl = this.directUrlCache.get(currentFile.path)?.directUrl;
-        const { latestFile, remoteVersion } = await this.downloadTracked(
-          currentFile,
-          target,
-        );
-        if (
-          previousDirectUrl &&
-          typeof this.app.vault.getResourcePath === "function"
-        ) {
-          this.domReplacer.replaceInDocuments([
-            [previousDirectUrl, this.app.vault.getResourcePath(latestFile)],
-          ]);
+        await this.limiter.acquire();
+        try {
+          if (this.destroyed) return { ok: false, error: "Plugin is unloading" };
+          const currentFile = this.getCurrentFile(file);
+          const previousDirectUrl =
+            this.directUrlCache.get(currentFile.path)?.directUrl;
+          const { latestFile } = await this.downloadTracked(currentFile, target);
+          if (
+            previousDirectUrl &&
+            typeof this.app.vault.getResourcePath === "function"
+          ) {
+            this.domReplacer.replaceInDocuments([
+              [previousDirectUrl, this.app.vault.getResourcePath(latestFile)],
+            ]);
+          }
+          this.domReplacer.refreshPdfViewsIfNeeded(latestFile);
+          return { ok: true };
+        } catch (err) {
+          return { ok: false, error: errorMessage(err) };
+        } finally {
+          this.limiter.release();
         }
-        this.domReplacer.refreshPdfViewsIfNeeded(latestFile);
-        return { ok: true, remoteVersion };
-      } catch (err) {
-        return { ok: false, error: errorMessage(err) };
       } finally {
-        this.limiter.release();
+        this.pending.delete(file.path);
       }
     };
 
@@ -661,9 +650,7 @@ export class PlaceholderHydrator {
       outcomePromise.then(
         () => undefined,
         () => undefined,
-      ).finally(() => {
-        this.pending.delete(file.path);
-      }),
+      ),
     );
     return outcomePromise;
   }
@@ -673,11 +660,7 @@ export class PlaceholderHydrator {
     sentinel: string,
     err: unknown,
   ): void {
-    if (
-      err instanceof HydrationCancelledError ||
-      err instanceof TransferCancelledError ||
-      this.destroyed
-    ) {
+    if (err instanceof TransferCancelledError || this.destroyed) {
       return;
     }
     const reason = errorMessage(err);
@@ -799,11 +782,11 @@ export class PlaceholderHydrator {
     this.destroyed = true;
     this.domReplacer.destroy();
     this.directUrlCache.clear();
-    await this.lruStore.destroy();
     this.limiter.drain();
     this.sentinels.destroy();
+    await this.lruStore.flush();
     for (const dir of this.getAllTempDirs()) {
-      await cleanupTempDir(this.app.vault, dir);
+      await cleanupTempDir(this.app.vault, dir, this.activeTempPaths);
     }
   }
 }

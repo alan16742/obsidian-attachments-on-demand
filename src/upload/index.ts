@@ -2,7 +2,6 @@ export {
   buildTimestampCandidatePath,
   classifyExistingRemoteFile,
   formatCollisionTimestamp,
-  type RemoteSyncClassification,
 } from "./conflict";
 export {
   countReferencingNotes,
@@ -12,10 +11,7 @@ export {
   resolveRemoteDeleteSelection,
   type RemoteDeleteSelection,
 } from "./remote-delete";
-export {
-  computeBatchListThreshold,
-  RemoteExistenceResolver,
-} from "./remote-existence";
+export { computeBatchListThreshold } from "./remote-existence";
 export type {
   ConflictKind,
   ConflictRecord,
@@ -25,4 +21,4 @@ export type {
   UploadStats,
   UploadStatus,
 } from "./types";
-export { AttachmentUploader, type ActiveUploadInfo } from "./uploader";
+export { AttachmentUploader } from "./uploader";

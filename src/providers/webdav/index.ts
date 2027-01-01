@@ -56,7 +56,7 @@ const WEBDAV_DIR_CONCURRENCY = 3;
 const OPTIMISTIC_WEBDAV_PUT_MAX_BYTES = 2 * 1024 * 1024;
 const WEBDAV_URL_ERROR = "Invalid WebDAV remoteBaseUrl";
 
-export class WebDavProvider implements RemoteProvider<WebDavRule> {
+class WebDavProvider implements RemoteProvider<WebDavRule> {
   private readonly verifiedDirsByScope = new WeakMap<object, Set<string>>();
 
   buildObjectUrl(rule: WebDavRule, relativePath: string): string {
@@ -154,7 +154,16 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
       label: `PROPFIND Depth: 1 ${cleanDir || "/"}`,
     });
 
-    if (res.status === 404) return new Map();
+    if (res.status === 404) {
+      if (!cleanDir) {
+        throw formatProviderError(
+          `WebDAV remote path "${remoteBaseUrl}" was not found (HTTP 404)`,
+          rule,
+          ctx.secrets,
+        );
+      }
+      return new Map();
+    }
     assertOkStatus(res.status, `PROPFIND Depth: 1 ${cleanDir || "/"} failed with HTTP ${res.status}`, rule, ctx.secrets);
 
     const entries = new Map<string, RemoteObjectStat>();
@@ -222,6 +231,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
 
       let res = await mkcolDir(dir);
       if ((res.status === 409 || res.status === 404) && idx > 0) {
+        verifiedDirs?.delete(`${rule.id}:${parentDirs[idx - 1]}`);
         await ensureAtIndex(idx - 1);
         res = await mkcolDir(dir);
       }

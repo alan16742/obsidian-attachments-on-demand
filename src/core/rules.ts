@@ -2,7 +2,7 @@ import type { FolderRule } from "./types";
 
 export const RULE_TMP_DIR_NAME = ".aod-tmp";
 
-export function isInsideTempDir(path: string): boolean {
+function isInsideTempDir(path: string): boolean {
   const norm = normalizeFolder(path);
   return (
     norm === RULE_TMP_DIR_NAME ||
@@ -506,16 +506,14 @@ export function* iterRuleFiles<T extends { path: string }>(
 }
 
 /**
- * Finds the first matching rule in `rules` (top-to-bottom priority).
- * Disabled rules are skipped unless `includeDisabled` is true.
+ * Finds the first matching enabled rule in `rules` (top-to-bottom priority).
  */
 export function findMatchingRule(
   filePath: string,
   rules: FolderRule[],
-  options: { includeDisabled?: boolean } = {},
 ): { rule: FolderRule; relativePath: string } | null {
   for (const rule of rules) {
-    if (!options.includeDisabled && !rule.enabled) continue;
+    if (!rule.enabled) continue;
     const relativePath = resolveRuleFile(filePath, rule)?.relativePath;
     if (relativePath) {
       return { rule, relativePath };

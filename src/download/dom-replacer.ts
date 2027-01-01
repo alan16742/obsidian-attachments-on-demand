@@ -1,6 +1,9 @@
 import type { App, TFile } from "obsidian";
 import { getLowerExtension } from "../core/rules";
 
+const MEDIA_SELECTOR = "img, video, audio, source";
+const MEDIA_TAGS = new Set(["img", "video", "audio", "source"]);
+
 /**
  * Replaces sentinel or superseded media `src` URLs across all open Obsidian documents
  * (including popout windows), guards late DOM mounts with a short-lived MutationObserver,
@@ -45,49 +48,95 @@ export class DomMediaReplacer {
     return Array.from(docs);
   }
 
+  private replaceElements(
+    elements: Iterable<Element>,
+    map: ReadonlyMap<string, string>,
+  ): number {
+    let replaced = 0;
+    for (const el of elements) {
+      const attrSrc = el.getAttribute("src");
+      if (!attrSrc) continue;
+      const hashIdx = attrSrc.indexOf("#");
+      const baseSrc = hashIdx >= 0 ? attrSrc.slice(0, hashIdx) : attrSrc;
+      const fragment = hashIdx >= 0 ? attrSrc.slice(hashIdx) : "";
+      const nextBase = map.get(baseSrc);
+      if (!nextBase) continue;
+
+      el.setAttribute("src", nextBase + fragment);
+      replaced++;
+
+      const tag = el.tagName.toLowerCase();
+      if (tag === "audio" || tag === "video") {
+        try {
+          (el as HTMLMediaElement).load();
+        } catch {
+          // Ignore in non-browser environments.
+        }
+      } else if (tag === "source") {
+        const parent = el.parentElement;
+        if (
+          parent &&
+          (parent.tagName.toLowerCase() === "audio" ||
+            parent.tagName.toLowerCase() === "video")
+        ) {
+          try {
+            (parent as HTMLMediaElement).load();
+          } catch {
+            // Ignore.
+          }
+        }
+      }
+    }
+    return replaced;
+  }
+
   replaceInDocuments(pairs: Array<[string, string]>): number {
     if (pairs.length === 0) return 0;
     const map = new Map(pairs);
     let replaced = 0;
 
     for (const doc of this.getAllDocuments()) {
-      const els = doc.querySelectorAll("img, video, audio, source");
-      for (const el of Array.from(els)) {
-        const attrSrc = el.getAttribute("src");
-        if (!attrSrc) continue;
-        const hashIdx = attrSrc.indexOf("#");
-        const baseSrc = hashIdx >= 0 ? attrSrc.slice(0, hashIdx) : attrSrc;
-        const fragment = hashIdx >= 0 ? attrSrc.slice(hashIdx) : "";
-        const nextBase = map.get(baseSrc);
-        if (!nextBase) continue;
+      replaced += this.replaceElements(
+        doc.querySelectorAll(MEDIA_SELECTOR),
+        map,
+      );
+    }
+    return replaced;
+  }
 
-        el.setAttribute("src", nextBase + fragment);
-        replaced++;
-
-        const tag = el.tagName.toLowerCase();
-        if (tag === "audio" || tag === "video") {
-          try {
-            (el as HTMLMediaElement).load();
-          } catch {
-            // Ignore in non-browser environments.
+  private replaceInMutationRecords(
+    records: MutationRecord[],
+    map: ReadonlyMap<string, string>,
+  ): void {
+    const candidates = new Set<Element>();
+    for (const rec of records) {
+      if (rec.type === "attributes") {
+        const target = rec.target;
+        if (
+          target &&
+          target.nodeType === 1 &&
+          MEDIA_TAGS.has((target as Element).tagName.toLowerCase())
+        ) {
+          candidates.add(target as Element);
+        }
+      } else if (rec.type === "childList") {
+        for (const node of Array.from(rec.addedNodes)) {
+          if (node.nodeType !== 1) continue;
+          const el = node as Element;
+          if (MEDIA_TAGS.has(el.tagName.toLowerCase())) {
+            candidates.add(el);
           }
-        } else if (tag === "source") {
-          const parent = el.parentElement;
-          if (
-            parent &&
-            (parent.tagName.toLowerCase() === "audio" ||
-              parent.tagName.toLowerCase() === "video")
-          ) {
-            try {
-              (parent as HTMLMediaElement).load();
-            } catch {
-              // Ignore.
+          if (typeof el.querySelectorAll === "function") {
+            for (const nested of Array.from(el.querySelectorAll(MEDIA_SELECTOR))) {
+              candidates.add(nested);
             }
           }
         }
       }
     }
-    return replaced;
+    if (candidates.size > 0) {
+      this.replaceElements(candidates, map);
+    }
   }
 
   applyReplacement(oldSrc: string, newSrc: string): void {
@@ -121,13 +170,13 @@ export class DomMediaReplacer {
           ? MutationObserver
           : undefined);
       if (!ObserverCtor) continue;
-      const obs = new ObserverCtor(() => {
+      const obs = new ObserverCtor((records) => {
         const pairs = this.getActiveResolvedPairs();
         if (pairs.length === 0) {
           this.stopObserver();
           return;
         }
-        this.replaceInDocuments(pairs);
+        this.replaceInMutationRecords(records, new Map(pairs));
       });
       obs.observe(doc.body, {
         childList: true,

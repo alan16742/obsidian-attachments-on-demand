@@ -18,7 +18,6 @@ import {
   findMatchingRuleForFolder,
   formatBytes,
   isExtensionAllowed,
-  isInsideTempDir,
   parseRuleFolder,
 } from "./core/rules";
 import { getRuleConfigWarning } from "./core/settings";
@@ -50,7 +49,7 @@ import type { PanelFocusSection } from "./ui/conflicts-view";
 import type { InternalWriteSuppressor } from "./core/write-suppressor";
 import { t, tn } from "./i18n";
 
-export interface PluginActionsContext {
+interface PluginActionsContext {
   app: App;
   getSettings: () => AttachmentsOnDemandSettings;
   hydrator: PlaceholderHydrator;
@@ -267,7 +266,7 @@ export class PluginActions {
       });
     };
 
-    if (single instanceof TFile && !isInsideTempDir(single.path)) {
+    if (single instanceof TFile) {
       const target = isExtensionAllowed(single.path, settings.extensions)
         ? resolveRemoteTarget(single.path, settings.rules)
         : null;
@@ -286,7 +285,10 @@ export class PluginActions {
       }
     }
 
-    const selectedRuleFiles = this.collectSelectedRuleFiles(items);
+    const vaultFiles = items.some((item) => item instanceof TFolder)
+      ? this.ctx.app.vault.getFiles()
+      : undefined;
+    const selectedRuleFiles = this.collectSelectedRuleFiles(items, vaultFiles);
     const downloadTargets = selectedRuleFiles.filter((f) => f.stat.size === 0);
     if (downloadTargets.length > 0) {
       const title =
@@ -303,9 +305,7 @@ export class PluginActions {
       const label =
         single instanceof TFolder || single instanceof TFile
           ? `"${single.name}"`
-          : t("action.dehydrate.selectedFiles", {
-              count: dehydrateTargets.length,
-            });
+          : tn("action.dehydrate.selectedFiles", dehydrateTargets.length);
       const title =
         single instanceof TFolder
           ? t("menu.dehydrateFolder")
@@ -321,6 +321,7 @@ export class PluginActions {
       items,
       this.ctx.app.vault,
       settings,
+      vaultFiles,
     );
     if (delSelection) {
       const delTitle = delSelection.singleSubfolder
@@ -337,7 +338,10 @@ export class PluginActions {
     }
   }
 
-  private collectSelectedRuleFiles(items: TAbstractFile[]): TFile[] {
+  private collectSelectedRuleFiles(
+    items: TAbstractFile[],
+    vaultFiles?: TFile[],
+  ): TFile[] {
     const settings = this.ctx.getSettings();
     return collectRuleTargetsFromSelection(
       items,
@@ -347,17 +351,23 @@ export class PluginActions {
         const rule = findMatchingRuleForFolder(folderPath, settings.rules);
         return rule ? { rule, relativePath: "" } : null;
       },
+      vaultFiles,
     ).targets.map((t) => t.file);
   }
 
-  async refreshRulePlaceholders(
+  private async refreshRulePlaceholders(
     rule: FolderRule,
-    options: { quiet?: boolean } = {},
+    options: { quiet?: boolean; bypassLock?: boolean } = {},
   ): Promise<SyncRuleSummary | null> {
     const { app, hydrator, secrets, suppressor, isUnloading } = this.ctx;
     const settings = this.ctx.getSettings();
     const quiet = Boolean(options.quiet);
     const label = rule.localFolder || rule.id;
+
+    if (!options.bypassLock && this.isSyncingPlaceholders) {
+      if (!quiet) new Notice(t("action.refreshInProgress"));
+      return null;
+    }
 
     if (!rule.enabled) {
       if (!quiet) {
@@ -366,61 +376,68 @@ export class PluginActions {
       return null;
     }
 
-    if (!quiet) {
-      new Notice(t("action.refreshingRule", { label }));
-    }
-    let detectedConflicts = 0;
-    const summary = await syncPlaceholdersForRule(
-      app.vault,
-      rule,
-      settings.extensions,
-      {
-        isCancelled: isUnloading,
-        log: (m, ...a) => hydrator.log(m, ...a),
-        allRules: settings.rules,
-        isProtected: (path) => this.isPathProtected(path),
-        suppressor,
-        secrets,
-        onLocalOnlyFile: (path) => hydrator.unmarkManaged(path),
-        onCompleteLocalOnlyFiles: (files) => {
-          this.ctx.uploader.setLocalOnlyFilesForRule(
-            rule.id,
-            files.map((f) => ({ path: f.path, size: f.stat.size })),
-          );
+    if (!options.bypassLock) this.isSyncingPlaceholders = true;
+    try {
+      if (!quiet) {
+        new Notice(t("action.refreshingRule", { label }));
+      }
+      let detectedConflicts = 0;
+      const summary = await syncPlaceholdersForRule(
+        app.vault,
+        rule,
+        settings.extensions,
+        {
+          isCancelled: isUnloading,
+          log: (m, ...a) => hydrator.log(m, ...a),
+          allRules: settings.rules,
+          isProtected: (path) => this.isPathProtected(path),
+          suppressor,
+          secrets,
+          onLocalOnlyFile: (path) => hydrator.unmarkManaged(path),
+          onCompleteLocalOnlyFiles: (files) => {
+            this.ctx.uploader.setLocalOnlyFilesForRule(
+              rule.id,
+              files.map((f) => ({ path: f.path, size: f.stat.size })),
+            );
+          },
+          onCompleteRemoteEntries: (entriesByPath) => {
+            detectedConflicts = this.ctx.uploader.reconcileConflictsForRule(
+              rule,
+              entriesByPath,
+            ).conflicts;
+          },
         },
-        onCompleteRemoteEntries: (entriesByPath) => {
-          detectedConflicts = this.ctx.uploader.reconcileConflictsForRule(
-            rule,
-            entriesByPath,
-          ).conflicts;
-        },
-      },
-    );
-
-    const hasChanges =
-      summary.created > 0 ||
-      summary.removedPlaceholders > 0 ||
-      detectedConflicts > 0;
-    const hasErrors = summary.errors.length > 0;
-    const canOpenPanel = detectedConflicts > 0 || summary.localOnlyFiles > 0;
-    const focusSection: PanelFocusSection =
-      detectedConflicts > 0 ? "conflicts" : "local-only";
-
-    if (!quiet || hasChanges || (hasErrors && settings.showErrorNotices)) {
-      const msg =
-        formatSyncSummaryNotice(label, summary, detectedConflicts) +
-        (canOpenPanel ? t("action.clickToOpenPanel") : "");
-      showClickableNotice(
-        msg,
-        canOpenPanel
-          ? () => void this.openConflictsPanel(focusSection)
-          : undefined,
       );
+
+      if (isUnloading()) return summary;
+
+      const hasChanges =
+        summary.created > 0 ||
+        summary.removedPlaceholders > 0 ||
+        detectedConflicts > 0;
+      const hasErrors = summary.errors.length > 0;
+      const canOpenPanel = detectedConflicts > 0 || summary.localOnlyFiles > 0;
+      const focusSection: PanelFocusSection =
+        detectedConflicts > 0 ? "conflicts" : "local-only";
+
+      if (!quiet || hasChanges || (hasErrors && settings.showErrorNotices)) {
+        const msg =
+          formatSyncSummaryNotice(label, summary, detectedConflicts) +
+          (canOpenPanel ? t("action.clickToOpenPanel") : "");
+        showClickableNotice(
+          msg,
+          canOpenPanel
+            ? () => void this.openConflictsPanel(focusSection)
+            : undefined,
+        );
+      }
+      if (hasErrors) {
+        console.warn("[AttachmentsOnDemand] Update errors:", summary.errors);
+      }
+      return summary;
+    } finally {
+      if (!options.bypassLock) this.isSyncingPlaceholders = false;
     }
-    if (hasErrors) {
-      console.warn("[AttachmentsOnDemand] Update errors:", summary.errors);
-    }
-    return summary;
   }
 
   async refreshAllPlaceholders(
@@ -445,11 +462,14 @@ export class PluginActions {
       const results: SyncRuleSummary[] = [];
       for (const rule of enabledRules) {
         if (isUnloading()) break;
-        const summary = await this.refreshRulePlaceholders(rule, { quiet });
+        const summary = await this.refreshRulePlaceholders(rule, {
+          quiet,
+          bypassLock: true,
+        });
         if (summary) results.push(summary);
       }
       if (!quiet && this.ctx.uploader.getConflicts().length > 0) {
-        await this.ctx.onOpenConflictsPanel?.("conflicts");
+        await this.openConflictsPanel("conflicts");
       }
       return results;
     } finally {
@@ -457,7 +477,7 @@ export class PluginActions {
     }
   }
 
-  async dehydrateSelection(
+  private async dehydrateSelection(
     files: Iterable<TFile>,
     confirmLabel?: string,
   ): Promise<DehydrateSummary> {
@@ -527,7 +547,7 @@ export class PluginActions {
     return summary;
   }
 
-  async dehydrateAll(): Promise<void> {
+  private async dehydrateAll(): Promise<void> {
     if (!this.getEnabledRules({ requireFolder: true })) return;
     await this.dehydrateSelection(this.ctx.app.vault.getFiles());
   }
@@ -597,12 +617,15 @@ export class PluginActions {
           name: baseName(path),
         }),
       );
-    } else if (status === "failed") {
+    } else if (
+      status === "failed" &&
+      !this.ctx.getSettings().showErrorNotices
+    ) {
       new Notice(t("action.uploadFailed", { name: baseName(path) }));
     }
   }
 
-  async downloadSelection(files: TFile[]): Promise<void> {
+  private async downloadSelection(files: TFile[]): Promise<void> {
     if (files.length === 0) return;
     if (files.length === 1) {
       this.ctx.hydrator.retryFailedPath(files[0].path);
@@ -621,7 +644,7 @@ export class PluginActions {
     new Notice(formatOutcomeNotice(ok, "action.outcome.downloaded", failed));
   }
 
-  async copyRemoteUrl(file: TFile): Promise<void> {
+  private async copyRemoteUrl(file: TFile): Promise<void> {
     const target = resolveRemoteTarget(file.path, this.ctx.getSettings().rules);
     if (!target) {
       new Notice(t("action.noMatchingRule"));
@@ -664,7 +687,7 @@ export class PluginActions {
     const blockedCount = uploader.getStats().blocked;
 
     if (scanRes.conflicts > 0) {
-      await this.ctx.onOpenConflictsPanel?.("conflicts");
+      await this.openConflictsPanel("conflicts");
     }
 
     const skipped = [
@@ -710,7 +733,9 @@ export class PluginActions {
     new Notice(t("action.outcome", { parts: parts.join(", ") }));
   }
 
-  async openConflictsPanel(focusSection?: PanelFocusSection): Promise<void> {
+  private async openConflictsPanel(
+    focusSection?: PanelFocusSection,
+  ): Promise<void> {
     await this.ctx.onOpenConflictsPanel?.(focusSection);
   }
 
@@ -926,7 +951,9 @@ export class PluginActions {
     };
   }
 
-  async deleteLocalAndRemote(selection: RemoteDeleteSelection): Promise<void> {
+  private async deleteLocalAndRemote(
+    selection: RemoteDeleteSelection,
+  ): Promise<void> {
     if (!this.requireUploadsEnabled(true)) return;
     const { targets, singleSubfolder } = selection;
 
@@ -994,7 +1021,9 @@ export class PluginActions {
       .getStaleRemoteCopies()
       .filter((e) => wanted.has(e.oldPath));
     const outsideCount = entries.filter(
-      (e) => !resolveRemoteTarget(e.newPath, settings.rules),
+      (e) =>
+        !isExtensionAllowed(e.newPath, settings.extensions) ||
+        !resolveRemoteTarget(e.newPath, settings.rules),
     ).length;
     const isSingle = entries.length === 1;
 
@@ -1043,20 +1072,17 @@ export class PluginActions {
       );
     }
   }
-}
 
-export function registerPluginCommands(
-  plugin: Plugin,
-  actions: PluginActions,
-): void {
-  const defs: Array<[string, string, () => unknown]> = [
-    ["refresh-all-placeholders", t("command.refreshAllPlaceholders"), () => actions.refreshAllPlaceholders()],
-    ["upload-non-conflicting-files", t("command.uploadNonConflictingFiles"), () => actions.uploadNonConflictingFiles()],
-    ["clear-pending-uploads", t("command.clearPendingUploads"), () => actions.clearPendingUploads()],
-    ["open-conflicts-panel", t("command.openConflictsPanel"), () => actions.openConflictsPanel()],
-    ["dehydrate-all-folders", t("command.dehydrateAllFolders"), () => actions.dehydrateAll()],
-  ];
-  for (const [id, name, run] of defs) {
-    plugin.addCommand({ id, name, callback: () => void run() });
+  registerCommands(plugin: Plugin): void {
+    const defs: Array<[string, string, () => unknown]> = [
+      ["refresh-all-placeholders", t("command.refreshAllPlaceholders"), () => this.refreshAllPlaceholders()],
+      ["upload-non-conflicting-files", t("command.uploadNonConflictingFiles"), () => this.uploadNonConflictingFiles()],
+      ["clear-pending-uploads", t("command.clearPendingUploads"), () => this.clearPendingUploads()],
+      ["open-conflicts-panel", t("command.openConflictsPanel"), () => this.openConflictsPanel()],
+      ["dehydrate-all-folders", t("command.dehydrateAllFolders"), () => this.dehydrateAll()],
+    ];
+    for (const [id, name, run] of defs) {
+      plugin.addCommand({ id, name, callback: () => void run() });
+    }
   }
 }

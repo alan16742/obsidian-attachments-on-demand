@@ -1,6 +1,7 @@
 import {
   Platform,
   requestUrl,
+  type DataAdapter,
   type RequestUrlParam,
   type TFile,
   type Vault,
@@ -11,6 +12,7 @@ import {
   parseContentRange,
   requestWithRetry,
   toPutObjectResult,
+  TransferCancelledError,
   type RequestUrlFn,
 } from "../providers";
 import {
@@ -21,7 +23,6 @@ import {
 import type { SecretResolver } from "../core/secrets";
 import type {
   AttachmentsOnDemandSettings,
-  ExtendedDataAdapter,
   FolderRule,
 } from "../core/types";
 import {
@@ -30,12 +31,20 @@ import {
 } from "../core/write-suppressor";
 import { validateDownloadPayload } from "./payload";
 
-export interface DownloadProgress {
+interface ExtendedDataAdapter extends DataAdapter {
+  getFullPath?: (normalizedPath: string) => string;
+  reconcileInternalFile?: (normalizedPath: string) => Promise<void>;
+  fs?: {
+    rename?: (oldFullPath: string, newFullPath: string) => Promise<void>;
+  };
+}
+
+interface DownloadProgress {
   downloadedBytes: number;
   totalBytes: number;
 }
 
-export interface DownloadContext {
+interface DownloadContext {
   vault: Vault;
   settings: AttachmentsOnDemandSettings;
   isCancelled: () => boolean;
@@ -49,18 +58,11 @@ export interface DownloadContext {
   suppressor?: InternalWriteSuppressor;
 }
 
-export interface DownloadResult {
+interface DownloadResult {
   bytesWritten: number;
   mtime?: number;
   streamed: boolean;
   remoteVersion?: string;
-}
-
-export class HydrationCancelledError extends Error {
-  constructor() {
-    super("Hydration cancelled");
-    this.name = "HydrationCancelledError";
-  }
 }
 
 export function getTempDirForFile(
@@ -226,7 +228,7 @@ export async function downloadAndHydrateFile(
   const adapter = vault.adapter as ExtendedDataAdapter;
 
   if (isCancelled()) {
-    throw new HydrationCancelledError();
+    throw new TransferCancelledError("Hydration cancelled");
   }
 
   const chunkSize = Math.floor(settings.chunkSizeMB * 1024 * 1024);
@@ -280,7 +282,6 @@ export async function downloadAndHydrateFile(
       isCancelled,
       log,
       label,
-      createCancelError: () => new HydrationCancelledError(),
     });
 
   log("Starting Range probe:", file.path, "->", url);
@@ -291,7 +292,7 @@ export async function downloadAndHydrateFile(
   );
 
   if (isCancelled()) {
-    throw new HydrationCancelledError();
+    throw new TransferCancelledError("Hydration cancelled");
   }
 
   // Handle 200 OK (server ignored Range and sent entire file).
@@ -435,7 +436,12 @@ export async function downloadAndHydrateFile(
           !isCancelled() &&
           completed.size >= chunkConcurrency * 2
         ) {
-          await flushChain;
+          try {
+            await flushChain;
+          } catch (err) {
+            if (!firstError) firstError = err;
+            break;
+          }
           if (completed.size >= chunkConcurrency * 2) {
             await new Promise((r) => window.setTimeout(r, 20));
           }
@@ -452,7 +458,7 @@ export async function downloadAndHydrateFile(
             `${file.name} chunk ${job.index}`,
           );
           if (isCancelled()) {
-            firstError = new HydrationCancelledError();
+            firstError = new TransferCancelledError("Hydration cancelled");
             break;
           }
           if (res.status !== 206) {
@@ -499,10 +505,14 @@ export async function downloadAndHydrateFile(
 
     const workerCount = Math.min(chunkConcurrency, ranges.length);
     await Promise.all(Array.from({ length: workerCount }, () => worker()));
-    await flushChain;
+    try {
+      await flushChain;
+    } catch (err) {
+      if (!firstError) firstError = err;
+    }
 
     if (isCancelled()) {
-      throw new HydrationCancelledError();
+      throw new TransferCancelledError("Hydration cancelled");
     }
     if (firstError) {
       throw firstError instanceof Error

@@ -82,10 +82,13 @@ export function parseCompleteMultipartUploadResult(xmlText: string): {
   error?: string;
 } {
   const { rootName, value } = parseXmlRoot(xmlText);
-  if (rootName === "error" && isXmlRecord(value)) {
-    const code = asXmlText(value.code)?.trim() ?? "Error";
-    const msg = asXmlText(value.message)?.trim() ?? "";
-    return { error: msg ? `${code}: ${msg}` : code };
+  if (rootName === "error") {
+    if (isXmlRecord(value)) {
+      const code = asXmlText(value.code)?.trim() ?? "Error";
+      const msg = asXmlText(value.message)?.trim() ?? "";
+      return { error: msg ? `${code}: ${msg}` : code };
+    }
+    return { error: asXmlText(value)?.trim() || "Error" };
   }
   if (
     (rootName === "completemultipartuploadresult" ||
@@ -94,7 +97,7 @@ export function parseCompleteMultipartUploadResult(xmlText: string): {
   ) {
     return { etag: asXmlText(value.etag)?.trim() || undefined };
   }
-  return {};
+  throw new Error("Invalid S3 CompleteMultipartUpload XML response");
 }
 
 export function buildS3DeleteObjectsXml(keys: string[]): string {
@@ -104,7 +107,7 @@ export function buildS3DeleteObjectsXml(keys: string[]): string {
   return `<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>false</Quiet>${objects}</Delete>`;
 }
 
-export interface ParsedS3DeleteResult {
+interface ParsedS3DeleteResult {
   deletedKeys: string[];
   errors: Array<{ key: string; code: string; message: string }>;
 }
@@ -136,7 +139,7 @@ export function parseDeleteObjectsXml(xmlText: string): ParsedS3DeleteResult {
   return { deletedKeys, errors };
 }
 
-export interface S3ObjectEntry {
+interface S3ObjectEntry {
   key: string;
   size?: number;
   etag?: string;
@@ -173,8 +176,9 @@ export function parseListObjectsV2Xml(xmlText: string): ListObjectsV2Page {
 
   const isTruncated =
     asXmlText(root.istruncated)?.trim().toLowerCase() === "true";
-  const rawToken = asXmlText(root.nextcontinuationtoken)?.trim();
-  const nextContinuationToken = rawToken ? decodeValue(rawToken) : undefined;
+  // Per S3 ListObjectsV2 spec, EncodingType=url never applies to NextContinuationToken.
+  const nextContinuationToken =
+    asXmlText(root.nextcontinuationtoken)?.trim() || undefined;
 
   const objects: S3ObjectEntry[] = [];
   for (const item of asXmlArray(root.contents)) {

@@ -11,8 +11,10 @@ import {
 } from "../core/concurrency-limiter";
 import { t } from "../i18n";
 import {
+  buildRemoteUrlForRule,
   listOwnedRuleEntries,
   resolveRemoteTarget,
+  type ObjectTransferContext,
   type RequestUrlFn,
 } from "../providers";
 import {
@@ -52,9 +54,6 @@ import {
   type UploadTaskContext,
 } from "./upload-task";
 
-export type { UploadedFileMetadata } from "./upload-task";
-export type ActiveUploadInfo = ActiveTransferInfo;
-
 const DEFAULT_SETTLE_DELAY_MS = 400;
 const MAX_SETTLE_CHECKS = 8;
 const ZERO_BYTE_WATCH_TTL_MS = 10_000;
@@ -77,7 +76,7 @@ class KeyedRecordMap<T> {
 
   constructor(
     private readonly getKey: (item: T) => string,
-    private readonly onChange: (items: T[]) => void,
+    private readonly onChange: () => void,
   ) {}
 
   get(key: string): T | undefined {
@@ -95,7 +94,7 @@ class KeyedRecordMap<T> {
   }
 
   emit(): void {
-    this.onChange(this.list());
+    this.onChange();
   }
 
   set(key: string, item: T, emit = true): void {
@@ -134,7 +133,7 @@ class KeyedRecordMap<T> {
   }
 }
 
-export interface AttachmentUploaderOptions {
+interface AttachmentUploaderOptions {
   requestFn?: RequestUrlFn;
   secrets?: SecretResolver;
   suppressor?: InternalWriteSuppressor;
@@ -149,10 +148,6 @@ export interface AttachmentUploaderOptions {
   onStateChange?: () => void;
   /** Throttled progress notification while an active multipart upload transfers chunks. */
   onUploadProgress?: () => void;
-  onQueueChange?: (stats: UploadStats) => void;
-  onConflictsChange?: (conflicts: ConflictRecord[]) => void;
-  onLocalOnlyFilesChange?: (entries: LocalOnlyFileRecord[]) => void;
-  onStaleRemoteCopiesChange?: (entries: StaleRemoteCopyRecord[]) => void;
   onStaleRemoteCopyDetected?: (entry: StaleRemoteCopyRecord) => void;
   onPlaceholderRenamed?: (oldPath: string, newPath: string) => void;
   onRemoteUpdatedFile?: (file: TFile) => Promise<boolean>;
@@ -211,29 +206,15 @@ export class AttachmentUploader {
     this.limiter = new ConcurrencyLimiter(
       () => this.settings.maxConcurrentFiles,
     );
-    this.uploadsProgress = new TransferProgressTracker((_items, listChanged) => {
+    this.uploadsProgress = new TransferProgressTracker((listChanged) => {
       if (!listChanged) this.opts.onUploadProgress?.();
     });
-    this.conflicts = new KeyedRecordMap(
-      (c) => c.path,
-      (items) => {
-        this.opts.onConflictsChange?.(items);
-        this.opts.onStateChange?.();
-      },
-    );
-    this.localOnlyFiles = new KeyedRecordMap(
-      (f) => f.path,
-      (items) => {
-        this.opts.onLocalOnlyFilesChange?.(items);
-        this.opts.onStateChange?.();
-      },
-    );
+    const notifyStateChange = () => this.opts.onStateChange?.();
+    this.conflicts = new KeyedRecordMap((c) => c.path, notifyStateChange);
+    this.localOnlyFiles = new KeyedRecordMap((f) => f.path, notifyStateChange);
     this.staleRemoteCopies = new KeyedRecordMap(
       (s) => s.oldPath,
-      (items) => {
-        this.opts.onStaleRemoteCopiesChange?.(items);
-        this.opts.onStateChange?.();
-      },
+      notifyStateChange,
     );
 
     this.existenceResolver = new RemoteExistenceResolver({
@@ -249,23 +230,28 @@ export class AttachmentUploader {
       getSettings: () => this.settings,
       queueStore: this.queueStore,
       suppressor: this.suppressor,
-      secrets: this.secrets,
       existenceResolver: this.existenceResolver,
       activeUploads: this.activeUploads,
-      requestFn: options.requestFn,
-      getProviderCacheScope: () => this.providerCacheScope,
-      retryDelayBaseMs: options.retryDelayBaseMs,
+      getTransferContext: () => this.getTransferContext(),
       now: options.now,
       isDestroyed: () => this.destroyed,
       log: this.logFn,
       getBaseline: options.getBaseline,
       onFileRenamed: options.onFileRenamed,
       onCollisionRenamed: options.onCollisionRenamed,
-      onFileUploaded: options.onFileUploaded,
-      onConflict: (conflict) => this.recordConflict(conflict),
-      onConflictResolved: (path) => this.clearConflict(path),
-      onErrorNotice: (fileName, reason) =>
-        this.maybeShowErrorNotice(fileName, reason),
+    };
+  }
+
+  private getTransferContext(): ObjectTransferContext & {
+    secrets: SecretResolver;
+  } {
+    return {
+      requestFn: this.opts.requestFn,
+      secrets: this.secrets,
+      isCancelled: () => this.destroyed,
+      log: this.logFn,
+      cacheScope: this.providerCacheScope,
+      retryDelayBaseMs: this.opts.retryDelayBaseMs,
     };
   }
 
@@ -368,7 +354,6 @@ export class AttachmentUploader {
   }
 
   private emitQueueChange(): void {
-    this.opts.onQueueChange?.(this.getStats());
     this.opts.onStateChange?.();
   }
 
@@ -440,12 +425,10 @@ export class AttachmentUploader {
     return this.staleRemoteCopies.deleteMany(oldPaths);
   }
 
-  private updateStaleLinksOnRename(oldPath: string, newPath: string): boolean {
+  private updateStaleLinksOnRename(oldPath: string, newPath: string): void {
     let changed = false;
-    let chained = false;
     for (const [key, entry] of Array.from(this.staleRemoteCopies.map.entries())) {
       if (entry.newPath !== oldPath) continue;
-      chained = true;
       if (entry.oldPath === newPath) {
         this.staleRemoteCopies.delete(key, false);
       } else {
@@ -457,7 +440,6 @@ export class AttachmentUploader {
       changed = true;
     }
     if (changed) this.staleRemoteCopies.emit();
-    return chained;
   }
 
   getConflicts(): ConflictRecord[] {
@@ -494,7 +476,7 @@ export class AttachmentUploader {
     if (this.suppressor.isSuppressed(file.path, file.stat)) return;
     if (!this.matchRule(file.path)) return;
 
-    const now = Date.now();
+    const now = this.now();
     for (const [p, exp] of this.recentZeroByteCreates) {
       if (now > exp) this.recentZeroByteCreates.delete(p);
     }
@@ -513,7 +495,7 @@ export class AttachmentUploader {
     if (this.destroyed || !(file instanceof TFile)) return;
     if (this.suppressor.isSuppressed(file.path, file.stat)) return;
 
-    const now = Date.now();
+    const now = this.now();
     const watchUntil = this.recentZeroByteCreates.get(file.path);
     if (watchUntil !== undefined) {
       if (now <= watchUntil && file.stat.size > 0) {
@@ -665,11 +647,13 @@ export class AttachmentUploader {
 
   enqueueFile(
     file: TFile,
-    options: {
-      immediate?: boolean;
-      skipRemoteCheck?: boolean;
-      forceOverwrite?: boolean;
-    } = {},
+    options:
+      | { immediate?: false }
+      | {
+          immediate: true;
+          skipRemoteCheck?: boolean;
+          forceOverwrite?: boolean;
+        } = {},
   ): boolean {
     if (this.destroyed || !this.settings.allowUpload || file.stat.size <= 0)
       return false;
@@ -683,7 +667,7 @@ export class AttachmentUploader {
       this.queueStore.upsert({
         path: file.path,
         ruleId: rule.id,
-        createdAt: Date.now(),
+        createdAt: this.now(),
         size: file.stat.size,
         mtime: file.stat.mtime,
         inFlight: false,
@@ -695,11 +679,13 @@ export class AttachmentUploader {
     this.localOnlyFiles.delete(file.path);
     this.emitQueueChange();
 
-    if (options.immediate || this.settleDelayMs === 0) {
+    if (options.immediate) {
       void this.triggerUploadForPath(file.path, {
         skipRemoteCheck: options.skipRemoteCheck,
         forceOverwrite: options.forceOverwrite,
       });
+    } else if (this.settleDelayMs === 0) {
+      void this.triggerUploadForPath(file.path);
     } else {
       this.scheduleSettle(file.path, 0);
     }
@@ -782,7 +768,7 @@ export class AttachmentUploader {
       if (this.destroyed) return "cancelled";
       await this.limiter.acquire();
       try {
-        return await executeUploadTask(this.taskContext, path, options, {
+        const result = await executeUploadTask(this.taskContext, path, options, {
           onActivePathAdded: (extraPath) => {
             trackedPaths.add(extraPath);
             this.uploadsProgress.finish(path);
@@ -791,15 +777,31 @@ export class AttachmentUploader {
               this.activeUploads.set(extraPath, task);
             }
           },
-          requestRequeue: (nextPath) => {
-            requeuePath = nextPath;
-          },
           onUploadProgress: (p, uploadedBytes, totalBytes) => {
             if (!this.destroyed && uploadedBytes > 0) {
               this.uploadsProgress.update(p, uploadedBytes, totalBytes);
             }
           },
         });
+        if (result.resolvedConflictPath) {
+          this.clearConflict(result.resolvedConflictPath);
+        }
+        if (result.uploaded) {
+          this.opts.onFileUploaded?.(result.uploaded);
+        }
+        if (result.conflict) {
+          this.recordConflict(result.conflict);
+        }
+        if (result.errorNotice) {
+          this.maybeShowErrorNotice(
+            result.errorNotice.fileName,
+            result.errorNotice.reason,
+          );
+        }
+        if (result.requeuePath) {
+          requeuePath = result.requeuePath;
+        }
+        return result.status;
       } finally {
         this.limiter.release();
       }
@@ -882,10 +884,11 @@ export class AttachmentUploader {
     } = {},
   ): { conflicts: number; adopted: number } {
     this.conflicts.deleteWhere((rec) => rec.ruleId === rule.id, false);
+    if (!rule.enabled) return { conflicts: 0, adopted: 0 };
     let conflicts = 0;
     let adopted = 0;
 
-    for (const { file } of iterRuleFiles(
+    for (const { file, relativePath } of iterRuleFiles(
       this.app.vault.getFiles(),
       rule,
       this.settings.extensions,
@@ -904,14 +907,14 @@ export class AttachmentUploader {
         continue;
       }
 
-      const target = resolveRemoteTarget(file.path, this.settings.rules);
-      if (!target) continue;
+      const remoteUrl = buildRemoteUrlForRule(rule, relativePath);
+      if (!remoteUrl) continue;
 
       const classification = classifyExistingRemoteFile({
         path: file.path,
         ruleId: rule.id,
         localStat: file.stat,
-        remoteUrl: target.remoteUrl,
+        remoteUrl,
         remoteEntry,
         baseline: this.opts.getBaseline?.(file.path),
         now: this.now(),
@@ -921,7 +924,7 @@ export class AttachmentUploader {
         this.opts.onAdoptBaseline?.(file.path, {
           size: file.stat.size,
           mtime: file.stat.mtime,
-          remoteUrl: target.remoteUrl,
+          remoteUrl,
           remoteVersion: classification.remoteVersion,
         });
         adopted++;
@@ -1076,11 +1079,9 @@ export class AttachmentUploader {
   }
 
   private maybeShowErrorNotice(fileName: string, reason: string): void {
-    if (
-      this.settings.showErrorNotices &&
-      Date.now() - this.lastErrorNoticeAt > 3000
-    ) {
-      this.lastErrorNoticeAt = Date.now();
+    const now = this.now();
+    if (this.settings.showErrorNotices && now - this.lastErrorNoticeAt > 3000) {
+      this.lastErrorNoticeAt = now;
       new Notice(t("notice.uploadFailed", { fileName, reason }));
     }
   }

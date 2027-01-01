@@ -7,7 +7,6 @@ import type {
   FolderRule,
 } from "../core/types";
 import {
-  buildRemoteUrlForRule,
   collectRuleTargetsFromSelection,
   getProviderForRule,
   resolveRemoteTarget,
@@ -19,18 +18,15 @@ import type { StaleRemoteCopyRecord } from "./types";
 
 export const MAX_REMOTE_DELETE_FILES = 100;
 
-export type RemoteDeleteTarget = SelectedRuleFileTarget;
-export type RemoteDeleteFolderTarget = SelectedRuleFolderTarget;
-
 export interface RemoteDeleteSelection {
-  targets: RemoteDeleteTarget[];
+  targets: SelectedRuleFileTarget[];
   /** Non-null only when the user right-clicked a single valid rule subfolder (enables WebDAV 2-RTT fast path). */
-  singleSubfolder: RemoteDeleteFolderTarget | null;
+  singleSubfolder: SelectedRuleFolderTarget | null;
   /** All valid rule subfolders expanded into `targets` (eligible for empty-folder cleanup after deletion). */
-  expandedFolders: RemoteDeleteFolderTarget[];
+  expandedFolders: SelectedRuleFolderTarget[];
 }
 
-export interface RemoteDeleteExecutionOptions {
+interface RemoteDeleteExecutionOptions {
   app: App;
   settings: AttachmentsOnDemandSettings;
   secrets: SecretResolver;
@@ -40,7 +36,7 @@ export interface RemoteDeleteExecutionOptions {
   retryDelayBaseMs?: number;
 }
 
-export interface RemoteDeleteExecutionSummary {
+interface RemoteDeleteExecutionSummary {
   deleted: number;
   remoteFailed: Array<{ path: string; error: string }>;
   localFailed: Array<{ path: string; error: string }>;
@@ -55,6 +51,7 @@ export function resolveRemoteDeleteSelection(
   items: TAbstractFile[],
   vault: Vault,
   settings: AttachmentsOnDemandSettings,
+  vaultFiles?: TFile[],
 ): RemoteDeleteSelection | null {
   if (!settings.allowUpload || items.length === 0) return null;
 
@@ -63,6 +60,7 @@ export function resolveRemoteDeleteSelection(
     vault,
     settings,
     (folderPath) => findStrictSubfolderRule(folderPath, settings.rules),
+    vaultFiles,
   );
   if (targets.length === 0) return null;
 
@@ -253,8 +251,7 @@ export async function executeDeleteStaleRemoteCopies(
       !resolved ||
       resolved.rule.id !== entry.ruleId ||
       resolved.relativePath !== entry.relativePath ||
-      buildRemoteUrlForRule(resolved.rule, resolved.relativePath) !==
-        entry.remoteUrl
+      resolved.remoteUrl !== entry.remoteUrl
     ) {
       remoteFailed.push({
         path: entry.oldPath,

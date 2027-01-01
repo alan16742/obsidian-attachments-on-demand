@@ -5,6 +5,7 @@ import {
   readString,
   readTrimmed,
   readUrl,
+  trimTrailingSlashes,
   type ProviderMeta,
 } from "../shared/descriptor";
 
@@ -12,8 +13,6 @@ const missingBasicAuth = (r: WebDavRule): boolean =>
   !r.username?.trim() && !r.passwordSecretId?.trim();
 
 export const webDavMeta: ProviderMeta<WebDavRule> = {
-  id: "webdav",
-  tag: "[WebDAV]",
   label: () => "WebDAV",
   secretFields: [
     {
@@ -49,7 +48,7 @@ export const webDavMeta: ProviderMeta<WebDavRule> = {
       name: () => t("settings.webdav.remoteBaseUrl.name"),
       desc: () => t("settings.webdav.remoteBaseUrl.desc"),
       placeholder: "https://example.com/assets",
-      transform: (v) => v.trim().replace(/\/+$/, ""),
+      transform: trimTrailingSlashes,
       fullWidth: true,
       mappingField: true,
       required: true,

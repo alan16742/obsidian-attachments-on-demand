@@ -288,7 +288,8 @@ export const zhCN: Record<TranslationKey, string> = {
     "Attachments On-Demand：没有可脱水的已下载文件。",
   "action.dehydrate.title": "脱水 {label}",
   "action.dehydrate.titleAll": "脱水所有文件夹",
-  "action.dehydrate.selectedFiles": "{count} 个已选文件",
+  "action.dehydrate.selectedFiles.one": "1 个已选文件",
+  "action.dehydrate.selectedFiles.other": "{count} 个已选文件",
   "action.dehydrate.message.one":
     "将把 {count} 个受管缓存文件（{bytes}）截断为 0 字节占位符，之后可按需重新下载。",
   "action.dehydrate.message.other":

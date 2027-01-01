@@ -37,6 +37,7 @@ import { crawlDirectoryTree } from "../shared/operations";
 import type {
   DeleteObjectsOptions,
   DirectoryListContext,
+  DirectUrlResult,
   ListContext,
   ObjectTransferContext,
   PreparedRequest,
@@ -53,6 +54,24 @@ const OPENLIST_URL_ERROR = "Invalid OpenList baseUrl";
 const OPENLIST_DIR_CONCURRENCY = 3;
 const DEFAULT_LIST_PAGE_SIZE = 200;
 const DEFAULT_MAX_PAGES = 10_000;
+const OPENLIST_DIRECT_URL_TTL_MS = 24 * 60 * 60 * 1000;
+const OPENLIST_SIGN_REFRESH_BUFFER_MS = 60 * 1000;
+
+function computeOpenListDirectUrlExpiry(sign: string, now: number): number {
+  const defaultExpiry = now + OPENLIST_DIRECT_URL_TTL_MS;
+  const match = /:(\d+)$/.exec(sign);
+  if (!match) return defaultExpiry;
+  const expireSec = Number(match[1]);
+  if (!Number.isSafeInteger(expireSec) || expireSec <= 0) {
+    return defaultExpiry;
+  }
+  const serverExpiryMs = expireSec * 1000;
+  if (serverExpiryMs <= now) return defaultExpiry;
+  return Math.min(
+    defaultExpiry,
+    Math.max(now + 30_000, serverExpiryMs - OPENLIST_SIGN_REFRESH_BUFFER_MS),
+  );
+}
 
 interface OpenListFsEntry {
   name?: string;
@@ -155,6 +174,10 @@ function resolveFolderPassword(
     : "";
 }
 
+function formatOpenListFailure(label: string, code: number, message: string): string {
+  return `${label} failed (${code}): ${message || "unknown error"}`;
+}
+
 function splitParentAndName(fullPath: string): { dir: string; name: string } {
   const clean = normalizeOpenListPath(fullPath);
   const slash = clean.lastIndexOf("/");
@@ -197,7 +220,49 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
     return { url: request.url, headers };
   }
 
-  async requestApi<T = unknown>(
+  /**
+   * Resolves a direct `/d/<path>` URL (attaching `?sign=...` when returned by `/api/fs/get`)
+   * so OpenList's own proxy/302 policy, global signing, and folder passwords are respected.
+   */
+  async resolveDirectUrl(
+    rule: OpenListRule,
+    relativePath: string,
+    ctx: ObjectTransferContext = {},
+  ): Promise<DirectUrlResult | null> {
+    const baseObjectUrl = this.buildObjectUrl(rule, relativePath);
+    if (!baseObjectUrl) return null;
+
+    const entry = await this.fetchFsEntry(rule, relativePath, ctx, `OpenList DIRECT-URL ${relativePath}`);
+    if (!entry) {
+      throw formatProviderError(
+        `OpenList object not found: ${relativePath}`,
+        rule,
+        ctx.secrets,
+      );
+    }
+
+    const sign = typeof entry.sign === "string" ? entry.sign.trim() : "";
+    const url = sign
+      ? `${baseObjectUrl}?sign=${encodeURIComponent(sign)}`
+      : baseObjectUrl;
+    return {
+      url,
+      expiresAt: computeOpenListDirectUrlExpiry(sign, Date.now()),
+    };
+  }
+
+  private async fetchFsEntry(rule: OpenListRule, relativePath: string, ctx: ObjectTransferContext, label: string): Promise<OpenListFsEntry | null> {
+    const path = buildOpenListFullPath(rule, relativePath);
+    const body = { path, password: resolveFolderPassword(rule, ctx.secrets) };
+    const env = await this.postJson<OpenListFsEntry | null>(rule, "/api/fs/get", body, ctx, label);
+    if (env.code !== 200) {
+      if (isOpenListObjectNotFound(env.code, env.message)) return null;
+      throw formatProviderError(formatOpenListFailure("OpenList /api/fs/get", env.code, env.message), rule, ctx.secrets);
+    }
+    return env.data && !env.data.is_dir ? env.data : null;
+  }
+
+  private async requestApi<T = unknown>(
     rule: OpenListRule,
     apiPath: string,
     ctx: ObjectTransferContext,
@@ -221,11 +286,7 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
       req.label,
     );
     if (req.requireOk && env.code !== 200) {
-      throw formatProviderError(
-        `${req.label} failed (${env.code}): ${env.message || "unknown error"}`,
-        rule,
-        ctx.secrets,
-      );
+      throw formatProviderError(formatOpenListFailure(req.label, env.code, env.message), rule, ctx.secrets);
     }
     return { status: res.status, env };
   }
@@ -251,35 +312,13 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
     relativePath: string,
     ctx: ObjectTransferContext = {},
   ): Promise<RemoteObjectStat> {
-    const fullPath = buildOpenListFullPath(rule, relativePath);
-    const password = resolveFolderPassword(rule, ctx.secrets);
-    const env = await this.postJson<OpenListFsEntry | null>(
-      rule,
-      "/api/fs/get",
-      { path: fullPath, password },
-      ctx,
-      `OpenList GET ${relativePath}`,
-    );
-
-    if (env.code !== 200) {
-      if (isOpenListObjectNotFound(env.code, env.message)) {
-        return { exists: false };
-      }
-      throw formatProviderError(
-        `OpenList /api/fs/get failed (${env.code}): ${env.message || "unknown error"}`,
-        rule,
-        ctx.secrets,
-      );
-    }
-
-    if (!env.data || env.data.is_dir) {
-      return { exists: false };
-    }
+    const entry = await this.fetchFsEntry(rule, relativePath, ctx, `OpenList GET ${relativePath}`);
+    if (!entry) return { exists: false };
 
     return {
       exists: true,
-      contentLength: toValidSize(env.data.size),
-      lastModified: toValidModified(env.data.modified),
+      contentLength: toValidSize(entry.size),
+      lastModified: toValidModified(entry.modified),
     };
   }
 
@@ -341,11 +380,7 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
         if (isOpenListObjectNotFound(env.code, env.message)) {
           return done({ entries: [], notFound: true });
         }
-        throw formatProviderError(
-          `OpenList /api/fs/list ${fullDir} failed (${env.code}): ${env.message || "unknown error"}`,
-          rule,
-          ctx.secrets,
-        );
+        throw formatProviderError(formatOpenListFailure(`OpenList /api/fs/list ${fullDir}`, env.code, env.message), rule, ctx.secrets);
       }
 
       scannedPages++;
@@ -571,11 +606,7 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
         if (env.code === 200 || isOpenListObjectNotFound(env.code, env.message)) {
           deleted.push(...items.map((i) => i.rel));
         } else {
-          const msg = formatProviderError(
-            `OpenList /api/fs/remove ${dir} failed (${env.code}): ${env.message || "unknown error"}`,
-            rule,
-            ctx.secrets,
-          ).message;
+          const msg = redactRuleSecrets(formatOpenListFailure(`OpenList /api/fs/remove ${dir}`, env.code, env.message), rule, ctx.secrets);
           for (const item of items) {
             failed.push({ relativePath: item.rel, error: msg });
           }
@@ -584,11 +615,7 @@ export class OpenListProvider implements RemoteProvider<OpenListRule> {
         if (err instanceof TransferCancelledError || ctx.isCancelled?.()) {
           break;
         }
-        const msg = formatProviderError(
-          errorMessage(err),
-          rule,
-          ctx.secrets,
-        ).message;
+        const msg = redactRuleSecrets(errorMessage(err), rule, ctx.secrets);
         for (const item of items) {
           failed.push({ relativePath: item.rel, error: msg });
         }

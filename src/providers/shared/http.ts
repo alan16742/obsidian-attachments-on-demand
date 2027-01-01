@@ -38,13 +38,16 @@ export function toPutObjectResult(
   };
 }
 
-function encodeBasicAuth(username: string, password: string): string {
-  const bytes = new TextEncoder().encode(`${username}:${password}`);
+export function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   for (let i = 0; i < bytes.length; i++) {
     binary += String.fromCharCode(bytes[i]);
   }
-  return `Basic ${btoa(binary)}`;
+  return btoa(binary);
+}
+
+function encodeBasicAuth(username: string, password: string): string {
+  return `Basic ${bytesToBase64(new TextEncoder().encode(`${username}:${password}`))}`;
 }
 
 export function isOkStatus(status: number): boolean {
@@ -57,6 +60,15 @@ export function formatProviderError(
   secrets: SecretResolver = EMPTY_SECRET_RESOLVER,
 ): Error {
   return new Error(redactRuleSecrets(message, rule, secrets));
+}
+
+export function assertOkStatus(
+  status: number,
+  message: string,
+  rule: FolderRule,
+  secrets: SecretResolver = EMPTY_SECRET_RESOLVER,
+): void {
+  if (!isOkStatus(status)) throw formatProviderError(message, rule, secrets);
 }
 
 export function setHeaderIgnoreCase(

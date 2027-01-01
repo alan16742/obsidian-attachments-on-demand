@@ -543,12 +543,7 @@ export class AttachmentUploader {
     // If a previously blocked/pending file changed locally, refresh its snapshot and retry when uploads are enabled.
     const existing = this.queueStore.get(file.path);
     if (existing && file.stat.size > 0) {
-      this.queueStore.patch(file.path, {
-        size: file.stat.size,
-        mtime: file.stat.mtime,
-        inFlight: false,
-        blocked: undefined,
-      });
+      this.patchQueuedSnapshot(file);
       if (this.settings.allowUpload) {
         this.scheduleSettle(file.path, 0);
       }
@@ -621,12 +616,7 @@ export class AttachmentUploader {
     if (hadPending) {
       if (newRule) {
         this.queueStore.rename(oldPath, file.path, newRule.id);
-        this.queueStore.patch(file.path, {
-          size: file.stat.size,
-          mtime: file.stat.mtime,
-          inFlight: false,
-          blocked: undefined,
-        });
+        this.patchQueuedSnapshot(file);
         if (this.settings.allowUpload) this.scheduleSettle(file.path, 0);
       } else {
         this.queueStore.delete(oldPath);
@@ -688,13 +678,7 @@ export class AttachmentUploader {
 
     const existing = this.queueStore.get(file.path);
     if (existing) {
-      this.queueStore.patch(file.path, {
-        ruleId: rule.id,
-        size: file.stat.size,
-        mtime: file.stat.mtime,
-        inFlight: false,
-        blocked: undefined,
-      });
+      this.patchQueuedSnapshot(file, rule.id);
     } else {
       this.queueStore.upsert({
         path: file.path,
@@ -720,6 +704,16 @@ export class AttachmentUploader {
       this.scheduleSettle(file.path, 0);
     }
     return true;
+  }
+
+  private patchQueuedSnapshot(file: TFile, ruleId?: string): void {
+    this.queueStore.patch(file.path, {
+      ...(ruleId ? { ruleId } : {}),
+      size: file.stat.size,
+      mtime: file.stat.mtime,
+      inFlight: false,
+      blocked: undefined,
+    });
   }
 
   private cancelSettleTimer(path: string): void {

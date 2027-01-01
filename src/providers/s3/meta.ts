@@ -25,7 +25,7 @@ export function encodeS3PathSegments(path: string): string {
     .join("/");
 }
 
-export function normalizeS3Bucket(bucket: string): string {
+function normalizeS3Bucket(bucket: string): string {
   return trimSlashes(bucket.trim());
 }
 

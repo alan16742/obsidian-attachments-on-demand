@@ -6,6 +6,7 @@ import {
   isSafeRelativePath,
   trimSlashes,
 } from "../../core/rules";
+import { EMPTY_SECRET_RESOLVER } from "../../core/secrets";
 import type { SecretResolver } from "../../core/secrets";
 import type { S3Rule } from "../../core/types";
 import { redactRuleSecrets } from "../descriptors";
@@ -15,6 +16,7 @@ import {
   normalizeS3Prefix,
 } from "./meta";
 import {
+  assertOkStatus,
   dedupeRelativePaths,
   deleteObjectsIndividually,
   failAllDeletes,
@@ -32,6 +34,7 @@ import { computeMd5Base64 } from "../shared/md5";
 import type {
   DeleteObjectsOptions,
   DirectoryListContext,
+  DirectUrlResult,
   ListContext,
   MultipartUploadConfig,
   ObjectTransferContext,
@@ -45,7 +48,7 @@ import type {
   RemoteObjectStat,
   RemoteProvider,
 } from "../types";
-import { signS3Request } from "./signing";
+import { signS3PresignedGetUrl, signS3Request } from "./signing";
 import {
   buildCompleteMultipartUploadXml,
   buildS3DeleteObjectsXml,
@@ -60,6 +63,8 @@ const S3_URL_ERROR = "Invalid S3 endpoint or bucket configuration";
 const S3_MAX_MULTIPART_PARTS = 10_000;
 const DEFAULT_MAX_PAGES = 10_000;
 const S3_DELETE_BATCH_LIMIT = 1000;
+const S3_PRESIGN_EXPIRES_SECONDS = 24 * 60 * 60;
+const S3_PRESIGN_CACHE_TTL_MS = 23 * 60 * 60 * 1000;
 
 /**
  * Extracts a safe relative path under rule.prefix from an S3 object key.
@@ -148,6 +153,23 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     return signS3Request(rule, request, secrets);
   }
 
+  async resolveDirectUrl(
+    rule: S3Rule,
+    relativePath: string,
+    ctx: ObjectTransferContext = {},
+  ): Promise<DirectUrlResult | null> {
+    const objectUrl = this.buildObjectUrl(rule, relativePath);
+    if (!objectUrl || !rule.accessKeyId.trim()) return null;
+    const secrets = ctx.secrets ?? EMPTY_SECRET_RESOLVER;
+    const signedUrl = await signS3PresignedGetUrl(rule, objectUrl, secrets, {
+      expiresSeconds: S3_PRESIGN_EXPIRES_SECONDS,
+    });
+    return {
+      url: signedUrl,
+      expiresAt: Date.now() + S3_PRESIGN_CACHE_TTL_MS,
+    };
+  }
+
   private async fetchListPage(
     rule: S3Rule,
     listOptions: BuildS3ListUrlOptions,
@@ -164,13 +186,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
       method: "GET",
       label,
     });
-    if (!isOkStatus(res.status)) {
-      throw formatProviderError(
-        `${errorPrefix} failed with HTTP ${res.status}`,
-        rule,
-        ctx.secrets,
-      );
-    }
+    assertOkStatus(res.status, `${errorPrefix} failed with HTTP ${res.status}`, rule, ctx.secrets);
     return parseListObjectsV2Xml(res.text);
   }
 
@@ -322,13 +338,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
     }
 
     const res = await sendPutObject(this, rule, url, relativePath, body, ctx);
-    if (!isOkStatus(res.status)) {
-      throw formatProviderError(
-        `HTTP ${res.status} while uploading ${relativePath}`,
-        rule,
-        ctx.secrets,
-      );
-    }
+    assertOkStatus(res.status, `HTTP ${res.status} while uploading ${relativePath}`, rule, ctx.secrets);
     return toPutObjectResult(res.headers, body.byteLength);
   }
 
@@ -347,13 +357,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
       contentType: "application/octet-stream",
       label: `S3 InitiateMultipartUpload ${relativePath}`,
     });
-    if (!isOkStatus(initRes.status)) {
-      throw formatProviderError(
-        `HTTP ${initRes.status} while initiating multipart upload for ${relativePath}`,
-        rule,
-        ctx.secrets,
-      );
-    }
+    assertOkStatus(initRes.status, `HTTP ${initRes.status} while initiating multipart upload for ${relativePath}`, rule, ctx.secrets);
 
     let uploadId: string;
     try {
@@ -408,13 +412,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
           contentType: "application/octet-stream",
           label: `S3 UploadPart ${relativePath} #${part.partNumber}/${partCount}`,
         });
-        if (!isOkStatus(partRes.status)) {
-          throw formatProviderError(
-            `HTTP ${partRes.status} while uploading part ${part.partNumber} of ${relativePath}`,
-            rule,
-            ctx.secrets,
-          );
-        }
+        assertOkStatus(partRes.status, `HTTP ${partRes.status} while uploading part ${part.partNumber} of ${relativePath}`, rule, ctx.secrets);
         const etag = getHeaderIgnoreCase(partRes.headers, "etag")?.trim();
         if (!etag) {
           throw formatProviderError(
@@ -434,13 +432,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
           contentType: "application/xml",
           label: `S3 CompleteMultipartUpload ${relativePath}`,
         });
-        if (!isOkStatus(completeRes.status)) {
-          throw formatProviderError(
-            `HTTP ${completeRes.status} while completing multipart upload for ${relativePath}`,
-            rule,
-            ctx.secrets,
-          );
-        }
+        assertOkStatus(completeRes.status, `HTTP ${completeRes.status} while completing multipart upload for ${relativePath}`, rule, ctx.secrets);
 
         const parsed = completeRes.text?.trim()
           ? parseCompleteMultipartUploadResult(completeRes.text)
@@ -554,11 +546,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
         }
 
         if (!isOkStatus(res.status)) {
-          const msg = formatProviderError(
-            `S3 DeleteObjects failed with HTTP ${res.status}`,
-            rule,
-            ctx.secrets,
-          ).message;
+          const msg = redactRuleSecrets(`S3 DeleteObjects failed with HTTP ${res.status}`, rule, ctx.secrets);
           for (const key of keys) {
             failed.push({ relativePath: keyToRel.get(key)!, error: msg });
           }
@@ -594,11 +582,7 @@ export class S3Provider implements RemoteProvider<S3Rule> {
         if (err instanceof TransferCancelledError || ctx.isCancelled?.()) {
           break;
         }
-        const msg = formatProviderError(
-          errorMessage(err),
-          rule,
-          ctx.secrets,
-        ).message;
+        const msg = redactRuleSecrets(errorMessage(err), rule, ctx.secrets);
         for (const key of keys) {
           failed.push({ relativePath: keyToRel.get(key)!, error: msg });
         }

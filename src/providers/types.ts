@@ -110,6 +110,12 @@ export interface DeleteObjectsOptions extends ObjectTransferContext {
   concurrency?: number;
 }
 
+export interface DirectUrlResult {
+  url: string;
+  /** Epoch ms when the resolved direct URL should be refreshed (undefined = does not expire). */
+  expiresAt?: number;
+}
+
 export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
   /** Deterministically derives the remote object URL for a vault-relative file path under the rule. */
   buildObjectUrl(rule: TRule, relativePath: string): string;
@@ -166,4 +172,14 @@ export interface RemoteProvider<TRule extends FolderRule = FolderRule> {
     request: PrepareRequestInput,
     secrets: SecretResolver,
   ): Promise<PreparedRequest>;
+
+  /**
+   * Resolves a direct HTTP(S) URL playable by browser media/img/PDF elements.
+   * Returns null when the rule cannot serve direct URLs (caller falls back to local download).
+   */
+  resolveDirectUrl(
+    rule: TRule,
+    relativePath: string,
+    ctx?: ObjectTransferContext,
+  ): Promise<DirectUrlResult | null>;
 }

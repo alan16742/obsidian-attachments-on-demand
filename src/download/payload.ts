@@ -1,33 +1,8 @@
 import { getHeaderIgnoreCase } from "../providers";
 import { getLowerExtension } from "../core/rules";
+import { getDirectLinkCategory } from "../core/settings";
 
 const HTML_EXTENSIONS = new Set(["html", "htm", "xhtml"]);
-const BINARY_MEDIA_EXTENSIONS = new Set([
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "webp",
-  "bmp",
-  "avif",
-  "ico",
-  "mp3",
-  "m4a",
-  "flac",
-  "wav",
-  "ogg",
-  "opus",
-  "aac",
-  "mp4",
-  "webm",
-  "mov",
-  "mkv",
-  "pdf",
-  "zip",
-  "7z",
-  "tar",
-  "gz",
-]);
 
 export interface PayloadValidationResult {
   ok: boolean;
@@ -67,7 +42,7 @@ export function validateDownloadPayload(
     };
   }
 
-  if (BINARY_MEDIA_EXTENSIONS.has(ext)) {
+  if (ext !== "svg" && getDirectLinkCategory(filePath) !== null) {
     const sampleLen = Math.min(buffer.byteLength, 256);
     const sampleText = new TextDecoder("utf-8", { fatal: false })
       .decode(new Uint8Array(buffer, 0, sampleLen))

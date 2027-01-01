@@ -219,22 +219,19 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
     );
   }
 
-  private updateConflictsViewProgress(): void {
+  private forEachConflictsView(fn: (view: ConflictsView) => void): void {
     if (this.unloading) return;
     for (const leaf of this.app.workspace.getLeavesOfType(CONFLICTS_VIEW_TYPE)) {
-      if (leaf.view instanceof ConflictsView) {
-        leaf.view.updateTransferProgress();
-      }
+      if (leaf.view instanceof ConflictsView) fn(leaf.view);
     }
   }
 
+  private updateConflictsViewProgress(): void {
+    this.forEachConflictsView((view) => view.updateTransferProgress());
+  }
+
   private refreshConflictsViews(): void {
-    if (this.unloading) return;
-    for (const leaf of this.app.workspace.getLeavesOfType(CONFLICTS_VIEW_TYPE)) {
-      if (leaf.view instanceof ConflictsView) {
-        leaf.view.render();
-      }
-    }
+    this.forEachConflictsView((view) => view.render());
   }
 
   async openConflictsPanel(focusSection?: PanelFocusSection): Promise<void> {
@@ -243,11 +240,7 @@ export default class AttachmentsOnDemandPlugin extends Plugin {
       reveal: true,
     });
     if (focusSection) {
-      for (const leaf of this.app.workspace.getLeavesOfType(CONFLICTS_VIEW_TYPE)) {
-        if (leaf.view instanceof ConflictsView) {
-          leaf.view.focusSection(focusSection);
-        }
-      }
+      this.forEachConflictsView((view) => view.focusSection(focusSection));
     } else {
       this.refreshConflictsViews();
     }

@@ -1,3 +1,5 @@
+import { bytesToBase64 } from "./http";
+
 // Minimal RFC 1321 MD5 implementation (zero dependencies, works across Desktop Electron & Mobile WebView)
 // used exclusively to compute the Content-MD5 header required by S3 DeleteObjects (POST ?delete).
 
@@ -13,7 +15,7 @@ for (let i = 0; i < 64; i++) {
   K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
 }
 
-export function computeMd5Bytes(input: Uint8Array): Uint8Array {
+function computeMd5Bytes(input: Uint8Array): Uint8Array {
   const bitLen = input.length * 8;
   const padLen = ((56 - ((input.length + 1) % 64)) + 64) % 64;
   const padded = new Uint8Array(input.length + 1 + padLen + 8);
@@ -81,10 +83,5 @@ export function computeMd5Bytes(input: Uint8Array): Uint8Array {
 }
 
 export function computeMd5Base64(input: Uint8Array): string {
-  const bytes = computeMd5Bytes(input);
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
+  return bytesToBase64(computeMd5Bytes(input));
 }

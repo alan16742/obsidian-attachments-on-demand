@@ -188,7 +188,7 @@ export interface CollisionRenameTarget {
  * Uses a monotonic timestamp when called without an explicit clock override so
  * concurrent collisions on the same device within the same millisecond never clash.
  */
-export function buildCollisionRenameTarget(
+function buildCollisionRenameTarget(
   originalPath: string,
   rule: FolderRule,
   nowMs?: number,

@@ -55,7 +55,9 @@ export const zhCN: Record<TranslationKey, string> = {
 
   // Context menu
   "menu.refreshPlaceholders": "AOD：刷新占位符",
-  "menu.retryDownload": "AOD：重试下载",
+  "menu.downloadFolder": "AOD：下载文件夹",
+  "menu.downloadFiles": "AOD：下载 {count} 个文件",
+  "menu.download": "AOD：下载",
   "menu.copyRemoteUrl": "AOD：复制远程 URL",
   "menu.dehydrateFolder": "AOD：脱水文件夹",
   "menu.dehydrateFiles": "AOD：脱水 {count} 个文件",
@@ -112,6 +114,13 @@ export const zhCN: Record<TranslationKey, string> = {
   "settings.extensions.name": "允许的扩展名",
   "settings.extensions.desc":
     "由本插件管理的文件扩展名（不含点号，逗号或空格分隔）。",
+  "settings.directLink.name": "远程直连加载",
+  "settings.directLink.desc":
+    "所选类型的 0 字节文件在支持的后端优先通过远程链接直接访问，不下载到本地；不支持时自动回退本地下载。",
+  "settings.directLink.category.image": "图片",
+  "settings.directLink.category.audio": "音频",
+  "settings.directLink.category.video": "视频",
+  "settings.directLink.category.pdf": "PDF",
   "settings.chunkSize.name": "分片大小（MiB）",
   "settings.chunkSize.desc":
     "大文件分片传输的单片大小（{min}–{max} MiB，需后端支持）。",

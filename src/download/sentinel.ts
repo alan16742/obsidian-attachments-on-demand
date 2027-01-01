@@ -10,6 +10,12 @@ const ERROR_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="180" height="9
   <text x="90" y="66" text-anchor="middle" font-family="sans-serif" font-size="10" fill="#888888">Retry later or check network</text>
 </svg>`;
 
+function revokeBlobUrl(url: string): void {
+  if (url.startsWith("blob:")) {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export class SentinelRegistry {
   private pathToSentinel = new Map<string, string>();
   private resolvedMap = new Map<string, string>();
@@ -26,7 +32,7 @@ export class SentinelRegistry {
     return url;
   }
 
-  getErrorSentinel(): string {
+  private getErrorSentinel(): string {
     if (!this.errorSvgUrl) {
       this.errorSvgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(ERROR_SVG)}`;
     }
@@ -47,9 +53,7 @@ export class SentinelRegistry {
     const timer = window.setTimeout(() => {
       this.revokeTimers.delete(timer);
       this.resolvedMap.delete(sentinelUrl);
-      if (sentinelUrl.startsWith("blob:")) {
-        URL.revokeObjectURL(sentinelUrl);
-      }
+      revokeBlobUrl(sentinelUrl);
     }, graceMs);
     this.revokeTimers.add(timer);
   }
@@ -71,16 +75,12 @@ export class SentinelRegistry {
     this.revokeTimers.clear();
 
     for (const url of this.pathToSentinel.values()) {
-      if (url.startsWith("blob:")) {
-        URL.revokeObjectURL(url);
-      }
+      revokeBlobUrl(url);
     }
     this.pathToSentinel.clear();
 
     for (const url of this.resolvedMap.keys()) {
-      if (url.startsWith("blob:")) {
-        URL.revokeObjectURL(url);
-      }
+      revokeBlobUrl(url);
     }
     this.resolvedMap.clear();
   }

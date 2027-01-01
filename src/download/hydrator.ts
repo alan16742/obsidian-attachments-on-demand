@@ -11,7 +11,6 @@ import {
 } from "./downloader";
 import {
   errorMessage,
-  getLowerExtension,
   isExtensionAllowed,
   isMatchedSubfolderRoot,
   isSameFileStat,
@@ -20,9 +19,12 @@ import {
   resolveRuleFile,
   RULE_TMP_DIR_NAME,
 } from "../core/rules";
+import { getDirectLinkCategory } from "../core/settings";
 import {
   buildRemoteUrlForRule,
+  getProviderForRule,
   resolveRemoteTarget,
+  TransferCancelledError,
   type RequestUrlFn,
 } from "../providers";
 import {
@@ -30,6 +32,7 @@ import {
   type SecretResolver,
 } from "../core/secrets";
 import { SentinelRegistry } from "./sentinel";
+import { DomMediaReplacer } from "./dom-replacer";
 import {
   createMemoryTable,
   isLruManagedMatch,
@@ -69,6 +72,10 @@ export class PlaceholderHydrator {
   private readonly sentinels = new SentinelRegistry();
   private readonly pending = new Map<string, Promise<void>>();
   private readonly failed = new Map<string, number>();
+  private readonly directUrlCache = new Map<
+    string,
+    { remoteUrl: string; directUrl: string; expiresAt?: number }
+  >();
   private readonly lruStore: LruAccessStore;
   private readonly suppressor?: InternalWriteSuppressor;
   private readonly isPendingUpload?: (path: string) => boolean;
@@ -78,9 +85,8 @@ export class PlaceholderHydrator {
   private evictionQueue: Promise<void> = Promise.resolve();
 
   private readonly limiter: ConcurrencyLimiter;
+  private readonly domReplacer: DomMediaReplacer;
   private destroyed = false;
-  private readonly observedDocs = new Map<Document, MutationObserver>();
-  private observerStopTimer: number | null = null;
   private lastNoticeAt = 0;
 
   constructor(
@@ -103,11 +109,15 @@ export class PlaceholderHydrator {
     this.limiter = new ConcurrencyLimiter(
       () => this.settings.maxConcurrentFiles,
     );
+    this.domReplacer = new DomMediaReplacer(this.app, () =>
+      this.sentinels.getActiveResolvedPairs(),
+    );
   }
 
   updateSettings(settings: AttachmentsOnDemandSettings): void {
     this.settings = settings;
     this.failed.clear();
+    this.directUrlCache.clear();
   }
 
   log(msg: string, ...args: unknown[]): void {
@@ -184,6 +194,27 @@ export class PlaceholderHydrator {
     }
   }
 
+  private isDirectLinkEnabled(filePath: string): boolean {
+    if (this.settings.directLinkCategories.length === 0) return false;
+    const category = getDirectLinkCategory(filePath);
+    return (
+      category !== null && this.settings.directLinkCategories.includes(category)
+    );
+  }
+
+  private getCachedDirectUrl(filePath: string, remoteUrl: string): string | null {
+    const cached = this.directUrlCache.get(filePath);
+    if (!cached) return null;
+    if (
+      cached.remoteUrl !== remoteUrl ||
+      (cached.expiresAt !== undefined && cached.expiresAt <= Date.now())
+    ) {
+      this.directUrlCache.delete(filePath);
+      return null;
+    }
+    return cached.directUrl;
+  }
+
   /**
    * Intercepts app.vault.getResourcePath(file). Must remain synchronous.
    */
@@ -200,6 +231,27 @@ export class PlaceholderHydrator {
     const target = this.resolveCandidateTarget(file);
     if (!target) {
       return original(file);
+    }
+
+    if (this.isDirectLinkEnabled(file.path)) {
+      const cached = this.getCachedDirectUrl(file.path, target.remoteUrl);
+      if (cached) {
+        return cached;
+      }
+
+      const sentinel = this.sentinels.getOrCreateLoadingSentinel(file.path);
+      if (!this.pending.has(file.path)) {
+        const task = this.resolveDirectLink(
+          file,
+          target,
+          sentinel,
+          original,
+        ).finally(() => {
+          this.pending.delete(file.path);
+        });
+        this.pending.set(file.path, task);
+      }
+      return sentinel;
     }
 
     const sentinel = this.sentinels.getOrCreateLoadingSentinel(file.path);
@@ -375,6 +427,7 @@ export class PlaceholderHydrator {
 
   onFileDeleted(path: string): void {
     this.failed.delete(path);
+    this.directUrlCache.delete(path);
     this.unmarkManaged(path);
   }
 
@@ -470,8 +523,7 @@ export class PlaceholderHydrator {
     diskMtime?: number,
     remoteVersion?: string,
   ): Promise<TFile> {
-    const latestAbs = this.app.vault.getAbstractFileByPath(file.path);
-    const latestFile = latestAbs instanceof TFile ? latestAbs : file;
+    const latestFile = this.getCurrentFile(file);
 
     let managedSize = latestFile.stat.size;
     let managedMtime = diskMtime ?? latestFile.stat.mtime;
@@ -491,6 +543,7 @@ export class PlaceholderHydrator {
 
     const now = Date.now();
     this.failed.delete(latestFile.path);
+    this.directUrlCache.delete(latestFile.path);
     if (managedSize > 0 && managedSize === bytesWritten) {
       this.lruStore.markManaged(
         latestFile.path,
@@ -579,12 +632,21 @@ export class PlaceholderHydrator {
       await this.limiter.acquire();
       try {
         if (this.destroyed) return { ok: false, error: "Plugin is unloading" };
-        const latestAbs = this.app.vault.getAbstractFileByPath(file.path);
-        const currentFile = latestAbs instanceof TFile ? latestAbs : file;
-        const { remoteVersion } = await this.downloadTracked(
+        const currentFile = this.getCurrentFile(file);
+        const previousDirectUrl = this.directUrlCache.get(currentFile.path)?.directUrl;
+        const { latestFile, remoteVersion } = await this.downloadTracked(
           currentFile,
           target,
         );
+        if (
+          previousDirectUrl &&
+          typeof this.app.vault.getResourcePath === "function"
+        ) {
+          this.domReplacer.replaceInDocuments([
+            [previousDirectUrl, this.app.vault.getResourcePath(latestFile)],
+          ]);
+        }
+        this.domReplacer.refreshPdfViewsIfNeeded(latestFile);
         return { ok: true, remoteVersion };
       } catch (err) {
         return { ok: false, error: errorMessage(err) };
@@ -606,6 +668,98 @@ export class PlaceholderHydrator {
     return outcomePromise;
   }
 
+  private handleHydrationFailure(
+    file: TFile,
+    sentinel: string,
+    err: unknown,
+  ): void {
+    if (
+      err instanceof HydrationCancelledError ||
+      err instanceof TransferCancelledError ||
+      this.destroyed
+    ) {
+      return;
+    }
+    const reason = errorMessage(err);
+    this.failed.set(file.path, Date.now());
+    const errUrl = this.sentinels.markFailed(file.path, sentinel);
+    this.domReplacer.applyReplacement(sentinel, errUrl);
+    console.warn("[AttachmentsOnDemand] Failed to hydrate", file.path, reason);
+
+    if (
+      this.settings.showErrorNotices &&
+      Date.now() - this.lastNoticeAt > 3000
+    ) {
+      this.lastNoticeAt = Date.now();
+      new Notice(t("notice.loadFailed", { fileName: file.name, reason }));
+    }
+  }
+
+  private getCurrentFile(file: TFile): TFile {
+    const abs = this.app.vault.getAbstractFileByPath(file.path);
+    return abs instanceof TFile ? abs : file;
+  }
+
+  private markResolvedIfHydrated(
+    file: TFile,
+    sentinel: string,
+    original: (file: TFile) => string,
+  ): boolean {
+    if (file.stat.size <= 0) return false;
+    const realUrl = original(file);
+    this.sentinels.markResolved(file.path, sentinel, realUrl);
+    this.domReplacer.applyReplacement(sentinel, realUrl);
+    return true;
+  }
+
+  private async resolveDirectLink(
+    file: TFile,
+    target: ResolvedRemoteTarget,
+    sentinel: string,
+    original: (file: TFile) => string,
+  ): Promise<void> {
+    try {
+      if (this.destroyed) return;
+      const currentFile = this.getCurrentFile(file);
+      if (this.markResolvedIfHydrated(currentFile, sentinel, original)) return;
+
+      const resolved = await getProviderForRule(target.rule).resolveDirectUrl(
+        target.rule,
+        target.relativePath,
+        {
+          requestFn: this.requestFn,
+          secrets: this.secrets,
+          isCancelled: () => this.destroyed,
+          log: (m, ...a) => this.log(m, ...a),
+        },
+      );
+      if (this.destroyed) return;
+
+      if (!resolved) {
+        await this.hydrate(currentFile, target, sentinel, original);
+        return;
+      }
+
+      const latestFile = this.getCurrentFile(currentFile);
+      if (this.markResolvedIfHydrated(latestFile, sentinel, original)) return;
+
+      this.failed.delete(latestFile.path);
+      this.directUrlCache.set(latestFile.path, {
+        remoteUrl: target.remoteUrl,
+        directUrl: resolved.url,
+        expiresAt: resolved.expiresAt,
+      });
+      this.sentinels.markResolved(latestFile.path, sentinel, resolved.url);
+      this.domReplacer.applyReplacement(sentinel, resolved.url);
+
+      this.domReplacer.refreshPdfViewsIfNeeded(latestFile);
+
+      this.log(`Direct-linked ${latestFile.path}`);
+    } catch (err) {
+      this.handleHydrationFailure(file, sentinel, err);
+    }
+  }
+
   private async hydrate(
     file: TFile,
     target: ResolvedRemoteTarget,
@@ -618,26 +772,17 @@ export class PlaceholderHydrator {
         if (this.destroyed) return;
 
         // Re-check file size after waiting in queue in case it was already hydrated externally.
-        const currentAbstract = this.app.vault.getAbstractFileByPath(file.path);
-        const currentFile =
-          currentAbstract instanceof TFile ? currentAbstract : file;
-        if (currentFile.stat.size > 0) {
-          const realUrl = original(currentFile);
-          this.sentinels.markResolved(currentFile.path, sentinel, realUrl);
-          this.applyDomReplacement(sentinel, realUrl);
-          return;
-        }
+        const currentFile = this.getCurrentFile(file);
+        if (this.markResolvedIfHydrated(currentFile, sentinel, original)) return;
 
         const { latestFile, bytesWritten, streamed } =
           await this.downloadTracked(currentFile, target);
 
         const newUrl = original(latestFile);
         this.sentinels.markResolved(latestFile.path, sentinel, newUrl);
-        this.applyDomReplacement(sentinel, newUrl);
+        this.domReplacer.applyReplacement(sentinel, newUrl);
 
-        if (getLowerExtension(latestFile.path) === "pdf") {
-          this.refreshPdfViewsIfNeeded(latestFile);
-        }
+        this.domReplacer.refreshPdfViewsIfNeeded(latestFile);
 
         this.log(
           `Hydrated ${latestFile.path} (${bytesWritten} bytes, streamed=${streamed})`,
@@ -646,187 +791,14 @@ export class PlaceholderHydrator {
         this.limiter.release();
       }
     } catch (err) {
-      if (err instanceof HydrationCancelledError || this.destroyed) {
-        return;
-      }
-      const reason = errorMessage(err);
-      this.failed.set(file.path, Date.now());
-      const errUrl = this.sentinels.markFailed(file.path, sentinel);
-      this.applyDomReplacement(sentinel, errUrl);
-      console.warn("[AttachmentsOnDemand] Failed to hydrate", file.path, reason);
-
-      if (
-        this.settings.showErrorNotices &&
-        Date.now() - this.lastNoticeAt > 3000
-      ) {
-        this.lastNoticeAt = Date.now();
-        new Notice(t("notice.loadFailed", { fileName: file.name, reason }));
-      }
-    }
-  }
-
-  private getAllDocuments(): Document[] {
-    const docs = new Set<Document>();
-    if (typeof activeDocument !== "undefined") {
-      docs.add(activeDocument);
-    }
-    const workspaceDoc = (
-      this.app.workspace as unknown as {
-        containerEl?: { ownerDocument?: Document };
-      }
-    )?.containerEl?.ownerDocument;
-    if (workspaceDoc) {
-      docs.add(workspaceDoc);
-    }
-    try {
-      this.app.workspace.iterateAllLeaves((leaf) => {
-        const doc = leaf.view?.containerEl?.ownerDocument;
-        if (doc) docs.add(doc);
-      });
-    } catch {
-      // Ignore if workspace is unavailable (e.g. unit tests).
-    }
-    return Array.from(docs);
-  }
-
-  private replaceInDocuments(pairs: Array<[string, string]>): number {
-    if (pairs.length === 0) return 0;
-    const map = new Map(pairs);
-    let replaced = 0;
-
-    for (const doc of this.getAllDocuments()) {
-      const els = doc.querySelectorAll("img, video, audio, source");
-      for (const el of Array.from(els)) {
-        const attrSrc = el.getAttribute("src");
-        if (!attrSrc) continue;
-        const hashIdx = attrSrc.indexOf("#");
-        const baseSrc = hashIdx >= 0 ? attrSrc.slice(0, hashIdx) : attrSrc;
-        const fragment = hashIdx >= 0 ? attrSrc.slice(hashIdx) : "";
-        const nextBase = map.get(baseSrc);
-        if (!nextBase) continue;
-
-        el.setAttribute("src", nextBase + fragment);
-        replaced++;
-
-        const tag = el.tagName.toLowerCase();
-        if (tag === "audio" || tag === "video") {
-          const mediaEl = el as HTMLMediaElement;
-          try {
-            mediaEl.load();
-          } catch {
-            // Ignore in non-browser environments.
-          }
-        } else if (tag === "source") {
-          const parent = el.parentElement;
-          if (
-            parent &&
-            (parent.tagName.toLowerCase() === "audio" ||
-              parent.tagName.toLowerCase() === "video")
-          ) {
-            try {
-              (parent as HTMLMediaElement).load();
-            } catch {
-              // Ignore.
-            }
-          }
-        }
-      }
-    }
-    return replaced;
-  }
-
-  private applyDomReplacement(oldSrc: string, newSrc: string): void {
-    this.replaceInDocuments([[oldSrc, newSrc]]);
-
-    // Guard against the race where hydration finishes before Obsidian mounts the element into DOM.
-    if (typeof window.requestAnimationFrame === "function") {
-      window.requestAnimationFrame(() => {
-        if (!this.destroyed) {
-          this.replaceInDocuments(this.sentinels.getActiveResolvedPairs());
-        }
-      });
-    }
-    window.setTimeout(() => {
-      if (!this.destroyed) {
-        this.replaceInDocuments(this.sentinels.getActiveResolvedPairs());
-      }
-    }, 150);
-
-    this.ensureShortLivedObserver();
-  }
-
-  private ensureShortLivedObserver(): void {
-    if (this.destroyed) return;
-
-    for (const doc of this.getAllDocuments()) {
-      if (!doc.body || this.observedDocs.has(doc)) continue;
-      const ObserverCtor =
-        doc.defaultView?.MutationObserver ??
-        (typeof MutationObserver !== "undefined"
-          ? MutationObserver
-          : undefined);
-      if (!ObserverCtor) continue;
-      const obs = new ObserverCtor(() => {
-        const pairs = this.sentinels.getActiveResolvedPairs();
-        if (pairs.length === 0) {
-          this.stopObserver();
-          return;
-        }
-        this.replaceInDocuments(pairs);
-      });
-      obs.observe(doc.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["src"],
-      });
-      this.observedDocs.set(doc, obs);
-    }
-    if (this.observedDocs.size === 0) return;
-
-    if (this.observerStopTimer) {
-      window.clearTimeout(this.observerStopTimer);
-    }
-    this.observerStopTimer = window.setTimeout(() => {
-      this.stopObserver();
-    }, 5_000);
-  }
-
-  private stopObserver(): void {
-    if (this.observerStopTimer) {
-      window.clearTimeout(this.observerStopTimer);
-      this.observerStopTimer = null;
-    }
-    for (const obs of this.observedDocs.values()) {
-      obs.disconnect();
-    }
-    this.observedDocs.clear();
-  }
-
-  private refreshPdfViewsIfNeeded(file: TFile): void {
-    try {
-      this.app.workspace.iterateAllLeaves((leaf) => {
-        const view = leaf.view as unknown as {
-          getViewType?: () => string;
-          file?: TFile;
-          onLoadFile?: (f: TFile) => Promise<void>;
-        };
-        if (
-          view?.getViewType?.() === "pdf" &&
-          view.file?.path === file.path &&
-          typeof view.onLoadFile === "function"
-        ) {
-          void view.onLoadFile(file);
-        }
-      });
-    } catch {
-      // Ignore workspace refresh errors.
+      this.handleHydrationFailure(file, sentinel, err);
     }
   }
 
   async destroy(): Promise<void> {
     this.destroyed = true;
-    this.stopObserver();
+    this.domReplacer.destroy();
+    this.directUrlCache.clear();
     await this.lruStore.destroy();
     this.limiter.drain();
     this.sentinels.destroy();

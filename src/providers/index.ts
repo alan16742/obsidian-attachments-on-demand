@@ -29,7 +29,6 @@ export {
   TransferCancelledError,
 } from "./shared/http";
 export {
-  collectRuleSecretValues,
   getProviderDescriptor,
   hasMissingRuleSecrets,
   isRuleSecretMissing,
@@ -41,6 +40,7 @@ export {
 } from "./descriptors";
 export type {
   DeleteObjectsOptions,
+  DirectUrlResult,
   ObjectTransferContext,
   RemoteDeleteBatchResult,
   RemoteObjectStat,

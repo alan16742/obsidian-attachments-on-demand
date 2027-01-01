@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { createMapSecretResolver } from "../src/core/secrets";
 import {
   DEFAULT_SETTINGS,
+  getDirectLinkCategory,
   getRuleConfigWarning,
   sanitizeSettings,
 } from "../src/core/settings";
@@ -271,5 +272,27 @@ describe("settings sanitization", () => {
     expect(ruleGroups[0].items?.map((i) => i.id)).toEqual(["r1-header"]);
     expect(ruleGroups[1].cls).toContain("is-collapsed");
     expect(ruleGroups[1].items?.map((i) => i.id)).toEqual(["r2-header"]);
+  });
+
+  it("defaults directLinkCategories to empty, sanitizes valid categories in canonical order, and classifies extensions", () => {
+    expect(DEFAULT_SETTINGS.directLinkCategories).toEqual([]);
+    expect(sanitizeSettings(null).directLinkCategories).toEqual([]);
+    expect(
+      sanitizeSettings({
+        directLinkCategories: [
+          "pdf",
+          "video",
+          "unknown" as never,
+          "video",
+          "image",
+        ],
+      }).directLinkCategories,
+    ).toEqual(["image", "video", "pdf"]);
+
+    expect(getDirectLinkCategory("a/pic.PNG")).toBe("image");
+    expect(getDirectLinkCategory("a/song.m4a")).toBe("audio");
+    expect(getDirectLinkCategory("a/clip.mp4")).toBe("video");
+    expect(getDirectLinkCategory("a/doc.pdf")).toBe("pdf");
+    expect(getDirectLinkCategory("a/notes.md")).toBeNull();
   });
 });

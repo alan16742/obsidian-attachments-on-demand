@@ -60,7 +60,7 @@ function collapseWildcards(pattern: string): string {
   return pattern.replace(/\*+/g, "*");
 }
 
-export function matchSegmentPattern(segment: string, pattern: string): boolean {
+function matchSegmentPattern(segment: string, pattern: string): boolean {
   if (!pattern.includes("*")) {
     return segment === pattern;
   }
@@ -271,7 +271,7 @@ export function encodePathSegments(relativePath: string): string {
     .join("/");
 }
 
-export function normalizeEtag(etag: string | undefined): string | undefined {
+function normalizeEtag(etag: string | undefined): string | undefined {
   if (!etag) return undefined;
   const trimmed = etag
     .trim()

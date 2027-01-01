@@ -53,7 +53,9 @@ export const en = {
 
   // Context menu
   "menu.refreshPlaceholders": "AOD: Refresh placeholders",
-  "menu.retryDownload": "AOD: Retry download",
+  "menu.downloadFolder": "AOD: Download folder",
+  "menu.downloadFiles": "AOD: Download {count} files",
+  "menu.download": "AOD: Download",
   "menu.copyRemoteUrl": "AOD: Copy remote URL",
   "menu.dehydrateFolder": "AOD: Dehydrate folder",
   "menu.dehydrateFiles": "AOD: Dehydrate {count} files",
@@ -113,6 +115,13 @@ export const en = {
   "settings.extensions.name": "Allowed extensions",
   "settings.extensions.desc":
     "File extensions (without dots, comma- or space-separated) managed by this plugin.",
+  "settings.directLink.name": "Direct remote streaming",
+  "settings.directLink.desc":
+    "Load selected 0-byte file types directly via remote URLs on supported backends without downloading locally; falls back to local download otherwise.",
+  "settings.directLink.category.image": "Images",
+  "settings.directLink.category.audio": "Audio",
+  "settings.directLink.category.video": "Video",
+  "settings.directLink.category.pdf": "PDF",
   "settings.chunkSize.name": "Chunk size (MiB)",
   "settings.chunkSize.desc":
     "Chunk size for large file transfers when supported by the backend ({min}–{max} MiB).",

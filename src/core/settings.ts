@@ -12,21 +12,66 @@ import {
 } from "../providers/shared/descriptor";
 import {
   findShadowingRule,
+  getLowerExtension,
   normalizeExtension,
   normalizeFolder,
   parseRuleFolder,
 } from "./rules";
 import type {
   AttachmentsOnDemandSettings,
+  DirectLinkCategory,
   FolderRule,
   RemoteProviderId,
 } from "./types";
 
-export const DEFAULT_EXTENSIONS = [
-  "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico",
-  "mp3", "m4a", "flac", "wav", "ogg", "opus", "aac",
-  "mp4", "webm", "mov", "mkv", "pdf",
+export const DIRECT_LINK_CATEGORIES: ReadonlyArray<{
+  id: DirectLinkCategory;
+  label: () => string;
+  extensions: ReadonlySet<string>;
+}> = [
+  {
+    id: "image",
+    label: () => t("settings.directLink.category.image"),
+    extensions: new Set([
+      "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif", "ico",
+    ]),
+  },
+  {
+    id: "audio",
+    label: () => t("settings.directLink.category.audio"),
+    extensions: new Set([
+      "mp3", "m4a", "flac", "wav", "ogg", "opus", "aac",
+    ]),
+  },
+  {
+    id: "video",
+    label: () => t("settings.directLink.category.video"),
+    extensions: new Set(["mp4", "webm", "mov", "mkv"]),
+  },
+  {
+    id: "pdf",
+    label: () => t("settings.directLink.category.pdf"),
+    extensions: new Set(["pdf"]),
+  },
 ];
+
+const DIRECT_LINK_CATEGORY_BY_EXT = new Map<string, DirectLinkCategory>();
+for (const category of DIRECT_LINK_CATEGORIES) {
+  for (const ext of category.extensions) {
+    DIRECT_LINK_CATEGORY_BY_EXT.set(ext, category.id);
+  }
+}
+
+export function getDirectLinkCategory(
+  filePath: string,
+): DirectLinkCategory | null {
+  const ext = getLowerExtension(filePath);
+  return ext ? (DIRECT_LINK_CATEGORY_BY_EXT.get(ext) ?? null) : null;
+}
+
+export const DEFAULT_EXTENSIONS = DIRECT_LINK_CATEGORIES.flatMap((c) =>
+  Array.from(c.extensions),
+);
 
 export const NUMERIC_SETTINGS = {
   chunkSizeMB: { default: 4, min: 1, max: 32 },
@@ -73,6 +118,14 @@ export type GlobalSettingSpec =
       when?: (settings: AttachmentsOnDemandSettings) => boolean;
     }
   | {
+      key: "directLinkCategories";
+      section: "storage" | "diagnostics";
+      kind: "directLinkCategories";
+      name: () => string;
+      desc: () => string;
+      when?: (settings: AttachmentsOnDemandSettings) => boolean;
+    }
+  | {
       key: "retryFailed";
       section: "storage" | "diagnostics";
       kind: "retryFailed";
@@ -105,6 +158,13 @@ export const GLOBAL_SETTING_SPECS: ReadonlyArray<GlobalSettingSpec> = [
     kind: "extensions",
     name: () => t("settings.extensions.name"),
     desc: () => t("settings.extensions.desc"),
+  },
+  {
+    key: "directLinkCategories",
+    section: "storage",
+    kind: "directLinkCategories",
+    name: () => t("settings.directLink.name"),
+    desc: () => t("settings.directLink.desc"),
   },
   {
     key: "chunkSizeMB",
@@ -180,18 +240,16 @@ export const GLOBAL_SETTING_SPECS: ReadonlyArray<GlobalSettingSpec> = [
   },
 ];
 
+const DEFAULT_NUMERIC_SETTINGS = Object.fromEntries(
+  Object.entries(NUMERIC_SETTINGS).map(([key, spec]) => [key, spec.default]),
+) as Record<NumericSettingKey, number>;
+
 export const DEFAULT_SETTINGS: AttachmentsOnDemandSettings = {
   rules: [],
   extensions: [...DEFAULT_EXTENSIONS],
-  chunkSizeMB: NUMERIC_SETTINGS.chunkSizeMB.default,
-  chunkConcurrency: NUMERIC_SETTINGS.chunkConcurrency.default,
-  maxConcurrentFiles: NUMERIC_SETTINGS.maxConcurrentFiles.default,
-  maxNonRangeFallbackMB: NUMERIC_SETTINGS.maxNonRangeFallbackMB.default,
-  maxLocalCacheMB: NUMERIC_SETTINGS.maxLocalCacheMB.default,
-  maxUploadSizeMB: NUMERIC_SETTINGS.maxUploadSizeMB.default,
+  directLinkCategories: [],
+  ...DEFAULT_NUMERIC_SETTINGS,
   allowUpload: false,
-  autoUpdateDelaySeconds: NUMERIC_SETTINGS.autoUpdateDelaySeconds.default,
-  failureCooldownSeconds: NUMERIC_SETTINGS.failureCooldownSeconds.default,
   showErrorNotices: true,
   debugLogging: false,
 };
@@ -295,18 +353,28 @@ export function sanitizeSettings(
         .filter((r): r is FolderRule => r !== null)
     : [];
 
+  const rawDirectCategories = Array.isArray(merged.directLinkCategories)
+    ? new Set(merged.directLinkCategories.map((c) => String(c)))
+    : null;
+  const directLinkCategories: DirectLinkCategory[] = rawDirectCategories
+    ? DIRECT_LINK_CATEGORIES.map((c) => c.id).filter((id) =>
+        rawDirectCategories.has(id),
+      )
+    : [];
+
+  const numeric = Object.fromEntries(
+    Object.keys(NUMERIC_SETTINGS).map((key) => [
+      key,
+      clampSetting(merged[key as NumericSettingKey], key as NumericSettingKey),
+    ]),
+  ) as Record<NumericSettingKey, number>;
+
   return {
     rules,
     extensions,
-    chunkSizeMB: clampSetting(merged.chunkSizeMB, "chunkSizeMB"),
-    chunkConcurrency: clampSetting(merged.chunkConcurrency, "chunkConcurrency"),
-    maxConcurrentFiles: clampSetting(merged.maxConcurrentFiles, "maxConcurrentFiles"),
-    maxNonRangeFallbackMB: clampSetting(merged.maxNonRangeFallbackMB, "maxNonRangeFallbackMB"),
-    maxLocalCacheMB: clampSetting(merged.maxLocalCacheMB, "maxLocalCacheMB"),
-    maxUploadSizeMB: clampSetting(merged.maxUploadSizeMB, "maxUploadSizeMB"),
+    directLinkCategories,
+    ...numeric,
     allowUpload: Boolean(merged.allowUpload),
-    autoUpdateDelaySeconds: clampSetting(merged.autoUpdateDelaySeconds, "autoUpdateDelaySeconds"),
-    failureCooldownSeconds: clampSetting(merged.failureCooldownSeconds, "failureCooldownSeconds"),
     showErrorNotices: Boolean(merged.showErrorNotices),
     debugLogging: Boolean(merged.debugLogging),
   };

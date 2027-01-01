@@ -35,7 +35,7 @@ export function resolveLocale(lang?: string): SupportedLocale {
   return "en";
 }
 
-export function getCurrentLocale(): SupportedLocale {
+function getCurrentLocale(): SupportedLocale {
   const raw = typeof getLanguage === "function" ? getLanguage() : "en";
   return resolveLocale(raw);
 }

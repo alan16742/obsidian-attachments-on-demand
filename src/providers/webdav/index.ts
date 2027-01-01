@@ -11,6 +11,7 @@ import type { WebDavRule } from "../../core/types";
 import { redactRuleSecrets } from "../descriptors";
 import {
   applyHeaders,
+  assertOkStatus,
   buildRuleAuthHeaders,
   dedupeRelativePaths,
   deleteObjectsIndividually,
@@ -27,6 +28,7 @@ import { crawlDirectoryTree } from "../shared/operations";
 import type {
   DeleteObjectsOptions,
   DirectoryListContext,
+  DirectUrlResult,
   ListContext,
   ObjectTransferContext,
   PreparedRequest,
@@ -62,7 +64,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     return baseUrl ? `${baseUrl}/${encodePathSegments(relativePath)}` : "";
   }
 
-  buildCollectionUrl(rule: WebDavRule, relativeDir: string): string {
+  private buildCollectionUrl(rule: WebDavRule, relativeDir: string): string {
     const baseUrl = normalizeBaseUrl(rule.remoteBaseUrl);
     if (!baseUrl) return "";
     const trimmed = trimSlashes(relativeDir);
@@ -79,6 +81,15 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
       request.headers,
     );
     return { url: request.url, headers };
+  }
+
+  async resolveDirectUrl(
+    rule: WebDavRule,
+    relativePath: string,
+  ): Promise<DirectUrlResult | null> {
+    if (rule.useBasicAuth) return null;
+    const url = this.buildObjectUrl(rule, relativePath);
+    return url ? { url } : null;
   }
 
   /**
@@ -101,13 +112,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     });
 
     if (res.status === 404) return { exists: false };
-    if (!isOkStatus(res.status)) {
-      throw formatProviderError(
-        `PROPFIND Depth: 0 failed with HTTP ${res.status}`,
-        rule,
-        ctx.secrets,
-      );
-    }
+    assertOkStatus(res.status, `PROPFIND Depth: 0 failed with HTTP ${res.status}`, rule, ctx.secrets);
 
     const parsed = parsePropfindXml(res.text);
     if (parsed.length === 0) return { exists: false };
@@ -150,13 +155,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
     });
 
     if (res.status === 404) return new Map();
-    if (!isOkStatus(res.status)) {
-      throw formatProviderError(
-        `PROPFIND Depth: 1 ${cleanDir || "/"} failed with HTTP ${res.status}`,
-        rule,
-        ctx.secrets,
-      );
-    }
+    assertOkStatus(res.status, `PROPFIND Depth: 1 ${cleanDir || "/"} failed with HTTP ${res.status}`, rule, ctx.secrets);
 
     const entries = new Map<string, RemoteObjectStat>();
     for (const entry of parsePropfindXml(res.text)) {
@@ -275,13 +274,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
       res = await sendPutObject(this, rule, url, relativePath, body, ctx);
     }
 
-    if (!isOkStatus(res.status)) {
-      throw formatProviderError(
-        `HTTP ${res.status} while uploading ${relativePath}`,
-        rule,
-        ctx.secrets,
-      );
-    }
+    assertOkStatus(res.status, `HTTP ${res.status} while uploading ${relativePath}`, rule, ctx.secrets);
 
     if (parentDirs.length > 0) {
       this.markDirsVerified(verifiedDirs, rule.id, parentDirs);
@@ -440,18 +433,7 @@ export class WebDavProvider implements RemoteProvider<WebDavRule> {
             return { deleted: uniquePaths, failed: [] };
           }
           if (res.status === 401 || res.status === 403) {
-            const msg = formatProviderError(
-              `HTTP ${res.status} while deleting ${cleanDir}/`,
-              rule,
-              ctx.secrets,
-            ).message;
-            return {
-              deleted: [],
-              failed: uniquePaths.map((relativePath) => ({
-                relativePath,
-                error: msg,
-              })),
-            };
+            return failAllDeletes(uniquePaths, redactRuleSecrets(`HTTP ${res.status} while deleting ${cleanDir}/`, rule, ctx.secrets));
           }
           ctx.log?.(
             `WebDAV collection DELETE ${cleanDir}/ returned HTTP ${res.status}; falling back to per-file DELETE`,

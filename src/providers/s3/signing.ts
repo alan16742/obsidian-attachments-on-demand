@@ -153,3 +153,47 @@ export async function signS3Request(
 
   return { url: signed.url.toString(), headers: finalHeaders };
 }
+
+export interface PresignS3GetOptions extends SignS3RequestOptions {
+  /** Presigned URL validity in seconds (default: 86400 / 1 day). */
+  expiresSeconds?: number;
+}
+
+/**
+ * Generates an AWS SigV4 query-presigned GET URL (`X-Amz-SignedHeaders=host`).
+ * Because only `host` is signed, browsers can freely send `Range` headers for media seeking.
+ */
+export async function signS3PresignedGetUrl(
+  rule: S3Rule,
+  url: string,
+  secrets: SecretResolver,
+  options: PresignS3GetOptions = {},
+): Promise<string> {
+  const { accessKeyId, secretAccessKey, sessionToken } = resolveS3Credentials(
+    rule,
+    secrets,
+  );
+  const expiresSeconds = Math.max(
+    60,
+    Math.min(604_800, Math.floor(options.expiresSeconds ?? 86_400)),
+  );
+  const targetUrl = new URL(url);
+  targetUrl.searchParams.set("X-Amz-Expires", String(expiresSeconds));
+
+  const signer = new AwsV4Signer({
+    method: "GET",
+    url: targetUrl.toString(),
+    headers: {},
+    accessKeyId,
+    secretAccessKey,
+    sessionToken,
+    service: "s3",
+    region: rule.region?.trim() || "us-east-1",
+    datetime: options.datetime,
+    signQuery: true,
+    allHeaders: true,
+  });
+
+  const signed = await signer.sign();
+  return signed.url.toString();
+}

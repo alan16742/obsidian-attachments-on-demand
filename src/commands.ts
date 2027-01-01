@@ -275,14 +275,6 @@ export class PluginActions {
         add(t("menu.refreshPlaceholders"), "refresh-cw", () =>
           this.refreshRulePlaceholders(target.rule),
         );
-        if (
-          single.stat.size === 0 &&
-          this.ctx.hydrator.isPathFailed(single.path)
-        ) {
-          add(t("menu.retryDownload"), "download", () =>
-            this.retryFailedDownload(single),
-          );
-        }
         add(t("menu.copyRemoteUrl"), "link", () => this.copyRemoteUrl(single));
       }
     } else if (single instanceof TFolder) {
@@ -294,9 +286,19 @@ export class PluginActions {
       }
     }
 
-    const dehydrateTargets = this.collectSelectedRuleFiles(items).filter(
-      (f) => f.stat.size > 0,
-    );
+    const selectedRuleFiles = this.collectSelectedRuleFiles(items);
+    const downloadTargets = selectedRuleFiles.filter((f) => f.stat.size === 0);
+    if (downloadTargets.length > 0) {
+      const title =
+        single instanceof TFolder
+          ? t("menu.downloadFolder")
+          : downloadTargets.length > 1
+            ? t("menu.downloadFiles", { count: downloadTargets.length })
+            : t("menu.download");
+      add(title, "download", () => this.downloadSelection(downloadTargets));
+    }
+
+    const dehydrateTargets = selectedRuleFiles.filter((f) => f.stat.size > 0);
     if (dehydrateTargets.length > 0) {
       const label =
         single instanceof TFolder || single instanceof TFile
@@ -600,9 +602,23 @@ export class PluginActions {
     }
   }
 
-  async retryFailedDownload(file: TFile): Promise<void> {
-    this.ctx.hydrator.retryFailedPath(file.path);
-    await this.downloadWithNotice(file);
+  async downloadSelection(files: TFile[]): Promise<void> {
+    if (files.length === 0) return;
+    if (files.length === 1) {
+      this.ctx.hydrator.retryFailedPath(files[0].path);
+      await this.downloadWithNotice(files[0]);
+      return;
+    }
+
+    const { ok, failed } = await this.runParallelOutcomes(
+      files,
+      async (file) => {
+        this.ctx.hydrator.retryFailedPath(file.path);
+        const res = await this.ctx.hydrator.overwriteLocalFromRemote(file);
+        return res.ok ? "ok" : "failed";
+      },
+    );
+    new Notice(formatOutcomeNotice(ok, "action.outcome.downloaded", failed));
   }
 
   async copyRemoteUrl(file: TFile): Promise<void> {

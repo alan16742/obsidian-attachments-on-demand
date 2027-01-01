@@ -120,7 +120,7 @@ export function hasMissingRuleSecrets(
   );
 }
 
-export function collectRuleSecretValues(
+function collectRuleSecretValues(
   rule: FolderRule,
   secrets?: SecretResolver,
 ): string[] {

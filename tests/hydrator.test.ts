@@ -1,7 +1,10 @@
 import { JSDOM } from "jsdom";
 import { describe, expect, it } from "vitest";
-import type { App, RequestUrlParam, RequestUrlResponse } from "obsidian";
+import type { App, Menu, RequestUrlParam, RequestUrlResponse } from "obsidian";
 import { TFile, TFolder } from "./mocks/obsidian";
+import { PluginActions } from "../src/commands";
+import { createMapSecretResolver } from "../src/core/secrets";
+import { InternalWriteSuppressor } from "../src/core/write-suppressor";
 import {
   dehydrateFiles,
   getCacheUsage,
@@ -1066,6 +1069,407 @@ describe("PlaceholderHydrator (0-byte rule mode)", () => {
     expect(img.getAttribute("src")).toBe(
       "app://local/_ignore/assets/popout.jpg",
     );
+
+    await hydrator.destroy();
+  });
+
+  it("streams anonymous WebDAV selected categories (even with customHeaders) and falls back to local download for Basic Auth", async () => {
+    const { app, tfiles } = createTestEnv({
+      "_ignore/assets/clip.mp4": 0,
+      "_ignore/assets/pic.jpg": 0,
+      "_ignore/priv/clip.mp4": 0,
+      "_ignore/custom/clip.mp4": 0,
+    });
+
+    const requestedUrls: string[] = [];
+    const requestFn = async (
+      req: RequestUrlParam,
+    ): Promise<RequestUrlResponse> => {
+      requestedUrls.push(req.url);
+      const bytes = new Uint8Array(64);
+      return {
+        status: 206,
+        headers: {
+          "content-type": "application/octet-stream",
+          "content-range": "bytes 0-63/64",
+        },
+        arrayBuffer: bytes.buffer,
+        json: null,
+        text: "",
+      };
+    };
+
+    const rules: FolderRule[] = [
+      sampleRule,
+      {
+        id: "r-auth",
+        provider: "webdav",
+        localFolder: "_ignore/priv",
+        remoteBaseUrl: "https://example.com/priv",
+        enabled: true,
+        useBasicAuth: true,
+        username: "u",
+        passwordSecretId: "pw",
+        customHeaders: {},
+      },
+      {
+        id: "r-hdr",
+        provider: "webdav",
+        localFolder: "_ignore/custom",
+        remoteBaseUrl: "https://example.com/custom",
+        enabled: true,
+        useBasicAuth: false,
+        customHeaders: { "X-Custom": "1" },
+      },
+    ];
+
+    const hydrator = new PlaceholderHydrator(
+      app,
+      {
+        ...DEFAULT_SETTINGS,
+        rules,
+        directLinkCategories: ["video"],
+        showErrorNotices: false,
+      },
+      requestFn,
+      createMapSecretResolver({ pw: "secret" }),
+    );
+    const orig = (f: TFile) => `app://local/${f.path}?${f.stat.mtime}`;
+
+    // Anonymous WebDAV video (with or without customHeaders) resolves direct URL without downloading
+    const anonVideo = tfiles.get("_ignore/assets/clip.mp4")!;
+    const customVideo = tfiles.get("_ignore/custom/clip.mp4")!;
+    expect(hydrator.interceptGetResourcePath(anonVideo, orig).startsWith("blob:")).toBe(true);
+    expect(hydrator.interceptGetResourcePath(customVideo, orig).startsWith("blob:")).toBe(true);
+    await waitUntil(() => hydrator.getStats().pending === 0);
+
+    expect(hydrator.interceptGetResourcePath(anonVideo, orig)).toBe(
+      "https://example.com/dav/assets/clip.mp4",
+    );
+    expect(hydrator.interceptGetResourcePath(customVideo, orig)).toBe(
+      "https://example.com/custom/clip.mp4",
+    );
+    expect(anonVideo.stat.size).toBe(0);
+    expect(customVideo.stat.size).toBe(0);
+    expect(requestedUrls).toEqual([]);
+
+    // Unselected category (image) still downloads locally
+    const anonImg = tfiles.get("_ignore/assets/pic.jpg")!;
+    expect(hydrator.interceptGetResourcePath(anonImg, orig).startsWith("blob:")).toBe(true);
+    await waitUntil(() => anonImg.stat.size === 64);
+
+    // Basic Auth WebDAV falls back to local download
+    const privVideo = tfiles.get("_ignore/priv/clip.mp4")!;
+    expect(hydrator.interceptGetResourcePath(privVideo, orig).startsWith("blob:")).toBe(true);
+    await waitUntil(() => privVideo.stat.size === 64);
+
+    expect(requestedUrls).toEqual([
+      "https://example.com/dav/assets/pic.jpg",
+      "https://example.com/priv/clip.mp4",
+    ]);
+
+    await hydrator.destroy();
+  });
+
+  it("resolves OpenList signed direct URLs, caches them, preserves fragments, and switches live DOM to local file on manual download", async () => {
+    const { app, tfiles } = createTestEnv({
+      "_ignore/assets/media/demo.mp4": 0,
+    });
+
+    let apiGetCalls = 0;
+    const requestFn = async (
+      req: RequestUrlParam,
+    ): Promise<RequestUrlResponse> => {
+      if (req.url.endsWith("/api/fs/get")) {
+        apiGetCalls++;
+        const json = {
+          code: 200,
+          message: "success",
+          data: { name: "demo.mp4", size: 512, is_dir: false, sign: "sig-abc:0" },
+        };
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          arrayBuffer: new ArrayBuffer(0),
+          json,
+          text: JSON.stringify(json),
+        };
+      }
+      const bytes = new Uint8Array(512);
+      return {
+        status: 206,
+        headers: {
+          "content-type": "video/mp4",
+          "content-range": "bytes 0-511/512",
+        },
+        arrayBuffer: bytes.buffer,
+        json: null,
+        text: "",
+      };
+    };
+
+    let currentSrc = "";
+    let loadCount = 0;
+    const fakeVideo = {
+      tagName: "VIDEO",
+      getAttribute(name: string) {
+        return name === "src" ? currentSrc : null;
+      },
+      setAttribute(name: string, val: string) {
+        if (name === "src") currentSrc = val;
+      },
+      load() {
+        loadCount++;
+      },
+    };
+    const fakeDoc = {
+      querySelectorAll() {
+        return [fakeVideo];
+      },
+    };
+    (
+      app.workspace as unknown as {
+        iterateAllLeaves: (cb: (l: unknown) => void) => void;
+      }
+    ).iterateAllLeaves = (cb) =>
+      cb({ view: { containerEl: { ownerDocument: fakeDoc } } });
+
+    const orig = (f: TFile) => `app://local/${f.path}?${f.stat.mtime}`;
+    (app.vault as unknown as { getResourcePath: (f: TFile) => string }).getResourcePath = orig;
+
+    const openListRule: FolderRule = {
+      id: "ol-1",
+      provider: "openlist",
+      localFolder: "_ignore/assets",
+      baseUrl: "https://ol.example.com",
+      remotePath: "/vault/assets",
+      tokenSecretId: "ol-tok",
+      passwordSecretId: "",
+      enabled: true,
+      customHeaders: {},
+    };
+
+    const hydrator = new PlaceholderHydrator(
+      app,
+      {
+        ...DEFAULT_SETTINGS,
+        rules: [openListRule],
+        directLinkCategories: ["video"],
+        showErrorNotices: false,
+      },
+      requestFn,
+      createMapSecretResolver({ "ol-tok": "raw-token" }),
+    );
+
+    const videoFile = tfiles.get("_ignore/assets/media/demo.mp4")!;
+    const sentinel = hydrator.interceptGetResourcePath(videoFile, orig);
+    expect(sentinel.startsWith("blob:")).toBe(true);
+    currentSrc = `${sentinel}#t=12`;
+
+    const expectedDirect =
+      "https://ol.example.com/d/vault/assets/media/demo.mp4?sign=sig-abc%3A0";
+    await waitUntil(() => hydrator.getStats().pending === 0 && loadCount === 1);
+    expect(currentSrc).toBe(`${expectedDirect}#t=12`);
+    expect(videoFile.stat.size).toBe(0);
+    expect(apiGetCalls).toBe(1);
+
+    // Cached lookup returns synchronously without calling /api/fs/get again
+    expect(hydrator.interceptGetResourcePath(videoFile, orig)).toBe(expectedDirect);
+    expect(apiGetCalls).toBe(1);
+
+    // Manual download hydrates file to disk, invalidates direct URL cache, and updates live DOM
+    const dl = await hydrator.overwriteLocalFromRemote(videoFile);
+    expect(dl.ok).toBe(true);
+    expect(videoFile.stat.size).toBe(512);
+    expect(currentSrc).toBe(`${orig(videoFile)}#t=12`);
+    expect(hydrator.interceptGetResourcePath(videoFile, orig)).toBe(orig(videoFile));
+
+    await hydrator.destroy();
+  });
+
+  it("generates and caches S3 SigV4 presigned GET URLs for direct video and PDF streaming", async () => {
+    const { app, tfiles } = createTestEnv({
+      "_ignore/s3/movie.mp4": 0,
+      "_ignore/s3/manual.pdf": 0,
+    });
+
+    let pdfReloads = 0;
+    const pdfFile = tfiles.get("_ignore/s3/manual.pdf")!;
+    (
+      app.workspace as unknown as {
+        iterateAllLeaves: (cb: (l: unknown) => void) => void;
+      }
+    ).iterateAllLeaves = (cb) =>
+      cb({
+        view: {
+          getViewType: () => "pdf",
+          file: pdfFile,
+          onLoadFile: async () => {
+            pdfReloads++;
+          },
+        },
+      });
+
+    const s3Rule: FolderRule = {
+      id: "s3-1",
+      provider: "s3",
+      localFolder: "_ignore/s3",
+      endpoint: "https://s3.us-east-1.amazonaws.com",
+      region: "us-east-1",
+      bucket: "media-bkt",
+      prefix: "vault",
+      accessKeyId: "AKIAEXAMPLE",
+      secretAccessKeySecretId: "s3-sec",
+      sessionTokenSecretId: "",
+      pathStyle: true,
+      enabled: true,
+      customHeaders: {},
+    };
+
+    const hydrator = new PlaceholderHydrator(
+      app,
+      {
+        ...DEFAULT_SETTINGS,
+        rules: [s3Rule],
+        directLinkCategories: ["video", "pdf"],
+        showErrorNotices: false,
+      },
+      async () => {
+        throw new Error("Should not make HTTP requests for S3 presigned URLs");
+      },
+      createMapSecretResolver({ "s3-sec": "super-secret-key" }),
+    );
+    const orig = (f: TFile) => `app://local/${f.path}`;
+
+    const videoFile = tfiles.get("_ignore/s3/movie.mp4")!;
+    expect(hydrator.interceptGetResourcePath(videoFile, orig).startsWith("blob:")).toBe(true);
+    await waitUntil(() => hydrator.getStats().pending === 0);
+
+    const presignedVideo = hydrator.interceptGetResourcePath(videoFile, orig);
+    const parsedVideo = new URL(presignedVideo);
+    expect(parsedVideo.pathname).toBe("/media-bkt/vault/movie.mp4");
+    expect(parsedVideo.searchParams.get("X-Amz-Algorithm")).toBe("AWS4-HMAC-SHA256");
+    expect(parsedVideo.searchParams.get("X-Amz-SignedHeaders")).toBe("host");
+    expect(parsedVideo.searchParams.get("X-Amz-Expires")).toBe("86400");
+    expect(parsedVideo.searchParams.get("X-Amz-Signature")).toMatch(/^[0-9a-f]{64}$/);
+    expect(videoFile.stat.size).toBe(0);
+
+    // PDF direct link caches URL and triggers one PDF view refresh
+    expect(hydrator.interceptGetResourcePath(pdfFile, orig).startsWith("blob:")).toBe(true);
+    await waitUntil(() => hydrator.getStats().pending === 0 && pdfReloads === 1);
+    expect(hydrator.interceptGetResourcePath(pdfFile, orig)).toContain("X-Amz-Signature=");
+
+    await hydrator.destroy();
+  });
+
+  it("exposes unified Download context menu for 0-byte placeholders (including failed ones) without Retry download", async () => {
+    const { app, tfiles } = createTestEnv({
+      "_ignore/assets/missing.mp4": 0,
+      "_ignore/assets/ready.mp4": 0,
+      "_ignore/assets/local.jpg": 256,
+    });
+
+    let failMissing = true;
+    const requestFn = async (
+      req: RequestUrlParam,
+    ): Promise<RequestUrlResponse> => {
+      if (req.url.endsWith("/missing.mp4") && failMissing) {
+        return {
+          status: 404,
+          headers: {},
+          arrayBuffer: new ArrayBuffer(0),
+          json: null,
+          text: "Not Found",
+        };
+      }
+      const bytes = new Uint8Array(128);
+      return {
+        status: 206,
+        headers: {
+          "content-type": "video/mp4",
+          "content-range": "bytes 0-127/128",
+        },
+        arrayBuffer: bytes.buffer,
+        json: null,
+        text: "",
+      };
+    };
+
+    const settings = {
+      ...DEFAULT_SETTINGS,
+      rules: [sampleRule],
+      showErrorNotices: false,
+    };
+    const hydrator = new PlaceholderHydrator(app, settings, requestFn);
+    const missingFile = tfiles.get("_ignore/assets/missing.mp4")!;
+    const readyFile = tfiles.get("_ignore/assets/ready.mp4")!;
+
+    // Trigger failure on missing.mp4
+    hydrator.interceptGetResourcePath(missingFile, (f) => `app://${f.path}`);
+    await waitUntil(() => hydrator.getStats().pending === 0);
+    expect(hydrator.isPathFailed(missingFile.path)).toBe(true);
+
+    const actions = new PluginActions({
+      app,
+      getSettings: () => settings,
+      hydrator,
+      uploader: { isPathPending: () => false } as never,
+      secrets: createMapSecretResolver({}),
+      suppressor: new InternalWriteSuppressor(),
+      isUnloading: () => false,
+    });
+
+    const collectMenu = (items: Array<TFile | TFolder>) => {
+      const entries: Array<{ title: string; onClick?: () => void }> = [];
+      const fakeMenu = {
+        addItem(cb: (item: unknown) => void) {
+          const entry: { title: string; onClick?: () => void } = { title: "" };
+          const item = {
+            setTitle(title: string) {
+              entry.title = title;
+              return item;
+            },
+            setIcon() {
+              return item;
+            },
+            setSection() {
+              return item;
+            },
+            setWarning() {
+              return item;
+            },
+            onClick(fn: () => void) {
+              entry.onClick = fn;
+              return item;
+            },
+          };
+          cb(item);
+          entries.push(entry);
+        },
+      } as unknown as Menu;
+      actions.populateContextMenu(fakeMenu, items);
+      return entries;
+    };
+
+    // Single failed 0-byte file shows unified "AOD: Download" (never "Retry download")
+    const failedMenu = collectMenu([missingFile]);
+    expect(failedMenu.some((e) => /retry/i.test(e.title))).toBe(false);
+    const downloadEntry = failedMenu.find((e) => e.title === "AOD: Download");
+    expect(downloadEntry).toBeDefined();
+
+    // Clicking unified Download clears failure cooldown and downloads file
+    failMissing = false;
+    downloadEntry!.onClick?.();
+    await waitUntil(() => missingFile.stat.size === 128);
+    expect(hydrator.isPathFailed(missingFile.path)).toBe(false);
+
+    // Multi-file and folder menus show matching Download labels
+    missingFile.stat.size = 0;
+    const multiMenu = collectMenu([missingFile, readyFile]);
+    expect(multiMenu.some((e) => e.title === "AOD: Download 2 files")).toBe(true);
+
+    const folderMenu = collectMenu([new TFolder("_ignore/assets")]);
+    expect(folderMenu.some((e) => e.title === "AOD: Download folder")).toBe(true);
 
     await hydrator.destroy();
   });

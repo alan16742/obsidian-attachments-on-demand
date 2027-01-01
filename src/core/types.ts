@@ -2,6 +2,8 @@ import type { DataAdapter } from "obsidian";
 
 export type RemoteProviderId = "webdav" | "s3" | "openlist";
 
+export type DirectLinkCategory = "image" | "audio" | "video" | "pdf";
+
 export interface BaseRule {
   id: string;
   provider: RemoteProviderId;
@@ -63,6 +65,8 @@ export interface AttachmentsOnDemandSettings {
   rules: FolderRule[];
   /** File extensions eligible for placeholder sync, hydration, uploads, dehydration, and remote delete (lowercase, no leading dot). */
   extensions: string[];
+  /** File categories loaded directly via remote HTTP(S) URLs instead of downloading to local disk first (empty = disabled). */
+  directLinkCategories: DirectLinkCategory[];
   /** Chunk size in MiB for HTTP Range streaming downloads. */
   chunkSizeMB: number;
   /** Max concurrent Range chunk requests per large file. */
